@@ -19,9 +19,10 @@ use super::controls::{self, GUTTER, Paint, ROW_PX, SECTION_GAP, Tone};
 use super::{Ui, describe_check, icons, logic};
 
 const CHIP_H: f32 = 28.0;
-const CLEANUP_STYLES: [(CleanupStyle, &str); 2] = [
+const CLEANUP_STYLES: [(CleanupStyle, &str); 3] = [
     (CleanupStyle::Prose, "Prose"),
     (CleanupStyle::Casual, "Casual"),
+    (CleanupStyle::Notes, "Notes"),
 ];
 
 pub(super) fn pane(ui: &Ui, p: Paint, _layer: &mut Vec<El>) -> (Vec<El>, El) {
@@ -126,7 +127,9 @@ fn cleanup(ui: &Ui, p: Paint) -> El {
             p,
             "cleanup-style",
             "Style",
-            Some("Prose uses standard punctuation; Casual requests lighter tagger punctuation"),
+            Some(
+                "Prose writes full sentences; Casual writes like a chat message, lowercase with no final full stop; Notes writes concise lines, bulleted when you list several things",
+            ),
             style,
         ),
     ];

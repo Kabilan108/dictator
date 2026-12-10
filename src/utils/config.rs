@@ -109,13 +109,18 @@ fn enabled_by_default() -> bool {
     true
 }
 
-/// Style prefix passed to the cleanup tagger (`prose` or `casual`).
+/// How cleanup writes a dictation: the tagger's style prefix (`casual` for
+/// Casual, `prose` otherwise) and the rule-based style pass after it.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupStyle {
+    /// Full sentences with standard capitals and punctuation.
     #[default]
     Prose,
+    /// Chat-style: lowercase starts and no final full stop on short messages.
     Casual,
+    /// Concise lines, bulleted when several items are said.
+    Notes,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -558,6 +563,9 @@ mod tests {
             serde_json::from_value(serde_json::json!({"style": "casual"})).unwrap();
         assert!(partial.enabled);
         assert_eq!(partial.style, CleanupStyle::Casual);
+        let notes: CleanupConfig =
+            serde_json::from_value(serde_json::json!({"style": "notes"})).unwrap();
+        assert_eq!(notes.style, CleanupStyle::Notes);
         assert!(
             serde_json::from_value::<CleanupConfig>(serde_json::json!({"style": "loud"})).is_err()
         );
