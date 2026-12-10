@@ -50,6 +50,10 @@ pub struct Provider {
     /// other providers may reject unknown fields.
     #[serde(default)]
     pub send_vocabulary: bool,
+    /// Send rolling previews of a running recording to the provider's
+    /// `/preview` endpoint and show them on the OSD. Only siren serves it.
+    #[serde(default)]
+    pub live_preview: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -141,6 +145,7 @@ pub fn default_config() -> Config {
             key: String::new(),
             model: "gpt-4o-transcribe".to_string(),
             send_vocabulary: false,
+            live_preview: false,
         },
     );
     Config {
@@ -510,6 +515,23 @@ mod tests {
         assert!(cfg.api.providers["siren"].send_vocabulary);
         assert!(!cfg.api.providers["other"].send_vocabulary);
         assert!(!cfg.api.providers["openai"].send_vocabulary);
+    }
+
+    #[test]
+    fn live_preview_is_per_provider_and_off_by_default() {
+        let mut base = serde_json::to_value(default_config()).unwrap();
+        deep_merge(
+            &mut base,
+            serde_json::json!({"api": {"providers": {
+                "siren": {"endpoint": "http://siren", "key": "k", "live_preview": true},
+                "other": {"endpoint": "http://other", "key": "k"}
+            }}}),
+        );
+        let cfg: Config = serde_json::from_value(base).unwrap();
+        assert!(cfg.api.providers["siren"].live_preview);
+        assert!(!cfg.api.providers["siren"].send_vocabulary);
+        assert!(!cfg.api.providers["other"].live_preview);
+        assert!(!cfg.api.providers["openai"].live_preview);
     }
 
     #[test]

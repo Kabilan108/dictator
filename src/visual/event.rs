@@ -30,6 +30,7 @@ impl std::fmt::Display for StateValue {
 pub enum Event {
     State(StateEvent),
     Meter(MeterEvent),
+    Preview(PreviewEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +67,27 @@ pub struct MeterEvent {
     pub peak: f64,
 }
 
+/// A live preview of the running recording. Only the newest matters: the
+/// sink keeps one per client and replaces it rather than queueing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewEvent {
+    /// Rises with each preview of a recording; an older one is stale.
+    pub seq: u64,
+    /// Words two previews in a row agreed on.
+    #[serde(default)]
+    pub text: String,
+    /// The newest words, which may still change.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tentative: String,
+    /// The preview covers only the newest part of a longer recording.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 pub fn new_state_event(
     value: StateValue,
     recording_duration: Option<Duration>,
@@ -94,6 +116,12 @@ impl From<StateEvent> for Event {
 impl From<MeterEvent> for Event {
     fn from(event: MeterEvent) -> Self {
         Event::Meter(event)
+    }
+}
+
+impl From<PreviewEvent> for Event {
+    fn from(event: PreviewEvent) -> Self {
+        Event::Preview(event)
     }
 }
 
@@ -159,6 +187,43 @@ mod tests {
                 .with_text("hello")
                 .into()
         );
+    }
+
+    #[test]
+    fn previews_serialize_without_empty_fields_and_read_back() {
+        let full: Event = PreviewEvent {
+            seq: 3,
+            text: "Okay, so the plan".into(),
+            tentative: "for tomor".into(),
+            truncated: true,
+        }
+        .into();
+        let line = serde_json::to_string(&full).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"preview","seq":3,"text":"Okay, so the plan","tentative":"for tomor","truncated":true}"#
+        );
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), full);
+
+        let settled: Event = PreviewEvent {
+            seq: 4,
+            text: "Okay.".into(),
+            tentative: String::new(),
+            truncated: false,
+        }
+        .into();
+        assert_eq!(
+            serde_json::to_string(&settled).unwrap(),
+            r#"{"type":"preview","seq":4,"text":"Okay."}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Event>(
+                r#"{"type":"preview","seq":4,"text":"Okay.","future":1}"#
+            )
+            .unwrap(),
+            settled
+        );
+        assert!(serde_json::from_str::<Event>(r#"{"type":"preview","text":"no seq"}"#).is_err());
     }
 
     #[test]

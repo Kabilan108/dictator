@@ -24,6 +24,8 @@ pub use super::capture::{LevelObserver, LevelSample, calculate_level};
 
 /// How long stop waits beyond the tail for late audio before finalizing.
 const TAIL_GRACE: Duration = Duration::from_millis(500);
+/// A preview window whose loudest span stays below this level is not sent.
+pub const PREVIEW_SILENCE_DBFS: f64 = -45.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecorderState {
@@ -59,6 +61,25 @@ pub enum StopOutcome {
         verdict: Verdict,
         summary: CaptureSummary,
     },
+}
+
+/// The newest audio of a running recording, encoded for a live preview.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewAudio {
+    /// 16-bit PCM WAV.
+    pub wav: Vec<u8>,
+    /// Offset of the window's first sample from the recording's first.
+    pub window_start_sample: u64,
+    /// Samples the recording holds so far.
+    pub total_samples: u64,
+    pub sample_rate: u32,
+}
+
+impl PreviewAudio {
+    /// Whether older audio of the recording fell outside the window.
+    pub fn truncated(&self) -> bool {
+        self.window_start_sample > 0
+    }
 }
 
 struct Session {
@@ -397,6 +418,47 @@ impl Recorder {
         })
     }
 
+    /// The newest `max_window` of the running recording as WAV, or `None`
+    /// when there is no recording, too little audio or only silence.
+    ///
+    /// Never takes the control lock, so a stop or cancel never waits behind
+    /// a preview; the timeline is locked only to copy the window.
+    pub fn snapshot_preview(&self, max_window: Duration) -> Option<PreviewAudio> {
+        let stream = {
+            let inner = self.inner.lock().unwrap();
+            if inner.state != RecorderState::Recording {
+                return None;
+            }
+            Arc::clone(&inner.session.as_ref()?.stream)
+        };
+        let max_samples = samples_for(max_window, self.options.sample_rate) as usize;
+        let snapshot = stream
+            .shared()
+            .timeline
+            .lock()
+            .unwrap()
+            .snapshot_tail(max_samples)?;
+        drop(stream);
+
+        let rate = snapshot.sample_rate;
+        if duration_for(snapshot.samples.len(), rate) < timeline::MIN_SPEECH {
+            return None;
+        }
+        let window = samples_for(GATE_WINDOW, rate) as usize;
+        if timeline::loudest_window_dbfs(&snapshot.samples, window) < PREVIEW_SILENCE_DBFS {
+            return None;
+        }
+        let window_start_sample = snapshot.window_start_sample;
+        let total_samples = snapshot.total_samples;
+        let wav = self.encode_samples_to_wav(snapshot.samples).ok()?;
+        Some(PreviewAudio {
+            wav,
+            window_start_sample,
+            total_samples,
+            sample_rate: rate,
+        })
+    }
+
     /// Takes the error that ended the active recording's capture, once.
     pub fn take_error(&self) -> Option<String> {
         let mut inner = self.inner.lock().unwrap();
@@ -660,6 +722,63 @@ mod tests {
         assert!((summary.loudest_dbfs - -6.02).abs() < 0.1, "{summary:?}");
         let pcm_bytes = wav.len() - 44;
         assert_eq!(pcm_bytes, samples_for(summary.audio, 16_000) as usize * 2);
+        recorder.close().unwrap();
+    }
+
+    #[test]
+    fn preview_snapshots_encode_the_newest_audio_without_the_control_lock() {
+        let (_directory, capture) = loud_capture();
+        let recorder = warm_recorder_with(capture, Duration::from_millis(700));
+        let window = Duration::from_secs(15);
+        assert!(recorder.snapshot_preview(window).is_none(), "not recording");
+
+        recorder.start(Instant::now()).unwrap();
+        let mut whole = None;
+        wait_for(|| {
+            whole = recorder.snapshot_preview(window);
+            whole
+                .as_ref()
+                .is_some_and(|whole| whole.total_samples >= 8_000)
+        });
+        let whole = whole.unwrap();
+        assert!(!whole.truncated());
+        assert_eq!(whole.sample_rate, 16_000);
+        assert_eq!(&whole.wav[..4], b"RIFF");
+        assert_eq!(whole.wav.len() - 44, whole.total_samples as usize * 2);
+        {
+            // A stop in progress holds the control lock; previews go on.
+            let _control = recorder.control.lock().unwrap();
+            assert!(recorder.snapshot_preview(window).is_some());
+        }
+
+        let tail = recorder
+            .snapshot_preview(Duration::from_millis(400))
+            .unwrap();
+        assert!(tail.truncated());
+        assert_eq!(tail.wav.len() - 44, 6_400 * 2);
+        assert_eq!(
+            tail.window_start_sample + 6_400,
+            tail.total_samples,
+            "the window ends at the newest sample"
+        );
+        assert!(
+            recorder
+                .snapshot_preview(Duration::from_millis(200))
+                .is_none(),
+            "too short to transcribe"
+        );
+
+        recorder.cancel().unwrap();
+        assert!(recorder.snapshot_preview(window).is_none(), "cancelled");
+        recorder.close().unwrap();
+    }
+
+    #[test]
+    fn preview_snapshots_skip_silence() {
+        let recorder = warm_recorder_with(shell_capture(LIVE_SILENCE), PREROLL);
+        recorder.start(Instant::now()).unwrap();
+        assert!(recorder.snapshot_preview(Duration::from_secs(15)).is_none());
+        recorder.cancel().unwrap();
         recorder.close().unwrap();
     }
 

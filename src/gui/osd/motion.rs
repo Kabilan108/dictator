@@ -2,13 +2,17 @@
 //! the content inside it, which fades and slides in layers so a state's
 //! content leaves while the next one arrives. The dot scope is one object
 //! across recording and transcribing: it slides between their layouts on
-//! its own spring instead of cross-fading. Stepped once per display frame on
-//! closed-form springs, so the motion is the same at any frame rate.
+//! its own spring instead of cross-fading. A live preview never changes the
+//! island: its words are written on the slate, a separate component that
+//! undocks from behind the island once it is open and docks back before the
+//! island goes. Stepped once per display frame on closed-form springs, so the
+//! motion is the same at any frame rate.
 
 use rune::Spring;
 
 use super::model::{Mode, Model};
 use super::placement::Placement;
+use super::slate::{Column, Slate};
 
 /// The pause between one content leaving and the next arriving.
 const HANDOFF: f64 = 0.1;
@@ -89,7 +93,7 @@ impl Content {
             Mode::Recording { provider, .. } => Content::Recording {
                 provider: provider.clone(),
             },
-            Mode::Transcribing { duration_ms } => Content::Transcribing {
+            Mode::Transcribing { duration_ms, .. } => Content::Transcribing {
                 duration_ms: *duration_ms,
             },
             Mode::Pasted { transcript, .. } => Content::Pasted {
@@ -154,6 +158,8 @@ pub(super) struct Motion {
     pub(super) scope: Track,
     /// The dot scope's left edge from the island's centre.
     pub(super) scope_x: Track,
+    /// The live transcript, beside the island.
+    pub(super) slate: Slate,
     pub(super) layers: Vec<Layer>,
     tab_until: f64,
 }
@@ -171,20 +177,21 @@ impl Motion {
             rise: Track::at(if attached { 0.0 } else { -SINK }),
             scope: Track::at(0.0),
             scope_x: Track::at(0.0),
+            slate: Slate::default(),
             layers: Vec::new(),
             tab_until: 0.0,
         }
     }
 
-    /// Whether the island is back in its edge, or gone, with nothing left to
-    /// draw.
+    /// Whether the island is back in its edge, or gone, and the slate has
+    /// docked, with nothing left to draw.
     pub(super) fn retracted(&self) -> bool {
         let away = if self.placement.attached() {
             self.height.target == 0.0 && self.height.x < 0.25
         } else {
             self.fade.target == 0.0 && self.fade.x < 0.02
         };
-        away && self.layers.is_empty() && self.scope.x < 0.02
+        away && self.layers.is_empty() && self.scope.x < 0.02 && self.slate.docked()
     }
 
     /// Whether the scope is on its way out rather than in.
@@ -192,14 +199,16 @@ impl Motion {
         self.scope.target == 0.0
     }
 
-    /// Advances one frame. `fit` lays out a content. Returns whether
-    /// anything still moves.
+    /// Advances one frame. `fit` lays out a content; `column` is the text
+    /// column the slate writes a live preview to. Returns whether anything
+    /// still moves.
     pub(super) fn step(
         &mut self,
         model: &Model,
         now: f64,
         dt: f32,
         fit: impl Fn(&Content) -> Fit,
+        column: &Column,
     ) -> bool {
         let wanted = Content::of(&model.mode);
         let current = self.layers.last().filter(|layer| !layer.leaving());
@@ -251,8 +260,25 @@ impl Motion {
         self.layers
             .retain(|layer| !(layer.leaving() && layer.presence.x < 0.02));
         self.step_scope(wanted.as_ref(), fitted, dt);
+        let preview = model
+            .preview()
+            .filter(|_| wanted.as_ref().is_some_and(Content::scoped));
+        let arrived = self
+            .layers
+            .last()
+            .is_some_and(|layer| !layer.leaving() && layer.presence.x > 0.5);
+        let held = matches!(wanted, Some(Content::Transcribing { .. }));
+        let writing = self.slate.step(
+            model.recording_id(),
+            preview,
+            held,
+            opened && arrived,
+            dt,
+            column,
+        );
 
         tabbing
+            || writing
             || !self.width.settled(0.05)
             || !self.height.settled(0.05)
             || !self.tint.settled(1e-3)
@@ -357,7 +383,7 @@ impl Motion {
 mod tests {
     use super::*;
     use crate::gui::osd::model::Input;
-    use crate::visual::{StateValue, new_state_event};
+    use crate::visual::{PreviewEvent, StateValue, new_state_event};
 
     const FRAME: f32 = 1.0 / 120.0;
 
@@ -374,12 +400,42 @@ mod tests {
         Fit { size, scope }
     }
 
+    /// Forty characters to a line.
+    fn column() -> Column<'static> {
+        Column {
+            width: 400.0,
+            advance: &|text: &str| text.chars().count() as f32 * 10.0,
+        }
+    }
+
+    fn preview(model: &mut Model, seq: u64, text: &str, at: f64) {
+        model.apply(
+            Input::Preview(PreviewEvent {
+                seq,
+                text: text.into(),
+                tentative: String::new(),
+                truncated: false,
+            }),
+            at,
+        );
+    }
+
+    fn speaking(model: &mut Model, at: f64) {
+        model.apply(
+            Input::Meter {
+                rms: 0.05,
+                peak: 0.3,
+            },
+            at,
+        );
+    }
+
     /// Runs `seconds` of frames, returning the widest and narrowest widths seen.
     fn run(motion: &mut Motion, model: &Model, from: f64, seconds: f64) -> (f32, f32) {
         let (mut widest, mut narrowest) = (f32::MIN, f32::MAX);
         let mut t = from;
         while t < from + seconds {
-            motion.step(model, t, FRAME, fit);
+            motion.step(model, t, FRAME, fit, &column());
             widest = widest.max(motion.width.x);
             narrowest = narrowest.min(motion.width.x);
             t += f64::from(FRAME);
@@ -404,7 +460,10 @@ mod tests {
             let (widest, _) = run(&mut motion, &model, 0.09, 1.5);
             assert!(widest > 244.0, "springs past its width: {widest}");
             assert!((motion.width.x - 240.0).abs() < 0.05);
-            assert!(!motion.step(&model, 1.6, FRAME, fit), "settles still");
+            assert!(
+                !motion.step(&model, 1.6, FRAME, fit, &column()),
+                "settles still"
+            );
         }
     }
 
@@ -420,7 +479,7 @@ mod tests {
         let mut highest = f32::MIN;
         let mut t = 0.12;
         while t < 1.6 {
-            motion.step(&model, t, FRAME, fit);
+            motion.step(&model, t, FRAME, fit, &column());
             highest = highest.max(motion.rise.x);
             t += f64::from(FRAME);
         }
@@ -432,7 +491,7 @@ mod tests {
         let mut t = 1.6;
         let mut faded_while_wide = false;
         while !motion.retracted() {
-            motion.step(&model, t, FRAME, fit);
+            motion.step(&model, t, FRAME, fit, &column());
             faded_while_wide |= motion.fade.x < 0.9 && motion.width.x > dot.0 + CLOSING;
             t += f64::from(FRAME);
             assert!(t < 3.0, "never left");
@@ -459,7 +518,7 @@ mod tests {
         state(&mut model, StateValue::Transcribing, 1.5);
         let mut t = 1.5;
         while t < 2.5 {
-            motion.step(&model, t, FRAME, fit);
+            motion.step(&model, t, FRAME, fit, &column());
             assert!(motion.scope.x > 0.97, "at {t}: {}", motion.scope.x);
             t += f64::from(FRAME);
         }
@@ -479,7 +538,7 @@ mod tests {
         state(&mut model, StateValue::Recording, 0.0);
         let mut t = 0.0;
         while t < 1.0 {
-            motion.step(&model, t, FRAME, fit);
+            motion.step(&model, t, FRAME, fit, &column());
             let layer = motion.layers[0].presence.x;
             assert!(
                 motion.scope.x <= layer + 0.05,
@@ -506,7 +565,7 @@ mod tests {
         state(&mut model, StateValue::Transcribing, 1.0);
         let mut t = 1.0;
         while t < 2.0 {
-            motion.step(&model, t, FRAME, fit);
+            motion.step(&model, t, FRAME, fit, &column());
             let strong = motion
                 .layers
                 .iter()
@@ -522,6 +581,190 @@ mod tests {
         ));
         let (_, narrowest) = run(&mut motion, &model, 2.0, 0.1);
         assert!((narrowest - 190.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_preview_undocks_the_slate_and_leaves_the_island_as_it_was() {
+        for placement in [Placement::Floating, Placement::Bottom, Placement::Top] {
+            let mut motion = Motion::new(placement);
+            let mut model = Model::default();
+            state(&mut model, StateValue::Recording, 0.0);
+            speaking(&mut model, 0.5);
+            run(&mut motion, &model, 0.0, 1.5);
+            assert!(motion.slate.docked());
+            let born = motion.layers[0].born;
+            let scope = motion.scope_x.x;
+
+            preview(&mut model, 1, "Okay so the plan for tomorrow", 1.5);
+            let mut t = 1.5;
+            while t < 3.0 {
+                motion.step(&model, t, FRAME, fit, &column());
+                assert_eq!(motion.layers.len(), 1, "{placement:?} at {t}: a handoff");
+                assert!(motion.layers[0].presence.x > 0.97, "{placement:?} at {t}");
+                assert!(
+                    (motion.width.x - 240.0).abs() < 0.05 && motion.height.x == 40.0,
+                    "{placement:?} at {t}: the island moved to {} by {}",
+                    motion.width.x,
+                    motion.height.x
+                );
+                assert!(
+                    (motion.scope_x.x - scope).abs() < 0.05,
+                    "{placement:?} at {t}: the scope moved"
+                );
+                assert!(motion.scope.x > 0.97, "{placement:?} at {t}");
+                t += f64::from(FRAME);
+            }
+            assert_eq!(motion.layers[0].born, born);
+            assert!((motion.slate.presence.x - 1.0).abs() < 1e-3);
+            assert_eq!(motion.slate.lines.len(), 1);
+            assert!(
+                !motion.step(&model, 3.0, FRAME, fit, &column()),
+                "{placement:?}: settles still"
+            );
+        }
+    }
+
+    #[test]
+    fn the_slate_waits_for_the_island_to_open() {
+        let mut motion = Motion::new(Placement::Floating);
+        let mut model = Model::default();
+        state(&mut model, StateValue::Recording, 0.0);
+        preview(&mut model, 1, "Okay so", 0.0);
+        let mut t = 0.0;
+        while t < 1.5 {
+            motion.step(&model, t, FRAME, fit, &column());
+            if motion.slate.presence.x > 0.0 {
+                assert!(
+                    motion.width.x >= 240.0 * OPENED && motion.layers[0].presence.x > 0.5,
+                    "at {t}: out before the island opened"
+                );
+            }
+            t += f64::from(FRAME);
+        }
+        assert!((motion.slate.presence.x - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_slate_stays_through_transcribing_dims_and_docks_with_the_paste() {
+        let mut motion = Motion::new(Placement::Floating);
+        let mut model = Model::default();
+        state(&mut model, StateValue::Recording, 0.0);
+        speaking(&mut model, 0.5);
+        preview(&mut model, 1, "Okay so the plan for tomorrow", 1.0);
+        run(&mut motion, &model, 0.0, 2.0);
+        assert_eq!(motion.slate.dim.x, 0.0);
+
+        state(&mut model, StateValue::Transcribing, 2.0);
+        let mut t = 2.0;
+        while t < 3.0 {
+            motion.step(&model, t, FRAME, fit, &column());
+            assert!(
+                motion.slate.presence.x > 0.97,
+                "at {t}: {}",
+                motion.slate.presence.x
+            );
+            assert!(motion.scope.x > 0.97);
+            t += f64::from(FRAME);
+        }
+        assert_eq!(motion.slate.dim.x, 1.0);
+
+        model.apply(
+            Input::State(new_state_event(StateValue::Typing, None, "").with_text("Okay.")),
+            3.0,
+        );
+        run(&mut motion, &model, 3.0, 0.5);
+        assert!(motion.slate.docked(), "docked before the paste has settled");
+        assert!(
+            !motion.slate.lines.is_empty(),
+            "the docking slate keeps its words"
+        );
+        run(&mut motion, &model, 3.5, 1.0);
+        assert!(
+            (motion.width.x - 420.0).abs() < 0.05,
+            "the paste sizes the island"
+        );
+    }
+
+    #[test]
+    fn the_overlay_stays_until_both_the_island_and_the_slate_have_gone() {
+        for placement in [Placement::Floating, Placement::Bottom, Placement::Top] {
+            let mut motion = Motion::new(placement);
+            let mut model = Model::default();
+            state(&mut model, StateValue::Recording, 0.0);
+            speaking(&mut model, 0.5);
+            preview(&mut model, 1, "Okay so the plan for tomorrow", 1.0);
+            run(&mut motion, &model, 0.0, 2.0);
+            assert!(!motion.retracted());
+
+            state(&mut model, StateValue::Idle, 2.0);
+            let mut t = 2.0;
+            while !motion.retracted() {
+                motion.step(&model, t, FRAME, fit, &column());
+                t += f64::from(FRAME);
+                assert!(t < 4.0, "{placement:?}: never left");
+            }
+            assert!(motion.slate.docked(), "{placement:?}");
+            assert!(motion.layers.is_empty(), "{placement:?}");
+
+            // A slate still out keeps the overlay up on its own.
+            motion.slate.presence = Track {
+                x: 0.4,
+                v: 0.0,
+                target: 0.0,
+            };
+            assert!(!motion.retracted(), "{placement:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_recording_starts_on_a_clean_slate() {
+        let mut motion = Motion::new(Placement::Top);
+        let mut model = Model::default();
+        state(&mut model, StateValue::Recording, 0.0);
+        speaking(&mut model, 0.5);
+        let long = "Okay so the plan for tomorrow is to finish the provider switcher first";
+        preview(&mut model, 1, long, 1.0);
+        run(&mut motion, &model, 0.0, 2.0);
+        assert_eq!(motion.slate.rows.x, 2.0);
+
+        model.apply(
+            Input::State(new_state_event(StateValue::Typing, None, "").with_text("Okay.")),
+            3.0,
+        );
+        run(&mut motion, &model, 3.0, 1.0);
+        state(&mut model, StateValue::Idle, 4.0);
+        model.tick(4.3);
+        run(&mut motion, &model, 4.3, 1.5);
+        assert!(motion.retracted());
+
+        motion.reset();
+        state(&mut model, StateValue::Recording, 6.0);
+        speaking(&mut model, 6.5);
+        preview(&mut model, 1, "Short", 6.5);
+        run(&mut motion, &model, 6.0, 2.0);
+        assert_eq!(motion.slate.rows.x, 1.0, "a new recording starts small");
+        assert_eq!(motion.slate.lines[0].text, "Short");
+
+        // Recording again while the last slate is still out.
+        state(&mut model, StateValue::Transcribing, 8.0);
+        state(&mut model, StateValue::Recording, 8.1);
+        run(&mut motion, &model, 8.1, 0.05);
+        assert_eq!(motion.slate.presence.target, 0.0, "the old words leave");
+        preview(&mut model, 1, "Again", 8.2);
+        run(&mut motion, &model, 8.2, 2.0);
+        assert_eq!(motion.slate.lines[0].text, "Again");
+        assert!((motion.slate.presence.x - 1.0).abs() < 1e-3);
+
+        // Batched restart (Idle -> Recording -> new seq=1 preview) before any
+        // motion frame observes preview=None.
+        state(&mut model, StateValue::Idle, 10.2);
+        state(&mut model, StateValue::Recording, 10.21);
+        preview(&mut model, 1, "Fresh batch", 10.22);
+        run(&mut motion, &model, 10.22, 1.0);
+        assert_eq!(motion.slate.lines.len(), 1);
+        assert_eq!(motion.slate.lines[0].text, "Fresh batch");
+        assert_eq!(motion.slate.rows.x, 1.0);
+        assert!((motion.slate.presence.x - 1.0).abs() < 1e-3);
     }
 
     #[test]

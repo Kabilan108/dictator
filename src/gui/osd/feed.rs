@@ -76,11 +76,15 @@ fn push(shared: &Weak<Mutex<Shared>>, input: Input) -> bool {
     let waker = {
         let mut shared = shared.lock().unwrap();
         if shared.queue.len() >= QUEUE_CAPACITY {
-            let meter = shared
-                .queue
-                .iter()
-                .position(|(_, queued)| matches!(queued, Input::Meter { .. }));
-            shared.queue.remove(meter.unwrap_or(0));
+            // A newer meter sample or preview stands in for a dropped one;
+            // nothing stands in for a state.
+            let position = |matching: fn(&Input) -> bool| {
+                shared.queue.iter().position(|(_, queued)| matching(queued))
+            };
+            let dropped = position(|input| matches!(input, Input::Meter { .. }))
+                .or_else(|| position(|input| matches!(input, Input::Preview(_))))
+                .unwrap_or(0);
+            shared.queue.remove(dropped);
         }
         shared.queue.push_back((Instant::now(), input));
         shared.waker.clone()
@@ -98,13 +102,14 @@ pub(super) fn parse(line: &str) -> Option<Input> {
             rms: meter.rms as f32,
             peak: meter.peak as f32,
         },
+        Event::Preview(preview) => Input::Preview(preview),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::visual::{StateValue, new_state_event};
+    use crate::visual::{PreviewEvent, StateValue, new_state_event};
 
     #[test]
     fn parses_daemon_events() {
@@ -129,6 +134,15 @@ mod tests {
                     None,
                     "timed out",
                 ))),
+            ),
+            (
+                r#"{"type":"preview","seq":2,"text":"Okay so","tentative":"the","truncated":true}"#,
+                Some(Input::Preview(PreviewEvent {
+                    seq: 2,
+                    text: "Okay so".into(),
+                    tentative: "the".into(),
+                    truncated: true,
+                })),
             ),
             (
                 r#"{"type":"meter","rms":0.5,"peak":0.75}"#,
@@ -210,5 +224,46 @@ mod tests {
         let drained = feed.drain();
         assert_eq!(drained.len(), QUEUE_CAPACITY);
         assert_eq!(drained[0].1, first);
+    }
+
+    #[test]
+    fn a_full_queue_drops_previews_after_meters_and_before_state() {
+        let feed = Feed::default();
+        let shared = Arc::downgrade(&feed.shared);
+        let preview = |seq| {
+            Input::Preview(PreviewEvent {
+                seq,
+                text: String::new(),
+                tentative: "word".into(),
+                truncated: false,
+            })
+        };
+        let first = Input::State(new_state_event(StateValue::Recording, None, ""));
+        push(&shared, first.clone());
+        push(
+            &shared,
+            Input::Meter {
+                rms: 0.1,
+                peak: 0.2,
+            },
+        );
+        for seq in 1..QUEUE_CAPACITY as u64 {
+            push(&shared, preview(seq));
+        }
+        let last = Input::State(new_state_event(StateValue::Transcribing, None, ""));
+        push(&shared, last.clone());
+        push(&shared, preview(QUEUE_CAPACITY as u64));
+        let drained: Vec<Input> = feed.drain().into_iter().map(|(_, input)| input).collect();
+        assert_eq!(drained.len(), QUEUE_CAPACITY);
+        assert_eq!(drained[0], first);
+        assert!(
+            !drained
+                .iter()
+                .any(|input| matches!(input, Input::Meter { .. })),
+            "the meter sample went first"
+        );
+        assert_eq!(drained[1], preview(3), "then the oldest previews");
+        assert_eq!(drained[QUEUE_CAPACITY - 2], last);
+        assert_eq!(drained[QUEUE_CAPACITY - 1], preview(QUEUE_CAPACITY as u64));
     }
 }

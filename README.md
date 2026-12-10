@@ -629,6 +629,23 @@ Removing the last term leaves an empty list, which turns boosting off. Delete th
 
 The daemon checks the file before each request and rereads it only when it changed, so edits apply to the next transcription without a restart. Before sending, it trims each term and drops anything siren would reject with a 400, logging a warning: empty terms, terms over 64 characters, terms with control or invisible characters, case-insensitive duplicates, and terms past the 200th. If the file cannot be parsed, the daemon logs a warning and sends no field. The CLI and the desktop app refuse invalid terms when you add them.
 
+### Live previews
+
+When a provider sets `live_preview: true` (default `false`) and `enable_osd` is true, the daemon streams rolling 15-second snapshots of the active recording to `<endpoint>/preview` (e.g. [siren](https://github.com/Kabilan108/siren)'s `POST /v1/audio/transcriptions/preview`) and renders live captions inside `dictator-osd` while you speak:
+
+```json
+"siren": {
+  "endpoint": "https://siren.example/v1/audio/transcriptions",
+  "key": "${env:SIREN_API_KEY}",
+  "model": "CohereLabs/cohere-transcribe-2.0",
+  "live_preview": true
+}
+```
+
+- Previews are display-only in `dictator-osd`; the final pasted text still comes from a clean full-recording pass on stop (`typing.rs`), with any in-flight preview cancelled immediately on hotkey release.
+- Confirmed words (agreed across consecutive updates or settled on a pause) appear in primary ink, while trailing tentative words appear muted; rolling windows scroll from the left with a leading `…`. Live word splitting and tail cropping currently assume space-separated scripts.
+- If a server responds `404` or `405` to the preview endpoint, Dictator disables previews for the rest of that recording without affecting final transcription.
+
 When `enable_osd` is true, the daemon emits visual OSD events on `$XDG_RUNTIME_DIR/dictator/osd.sock`, falling back to `/tmp/dictator-$UID/osd.sock` when `XDG_RUNTIME_DIR` is unavailable.
 
 ### Visual OSD Events
@@ -638,6 +655,7 @@ The OSD socket emits newline-delimited JSON. A new client receives a current sta
 ```json
 {"type":"state","value":"recording","recording_duration_ms":0,"provider":"openai"}
 {"type":"meter","rms":0.03,"peak":0.2}
+{"type":"preview","seq":4,"text":"Ship the overlay behind a","tentative":"feature flag","truncated":false}
 {"type":"state","value":"transcribing","recording_duration_ms":4820}
 {"type":"state","value":"typing","text":"Ship the overlay behind a feature flag first."}
 {"type":"state","value":"error","message":"transcription failed"}
@@ -645,14 +663,15 @@ The OSD socket emits newline-delimited JSON. A new client receives a current sta
 ```
 
 `provider` names the provider the recording will be transcribed with, chosen
-when it started. `text` is the text being pasted. Both are omitted when empty,
-as are the other optional fields, and a client should ignore fields it does
-not know. The socket is readable only by your user, which is why it may carry
-transcript text.
+when it started. `text` is the text being pasted (or the settled live preview
+text on `preview` events, with optional `tentative` words and `truncated` flag).
+Optional fields are omitted when empty/false, and a client should ignore fields
+or event types it does not know. The socket is readable only by your user,
+which is why it may carry transcript text.
 
 A recording that the daemon discards as too short or silent goes from `transcribing` straight to `idle`.
 
-State events are delivered in order to healthy connected clients. Meter events are best effort: if the OSD falls behind, Dictator keeps only the latest pending meter sample.
+State events are delivered in order to healthy connected clients. Preview and meter events are best effort: if the OSD falls behind, Dictator keeps only the latest pending preview and meter sample (and preserves the latest preview across `recording` → `transcribing` until the final paste or reset).
 
 A production-ready QuickShell reference client is available in `examples/quickshell-osd`.
 
