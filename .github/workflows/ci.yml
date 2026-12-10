@@ -22,7 +22,31 @@ jobs:
           python3 scripts/version.py
           python3 -m unittest discover -s scripts -p 'test_*.py'
           test "$(nix eval .#default.version --raw)" = "$(python3 scripts/version.py)"
+      # mr boxington keys its cache on the rustc it finds on PATH, so put the
+      # dev shell's toolchain there before the action runs, not the runner's.
+      - name: Put the dev shell's Rust toolchain on PATH
+        run: |
+          nix develop --command bash -c 'dirname "$(command -v cargo)"; dirname "$(command -v rustc)"' >> "$GITHUB_PATH"
+      - uses: jdx/mr-boxington-action@v1
+      # `nix develop` puts its own cargo first on PATH, so each build step puts
+      # mbx's Cargo shim ahead of it. The shim then runs the next cargo on PATH,
+      # the dev shell's. CARGO=mbx would not work: make exports it, and mbx
+      # reads $CARGO as the real Cargo to run.
+      - name: Install the mbx Cargo shim
+        run: |
+          mbx setup
+          echo "MBX_SHIM_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin" >> "$GITHUB_ENV"
       - name: Check formatting and lints
-        run: nix develop --command make check-gui
+        run: |
+          nix develop --command bash -euc '
+            export PATH="$MBX_SHIM_DIR:$PATH"
+            test "$(command -v cargo)" = "$MBX_SHIM_DIR/cargo"
+            exec make check-gui
+          '
       - name: Run tests
-        run: nix develop --command make test-gui
+        run: |
+          nix develop --command bash -euc '
+            export PATH="$MBX_SHIM_DIR:$PATH"
+            test "$(command -v cargo)" = "$MBX_SHIM_DIR/cargo"
+            exec make test-gui
+          '
