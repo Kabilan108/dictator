@@ -560,6 +560,7 @@ async fn providers_list_and_switch_over_ipc() {
             key: "siren-secret".into(),
             model: "large-v3".into(),
             send_vocabulary: true,
+            live_preview: false,
         },
     );
     api.active_provider = "siren".into();

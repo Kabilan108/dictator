@@ -8,16 +8,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::audio::{
-    CaptureSummary, LevelSample, Recorder, StopOutcome, TranscriptionRequest, WhisperClient,
-    write_audio_data,
+    CaptureSummary, LevelSample, PreviewAudio, PreviewOutcome, PreviewRequest, Recorder,
+    StopOutcome, TranscriptionRequest, WhisperClient, write_audio_data,
 };
 use crate::ipc::{self, CommandHandler, DaemonState, Server, StatusData};
 use crate::notifier::Notifier;
+use crate::preview::{self, PreviewSource};
 use crate::provider::{self, ProviderCheck, ProviderSelector, ProviderSummary};
 use crate::storage::Db;
 use crate::typing::Typer;
 use crate::utils::{Config, NotificationMode, get_path_to_recording};
-use crate::visual::{self, Sink, SocketSink, StateEvent, StateValue};
+use crate::visual::{self, PreviewEvent, Sink, SocketSink, StateEvent, StateValue};
 
 pub const ERROR_DISPLAY_DURATION: Duration = Duration::from_secs(5);
 pub const OSD_METER_UPDATE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
@@ -51,6 +52,8 @@ impl State {
         if expected_operation_id.is_some_and(|expected| expected != operation.id) {
             return None;
         }
+        // Under the state lock, so no preview is published after this.
+        operation.preview_cancel.cancel();
         self.state = DaemonState::Transcribing;
         self.recording_duration = recording_duration;
         self.revision = self.revision.wrapping_add(1);
@@ -96,6 +99,9 @@ impl State {
 struct Operation {
     id: u64,
     cancel: CancellationToken,
+    /// Stops the recording's live previews: on stop, before the final
+    /// transcription starts, and with `cancel`.
+    preview_cancel: CancellationToken,
     /// Chosen when the recording or retry started; a later switch applies to
     /// the next one.
     provider: String,
@@ -107,6 +113,7 @@ impl Operation {
     fn new(id: u64, cancel: CancellationToken, provider: String) -> Self {
         Self {
             id,
+            preview_cancel: cancel.child_token(),
             cancel,
             provider,
             text: String::new(),
@@ -1106,6 +1113,7 @@ impl Daemon {
         debug!("starting recording");
         self.reset_audio_level();
         let provider = self.providers.active();
+        let previews = self.previews_enabled(&provider);
         if let Err(err) = self.recorder.start(received_at) {
             error!(err = %err, "failed to start recording");
             self.persist_capture_failure(&provider, Duration::ZERO, &format!("{err:#}"));
@@ -1115,23 +1123,64 @@ impl Daemon {
         self.recovered_retry_text.lock().unwrap().take();
 
         let cancel = self.shutdown_cancel.child_token();
-        let (operation_id, revision) = {
+        let (operation_id, revision, preview_cancel) = {
             let mut state = self.state.write().unwrap();
             state.next_operation_id = state.next_operation_id.wrapping_add(1).max(1);
             let operation_id = state.next_operation_id;
-            state.operation = Some(Operation::new(operation_id, cancel.clone(), provider));
+            let operation = Operation::new(operation_id, cancel.clone(), provider.clone());
+            let preview_cancel = operation.preview_cancel.clone();
+            state.operation = Some(operation);
             state.state = DaemonState::Recording;
             state.last_error = None;
             state.recording_duration = Duration::ZERO;
             state.revision = state.revision.wrapping_add(1);
-            (operation_id, state.revision)
+            (operation_id, state.revision, preview_cancel)
         };
 
         self.publish_osd_state();
         self.notify_state(DaemonState::Recording, revision);
         self.start_recording_timeout(operation_id);
-        info!(operation_id, "recording started");
+        if previews {
+            self.start_preview(operation_id, preview_cancel, provider);
+        }
+        info!(operation_id, previews, "recording started");
         Ok(())
+    }
+
+    /// Live previews need the OSD to show them and a provider that serves
+    /// them.
+    fn previews_enabled(&self, provider: &str) -> bool {
+        self.config.enable_osd
+            && matches!(*self.visual_sink.read().unwrap(), Sink::Socket(_))
+            && self.providers.live_preview(provider)
+    }
+
+    fn start_preview(
+        self: &Arc<Self>,
+        operation_id: u64,
+        cancel: CancellationToken,
+        provider: String,
+    ) {
+        let session = preview::Session {
+            id: uuid::Uuid::new_v4().to_string(),
+            model: self
+                .providers
+                .model(&provider)
+                .unwrap_or_default()
+                .to_owned(),
+            provider,
+        };
+        let source = Arc::new(LivePreview {
+            daemon: Arc::downgrade(self),
+            operation_id,
+            cancel: cancel.clone(),
+        });
+        self.spawn_background(preview::run(
+            source,
+            cancel,
+            session,
+            preview::Timing::default(),
+        ));
     }
 
     fn start_retry_locked(self: &Arc<Self>, requested_id: Option<i64>) -> Result<i64> {
@@ -1454,6 +1503,61 @@ impl Daemon {
     }
 }
 
+/// The daemon side of one recording's live previews.
+struct LivePreview {
+    daemon: Weak<Daemon>,
+    operation_id: u64,
+    cancel: CancellationToken,
+}
+
+impl PreviewSource for LivePreview {
+    fn level(&self) -> LevelSample {
+        self.daemon
+            .upgrade()
+            .map_or_else(LevelSample::default, |daemon| {
+                *daemon.latest_level.lock().unwrap()
+            })
+    }
+
+    fn snapshot(&self, window: Duration) -> Option<PreviewAudio> {
+        self.daemon.upgrade()?.recorder.snapshot_preview(window)
+    }
+
+    fn send(
+        &self,
+        cancel: &CancellationToken,
+        request: PreviewRequest,
+    ) -> impl std::future::Future<Output = Result<PreviewOutcome>> + Send {
+        let daemon = self.daemon.upgrade();
+        let cancel = cancel.clone();
+        async move {
+            let daemon = daemon.ok_or_else(|| anyhow!("daemon stopped"))?;
+            daemon
+                .transcriber
+                .transcribe_preview(&cancel, &request)
+                .await
+        }
+    }
+
+    /// Publishes under the state lock, so a stop, which cancels previews
+    /// under the same lock, never sees one after its transcribing state.
+    fn publish(&self, event: PreviewEvent) -> bool {
+        let Some(daemon) = self.daemon.upgrade() else {
+            return false;
+        };
+        let state = daemon.state.read().unwrap();
+        if self.cancel.is_cancelled()
+            || state.state != DaemonState::Recording
+            || !state.matches_operation(self.operation_id)
+        {
+            return false;
+        }
+        let sink = daemon.visual_sink.read().unwrap().clone();
+        sink.publish(event);
+        true
+    }
+}
+
 // ---- CommandHandler ----------------------------------------------------
 
 impl CommandHandler for Arc<Daemon> {
@@ -1650,6 +1754,10 @@ mod tests {
     use crate::utils::default_config;
 
     fn daemon_fixture() -> (Arc<Daemon>, tempfile::TempDir) {
+        daemon_with(|_| {})
+    }
+
+    fn daemon_with(configure: impl FnOnce(&mut Config)) -> (Arc<Daemon>, tempfile::TempDir) {
         let mut config = default_config();
         config.enable_osd = false;
         config.notifications = NotificationMode::All;
@@ -1660,8 +1768,10 @@ mod tests {
                 key: "local-key".into(),
                 model: "local-model".into(),
                 send_vocabulary: false,
+                live_preview: false,
             },
         );
+        configure(&mut config);
         let recorder = Recorder::for_test(config.audio.clone());
         let transcriber = WhisperClient::new(&config.api).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1826,6 +1936,22 @@ mod tests {
                 .is_none()
         );
         assert_eq!(timeout_first.state, DaemonState::Transcribing);
+    }
+
+    #[test]
+    fn claiming_a_recording_stops_its_previews_but_not_its_transcription() {
+        let mut state = state_with_operation(7, DaemonState::Recording);
+        let operation = state.operation.clone().unwrap();
+        assert!(!operation.preview_cancel.is_cancelled());
+        assert!(state.claim_recording(Some(6), Duration::ZERO).is_none());
+        assert!(
+            !operation.preview_cancel.is_cancelled(),
+            "a stale claim leaves them"
+        );
+
+        state.claim_recording(Some(7), Duration::ZERO).unwrap();
+        assert!(operation.preview_cancel.is_cancelled());
+        assert!(!operation.cancel.is_cancelled());
     }
 
     #[test]
@@ -2463,5 +2589,222 @@ mod tests {
             owner.join().unwrap(),
             "shutdown starved an unrelated Tokio timer"
         );
+    }
+
+    /// A preview source whose request never answers, and says when the
+    /// worker dropped it.
+    struct Stalled {
+        live: LivePreview,
+        sent: Arc<Notify>,
+        dropped: Arc<Notify>,
+    }
+
+    struct DropSignal(Arc<Notify>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    impl PreviewSource for Stalled {
+        fn level(&self) -> LevelSample {
+            LevelSample {
+                rms: 0.1,
+                peak: 0.2,
+            }
+        }
+
+        fn snapshot(&self, _window: Duration) -> Option<PreviewAudio> {
+            Some(PreviewAudio {
+                wav: b"RIFF".to_vec(),
+                window_start_sample: 0,
+                total_samples: 16_000,
+                sample_rate: 16_000,
+            })
+        }
+
+        fn send(
+            &self,
+            _cancel: &CancellationToken,
+            _request: PreviewRequest,
+        ) -> impl std::future::Future<Output = Result<PreviewOutcome>> + Send {
+            let guard = DropSignal(Arc::clone(&self.dropped));
+            self.sent.notify_one();
+            async move {
+                let _guard = guard;
+                std::future::pending::<Result<PreviewOutcome>>().await
+            }
+        }
+
+        fn publish(&self, event: PreviewEvent) -> bool {
+            self.live.publish(event)
+        }
+    }
+
+    fn preview_event(seq: u64) -> PreviewEvent {
+        PreviewEvent {
+            seq,
+            text: "Ship".into(),
+            tentative: "it".into(),
+            truncated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn previews_need_the_osd_and_a_provider_that_serves_them() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for enable_osd in [true, false] {
+            let (daemon, dir) = daemon_with(|config| {
+                config.enable_osd = enable_osd;
+                config.api.providers.get_mut("local").unwrap().live_preview = true;
+            });
+            assert!(!daemon.previews_enabled("local"), "no OSD socket yet");
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let sink = SocketSink::with_path(None, dir.path().join("private/osd.sock")).unwrap();
+            *daemon.visual_sink.write().unwrap() = Sink::Socket(sink);
+            assert_eq!(daemon.previews_enabled("local"), enable_osd);
+            assert!(!daemon.previews_enabled("openai"), "off by default");
+            assert!(!daemon.previews_enabled("missing"));
+            daemon.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_drops_the_preview_in_flight_and_starts_the_final_pass_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncBufReadExt;
+
+        let (daemon, dir) = daemon_fixture();
+        let operation = Operation::new(5, daemon.shutdown_cancel.child_token(), "local".into());
+        let preview_cancel = operation.preview_cancel.clone();
+        let operation_cancel = operation.cancel.clone();
+        {
+            let mut state = daemon.state.write().unwrap();
+            state.state = DaemonState::Recording;
+            state.operation = Some(operation);
+            state.next_operation_id = 5;
+        }
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let snapshot_daemon = Arc::downgrade(&daemon);
+        let snapshot: visual::SnapshotFn =
+            Arc::new(move || snapshot_daemon.upgrade().unwrap().osd_snapshot());
+        let sink =
+            SocketSink::with_path(Some(snapshot), dir.path().join("private/osd.sock")).unwrap();
+        let stream = tokio::net::UnixStream::connect(sink.socket_path())
+            .await
+            .unwrap();
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut next_event = async || {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+                .await
+                .expect("no OSD event")
+                .unwrap();
+            serde_json::from_str::<visual::Event>(&line).unwrap()
+        };
+        assert!(matches!(next_event().await, visual::Event::State(_)));
+        *daemon.visual_sink.write().unwrap() = Sink::Socket(sink);
+
+        let live = || LivePreview {
+            daemon: Arc::downgrade(&daemon),
+            operation_id: 5,
+            cancel: preview_cancel.clone(),
+        };
+        assert!(live().publish(preview_event(1)));
+        assert_eq!(next_event().await, visual::Event::Preview(preview_event(1)));
+        let stale = LivePreview {
+            operation_id: 4,
+            ..live()
+        };
+        assert!(
+            !stale.publish(preview_event(2)),
+            "another operation's preview"
+        );
+
+        let sent = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        let source = Arc::new(Stalled {
+            live: live(),
+            sent: Arc::clone(&sent),
+            dropped: Arc::clone(&dropped),
+        });
+        daemon.spawn_background(preview::run(
+            source,
+            preview_cancel.clone(),
+            preview::Session {
+                id: "test".into(),
+                provider: "local".into(),
+                model: "local-model".into(),
+            },
+            preview::Timing {
+                warmup: Duration::ZERO,
+                tick: Duration::from_millis(5),
+                ..preview::Timing::default()
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(1), sent.notified())
+            .await
+            .expect("the worker never sent a preview");
+
+        let stop_daemon = Arc::clone(&daemon);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || {
+                let _command = stop_daemon.command_lock.lock().unwrap();
+                stop_daemon.stop_recording_locked(Some(5), Instant::now())
+            }),
+        )
+        .await
+        .expect("stop waited for the preview")
+        .unwrap()
+        .unwrap();
+        assert!(preview_cancel.is_cancelled());
+        assert!(!operation_cancel.is_cancelled(), "the final pass goes on");
+        assert!(daemon.pipeline.lock().unwrap().is_some());
+        tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+            .await
+            .expect("the request in flight was not dropped");
+
+        assert!(
+            !live().publish(preview_event(3)),
+            "no preview after the stop"
+        );
+        assert!(matches!(
+            next_event().await,
+            visual::Event::State(StateEvent {
+                value: StateValue::Transcribing,
+                ..
+            })
+        ));
+        let pipeline = daemon.pipeline.lock().unwrap().take().unwrap();
+        pipeline.task.await.unwrap();
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_errors_and_shutdown_stop_previews() {
+        let (daemon, _dir) = daemon_fixture();
+        let start = |id: u64| {
+            let operation = Operation::new(id, daemon.shutdown_cancel.child_token(), String::new());
+            let preview_cancel = operation.preview_cancel.clone();
+            let mut state = daemon.state.write().unwrap();
+            state.state = DaemonState::Recording;
+            state.operation = Some(operation);
+            preview_cancel
+        };
+
+        let cancelled = start(1);
+        daemon.cancel_operation_locked().unwrap();
+        assert!(cancelled.is_cancelled());
+
+        let failed = start(2);
+        daemon.handle_error_locked(Some(2), "recording failed: unplugged".into());
+        assert!(failed.is_cancelled());
+
+        let shut_down = start(3);
+        daemon.shutdown().await.unwrap();
+        assert!(shut_down.is_cancelled());
     }
 }

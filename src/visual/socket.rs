@@ -51,6 +51,9 @@ pub fn default_socket_path() -> PathBuf {
 
 struct Client {
     reliable: mpsc::Sender<Event>,
+    /// Previews and meter samples are coalesced: a slow client gets the
+    /// newest one and is never dropped for them.
+    latest_preview: Mutex<Option<PreviewEvent>>,
     latest_meter: Mutex<Option<MeterEvent>>,
     wake: Arc<Notify>,
     done: CancellationToken,
@@ -68,6 +71,19 @@ impl Client {
             }
             Err(_) => false,
         }
+    }
+
+    fn publish_preview(&self, event: PreviewEvent) {
+        *self.latest_preview.lock().unwrap() = Some(event);
+        self.wake.notify_one();
+    }
+
+    fn clear_preview(&self) {
+        *self.latest_preview.lock().unwrap() = None;
+    }
+
+    fn take_preview(&self) -> Option<PreviewEvent> {
+        self.latest_preview.lock().unwrap().take()
     }
 
     fn publish_meter(&self, event: MeterEvent) {
@@ -92,6 +108,32 @@ struct SinkState {
     clients: Vec<Arc<Client>>,
     state_generation: u64,
     latest_state: Option<StateEvent>,
+    /// The current recording's newest preview, for clients that connect
+    /// while it records or transcribes.
+    latest_preview: Option<PreviewEvent>,
+}
+
+impl SinkState {
+    /// Whether `next` ends the current preview: any state but recording and
+    /// transcribing, and a recording that is starting rather than going on.
+    fn preview_ends(&self, next: &StateEvent) -> bool {
+        let current = self.latest_state.as_ref().map(|state| state.value);
+        match next.value {
+            StateValue::Transcribing => false,
+            StateValue::Recording => current != Some(StateValue::Recording),
+            StateValue::Idle | StateValue::Typing | StateValue::Error => true,
+        }
+    }
+
+    /// Whether a preview may be shown in the current state.
+    fn previewing(&self) -> bool {
+        self.latest_state.as_ref().is_none_or(|state| {
+            matches!(
+                state.value,
+                StateValue::Recording | StateValue::Transcribing
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +196,7 @@ impl SocketSink {
                 clients: Vec::new(),
                 state_generation: 0,
                 latest_state: None,
+                latest_preview: None,
             }),
             accept_task: Mutex::new(None),
         });
@@ -175,9 +218,27 @@ impl SocketSink {
 
     pub fn publish(&self, event: Event) {
         let mut state = self.state.lock().unwrap();
-        if let Event::State(state_event) = &event {
-            state.state_generation = state.state_generation.wrapping_add(1);
-            state.latest_state = Some(state_event.clone());
+        let mut ends_preview = false;
+        match &event {
+            Event::State(state_event) => {
+                ends_preview = state.preview_ends(state_event);
+                if ends_preview {
+                    state.latest_preview = None;
+                }
+                state.state_generation = state.state_generation.wrapping_add(1);
+                state.latest_state = Some(state_event.clone());
+            }
+            Event::Preview(preview) => {
+                if !state.previewing() {
+                    debug!(
+                        seq = preview.seq,
+                        "dropping a preview after its recording ended"
+                    );
+                    return;
+                }
+                state.latest_preview = Some(preview.clone());
+            }
+            Event::Meter(_) => {}
         }
 
         let mut dropped: Vec<usize> = Vec::new();
@@ -187,12 +248,16 @@ impl SocketSink {
                     if state_event.value != StateValue::Recording {
                         client.clear_meter();
                     }
+                    if ends_preview {
+                        client.clear_preview();
+                    }
                     if !client.publish_reliable(event.clone()) {
                         debug!(event = %state_event.value, "dropping slow OSD client");
                         dropped.push(idx);
                     }
                 }
                 Event::Meter(meter) => client.publish_meter(meter.clone()),
+                Event::Preview(preview) => client.publish_preview(preview.clone()),
             }
         }
 
@@ -230,6 +295,7 @@ impl SocketSink {
         let (tx, rx) = mpsc::channel::<Event>(RELIABLE_QUEUE_SIZE);
         let client = Arc::new(Client {
             reliable: tx,
+            latest_preview: Mutex::new(None),
             latest_meter: Mutex::new(None),
             wake: Arc::new(Notify::new()),
             done: CancellationToken::new(),
@@ -288,9 +354,19 @@ impl SocketSink {
                     .expect("a changed state generation has a cached event")
                     .into();
             }
+            let previewing = matches!(
+                &snapshot,
+                Event::State(StateEvent {
+                    value: StateValue::Recording | StateValue::Transcribing,
+                    ..
+                })
+            );
             if !client.publish_reliable(snapshot) {
                 client.close();
                 return None;
+            }
+            if previewing && let Some(preview) = state.latest_preview.clone() {
+                client.publish_preview(preview);
             }
 
             state.clients.push(Arc::clone(&client));
@@ -384,6 +460,13 @@ async fn run_client(client: Arc<Client>, stream: UnixStream, mut reliable: mpsc:
             }
             Err(mpsc::error::TryRecvError::Disconnected) => break,
             Err(mpsc::error::TryRecvError::Empty) => {}
+        }
+
+        if let Some(preview) = client.take_preview() {
+            if !write_event(&mut writer, &Event::Preview(preview)).await {
+                break;
+            }
+            continue;
         }
 
         if let Some(meter) = client.take_meter() {
@@ -497,4 +580,199 @@ fn remove_socket_if_owned(socket_path: &Path, expected: SocketIdentity) -> Resul
     }
     std::fs::remove_file(socket_path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    use super::*;
+
+    fn preview(seq: u64) -> PreviewEvent {
+        PreviewEvent {
+            seq,
+            text: format!("words {seq}"),
+            tentative: String::new(),
+            truncated: false,
+        }
+    }
+
+    fn state(value: StateValue) -> Event {
+        new_state_event(value, None, "").into()
+    }
+
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn cached(sink: &SocketSink) -> Option<u64> {
+        sink.state
+            .lock()
+            .unwrap()
+            .latest_preview
+            .as_ref()
+            .map(|preview| preview.seq)
+    }
+
+    async fn next_event(reader: &mut BufReader<UnixStream>) -> Event {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .expect("no event arrived")
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_cached_preview_lives_from_recording_through_transcribing() {
+        let dir = private_dir();
+        let sink = SocketSink::with_path(None, dir.path().join("d/osd.sock")).unwrap();
+        sink.publish(state(StateValue::Recording));
+        sink.publish(preview(1).into());
+        assert_eq!(cached(&sink), Some(1));
+        sink.publish(state(StateValue::Recording));
+        assert_eq!(
+            cached(&sink),
+            Some(1),
+            "a repeated recording state keeps it"
+        );
+        sink.publish(state(StateValue::Transcribing));
+        assert_eq!(cached(&sink), Some(1), "the final pass keeps showing it");
+        sink.publish(preview(2).into());
+        assert_eq!(cached(&sink), Some(2));
+
+        for ends in [StateValue::Typing, StateValue::Error, StateValue::Idle] {
+            sink.publish(state(StateValue::Recording));
+            sink.publish(preview(3).into());
+            sink.publish(state(ends));
+            assert_eq!(cached(&sink), None, "{ends} ends it");
+            sink.publish(preview(4).into());
+            assert_eq!(
+                cached(&sink),
+                None,
+                "a late preview after {ends} is dropped"
+            );
+        }
+
+        sink.publish(state(StateValue::Transcribing));
+        sink.publish(preview(5).into());
+        sink.publish(state(StateValue::Recording));
+        assert_eq!(cached(&sink), None, "a new recording starts without one");
+        sink.close().await.unwrap();
+    }
+
+    #[test]
+    fn a_client_keeps_only_its_newest_preview() {
+        let (reliable, _rx) = mpsc::channel(RELIABLE_QUEUE_SIZE);
+        let client = Client {
+            reliable,
+            latest_preview: Mutex::new(None),
+            latest_meter: Mutex::new(None),
+            wake: Arc::new(Notify::new()),
+            done: CancellationToken::new(),
+        };
+        for seq in 1..=50 {
+            client.publish_preview(preview(seq));
+        }
+        assert_eq!(client.take_preview(), Some(preview(50)));
+        assert_eq!(client.take_preview(), None);
+        client.publish_preview(preview(51));
+        client.clear_preview();
+        assert_eq!(client.take_preview(), None);
+    }
+
+    #[tokio::test]
+    async fn a_client_is_sent_states_then_its_preview_then_its_meter() {
+        let (tx, rx) = mpsc::channel(RELIABLE_QUEUE_SIZE);
+        let client = Arc::new(Client {
+            reliable: tx,
+            latest_preview: Mutex::new(None),
+            latest_meter: Mutex::new(None),
+            wake: Arc::new(Notify::new()),
+            done: CancellationToken::new(),
+        });
+        client.publish_meter(new_meter_event(0.1, 0.2));
+        client.publish_preview(preview(9));
+        assert!(client.publish_reliable(state(StateValue::Recording)));
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(run_client(Arc::clone(&client), ours, rx));
+        let mut reader = BufReader::new(theirs);
+        assert!(matches!(next_event(&mut reader).await, Event::State(_)));
+        assert_eq!(next_event(&mut reader).await, Event::Preview(preview(9)));
+        assert!(matches!(next_event(&mut reader).await, Event::Meter(_)));
+        client.close();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_connecting_mid_dictation_gets_the_preview_after_its_snapshot() {
+        let dir = private_dir();
+        let current = Arc::new(Mutex::new(StateValue::Recording));
+        let snapshot_state = Arc::clone(&current);
+        let snapshot: SnapshotFn =
+            Arc::new(move || new_state_event(*snapshot_state.lock().unwrap(), None, ""));
+        let path = dir.path().join("d/osd.sock");
+        let sink = SocketSink::with_path(Some(snapshot), path.clone()).unwrap();
+        sink.publish(state(StateValue::Recording));
+        sink.publish(preview(3).into());
+        *current.lock().unwrap() = StateValue::Transcribing;
+        sink.publish(state(StateValue::Transcribing));
+
+        let mut late = BufReader::new(UnixStream::connect(&path).await.unwrap());
+        assert!(matches!(
+            next_event(&mut late).await,
+            Event::State(StateEvent {
+                value: StateValue::Transcribing,
+                ..
+            })
+        ));
+        assert_eq!(next_event(&mut late).await, Event::Preview(preview(3)));
+
+        *current.lock().unwrap() = StateValue::Idle;
+        sink.publish(state(StateValue::Idle));
+        let mut after = BufReader::new(UnixStream::connect(&path).await.unwrap());
+        assert!(matches!(next_event(&mut after).await, Event::State(_)));
+        let mut line = String::new();
+        let extra =
+            tokio::time::timeout(Duration::from_millis(150), after.read_line(&mut line)).await;
+        assert!(extra.is_err(), "an idle client got a stale preview: {line}");
+        sink.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_preview_burst_is_coalesced_without_dropping_the_client() {
+        let dir = private_dir();
+        let path = dir.path().join("d/osd.sock");
+        let sink = SocketSink::with_path(None, path.clone()).unwrap();
+        let mut reader = BufReader::new(UnixStream::connect(&path).await.unwrap());
+        assert!(matches!(next_event(&mut reader).await, Event::State(_)));
+
+        sink.publish(state(StateValue::Recording));
+        for seq in 1..=500 {
+            sink.publish(preview(seq).into());
+        }
+        sink.publish(state(StateValue::Transcribing));
+        let mut last_seq = 0;
+        let mut states = Vec::new();
+        while states.len() < 2 {
+            match next_event(&mut reader).await {
+                Event::Preview(preview) => {
+                    assert!(preview.seq > last_seq, "{} after {last_seq}", preview.seq);
+                    last_seq = preview.seq;
+                }
+                Event::State(state) => states.push(state.value),
+                Event::Meter(_) => {}
+            }
+        }
+        assert_eq!(states, [StateValue::Recording, StateValue::Transcribing]);
+        if last_seq < 500 {
+            assert_eq!(next_event(&mut reader).await, Event::Preview(preview(500)));
+        }
+        assert_eq!(sink.state.lock().unwrap().clients.len(), 1, "never dropped");
+        sink.close().await.unwrap();
+    }
 }

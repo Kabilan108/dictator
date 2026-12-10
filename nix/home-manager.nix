@@ -141,8 +141,10 @@ in
       default = null;
       description = ''
         Configuration for Dictator written to config.json. Provider entries pass
-        through as written, including `send_vocabulary`, which sends the glossary
-        in $XDG_DATA_HOME/dictator/glossary.json to providers that accept it.
+        through as written, including `send_vocabulary` (sends the glossary in
+        $XDG_DATA_HOME/dictator/glossary.json to providers that accept it) and
+        `live_preview` (streams rolling 15 s previews to `<endpoint>/preview`
+        for `dictator-osd`; both default to false).
         `api.active_provider` is the default provider; `dictator provider use`
         switches the running daemon to another configured provider and saves
         the choice in $XDG_CONFIG_HOME/dictator/runtime.json, without a rebuild.
