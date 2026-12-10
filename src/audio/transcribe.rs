@@ -98,38 +98,26 @@ impl WhisperClient {
         self
     }
 
-    pub async fn transcribe(
-        &self,
-        cancel: &CancellationToken,
-        req: &TranscriptionRequest,
-    ) -> Result<TranscriptionResponse> {
-        if cancel.is_cancelled() {
-            bail!("transcription cancelled");
-        }
-        debug!(filename = %req.filename, "starting transcription request");
-
-        let provider_name = if req.provider.is_empty() {
+    fn resolve_target<'a>(
+        &'a self,
+        provider_override: &'a str,
+        model_override: &'a str,
+    ) -> Result<(&'a str, &'a crate::utils::Provider, &'a str, Option<String>)> {
+        let provider_name = if provider_override.is_empty() {
             self.config.active_provider.as_str()
         } else {
-            req.provider.as_str()
+            provider_override
         };
         let Some(provider) = self.config.providers.get(provider_name) else {
             bail!("provider '{provider_name}' not found");
         };
-
         if let Some(problem) = crate::provider::provider_problem(provider) {
             bail!("provider '{provider_name}' cannot be used: {problem}");
         }
-
-        let mut model = req.model.as_str();
-        if model.is_empty() {
-            model = provider.model.as_str();
-        }
-        if model.is_empty() {
-            model = "distil-large-v3";
-        }
-
-        let url = normalize_endpoint(&provider.endpoint);
+        let model = [model_override, provider.model.as_str()]
+            .into_iter()
+            .find(|model| !model.is_empty())
+            .unwrap_or("distil-large-v3");
         let vocabulary = if provider.send_vocabulary {
             self.vocabulary.current()
         } else {
@@ -142,6 +130,22 @@ impl WhisperClient {
             })
             .transpose()
             .map_err(|err| anyhow!("failed to encode vocabulary: {err}"))?;
+        Ok((provider_name, provider, model, vocabulary))
+    }
+
+    pub async fn transcribe(
+        &self,
+        cancel: &CancellationToken,
+        req: &TranscriptionRequest,
+    ) -> Result<TranscriptionResponse> {
+        if cancel.is_cancelled() {
+            bail!("transcription cancelled");
+        }
+        debug!(filename = %req.filename, "starting transcription request");
+
+        let (provider_name, provider, model, vocabulary) =
+            self.resolve_target(&req.provider, &req.model)?;
+        let url = normalize_endpoint(&provider.endpoint);
 
         let mut attempts = 0;
         let resp = loop {
@@ -215,21 +219,7 @@ impl WhisperClient {
         if cancel.is_cancelled() {
             bail!("preview cancelled");
         }
-        let provider_name = if req.provider.is_empty() {
-            self.config.active_provider.as_str()
-        } else {
-            req.provider.as_str()
-        };
-        let Some(provider) = self.config.providers.get(provider_name) else {
-            bail!("provider '{provider_name}' not found");
-        };
-        if let Some(problem) = crate::provider::provider_problem(provider) {
-            bail!("provider '{provider_name}' cannot be used: {problem}");
-        }
-        let model = [req.model.as_str(), provider.model.as_str()]
-            .into_iter()
-            .find(|model| !model.is_empty())
-            .unwrap_or("distil-large-v3");
+        let (_, provider, model, vocabulary) = self.resolve_target(&req.provider, &req.model)?;
 
         let mut form = Form::new()
             .part(
@@ -245,11 +235,7 @@ impl WhisperClient {
         if !req.language.is_empty() {
             form = form.text("language", req.language.clone());
         }
-        if provider.send_vocabulary
-            && let Some(terms) = self.vocabulary.current()
-        {
-            let terms = serde_json::to_string(&terms)
-                .map_err(|err| anyhow!("failed to encode vocabulary: {err}"))?;
+        if let Some(terms) = vocabulary {
             form = form.text("vocabulary", terms);
         }
 

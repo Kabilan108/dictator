@@ -48,7 +48,7 @@ impl Default for Timing {
 
 /// Why a preview was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerKind {
+pub(crate) enum TriggerKind {
     /// The user is still speaking: the newest words may change.
     Cadence,
     /// The user paused: every word so far is settled.
@@ -58,7 +58,7 @@ pub enum TriggerKind {
 /// Decides when to send a preview from the microphone level over time.
 /// Times are offsets from the start of the recording.
 #[derive(Debug, Default)]
-pub struct Trigger {
+pub(crate) struct Trigger {
     timing: Timing,
     last_speech: Option<Duration>,
     /// Speech was heard since the last preview went out.
@@ -154,7 +154,7 @@ fn words(text: &str) -> Vec<Word> {
 }
 
 /// The keys of the words of `text`, as [`split_stable_tentative`] compares them.
-pub fn word_keys(text: &str) -> Vec<String> {
+pub(crate) fn word_keys(text: &str) -> Vec<String> {
     words(text).into_iter().map(|word| word.key).collect()
 }
 
@@ -197,7 +197,11 @@ fn anchored(previous: &[String], current: &[Word]) -> usize {
 /// `rolling` says the window starts at a later sample than the previous
 /// one's, so they are aligned on shared words rather than compared from
 /// their first.
-pub fn split_stable_tentative(previous: &[String], text: &str, rolling: bool) -> (String, String) {
+pub(crate) fn split_stable_tentative(
+    previous: &[String],
+    text: &str,
+    rolling: bool,
+) -> (String, String) {
     let current = words(text);
     let agreed = if rolling {
         anchored(previous, &current)
@@ -213,7 +217,7 @@ pub fn split_stable_tentative(previous: &[String], text: &str, rolling: bool) ->
 
 /// Remembers the previous preview to split the next one.
 #[derive(Debug, Default)]
-pub struct Stabilizer {
+pub(crate) struct Stabilizer {
     previous: Vec<String>,
     previous_window_start: u64,
 }
