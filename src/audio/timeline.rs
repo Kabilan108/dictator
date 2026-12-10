@@ -94,6 +94,17 @@ impl Captured {
     }
 }
 
+/// The newest audio of a running recording, copied for a live preview.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PreviewSnapshot {
+    pub samples: Vec<f32>,
+    /// Offset of `samples[0]` from the recording's first sample.
+    pub window_start_sample: u64,
+    /// Samples the recording holds so far.
+    pub total_samples: u64,
+    pub sample_rate: u32,
+}
+
 impl SessionCapture {
     fn append(&mut self, first: u64, samples: &[f32]) {
         let len = samples.len() as u64;
@@ -280,6 +291,23 @@ impl Timeline {
         self.session
             .as_ref()
             .map_or(0, |session| session.buffer.capacity())
+    }
+
+    /// Copies up to the newest `max_samples` of a recording that is still
+    /// running. `None` without one, or once its stop was marked.
+    pub fn snapshot_tail(&self, max_samples: usize) -> Option<PreviewSnapshot> {
+        let session = self
+            .session
+            .as_ref()
+            .filter(|session| session.end.is_none())?;
+        let total = session.buffer.len();
+        let start = total.saturating_sub(max_samples);
+        Some(PreviewSnapshot {
+            samples: session.buffer[start..].to_vec(),
+            window_start_sample: start as u64,
+            total_samples: total as u64,
+            sample_rate: self.sample_rate,
+        })
     }
 
     pub fn take_session(&mut self) -> Option<Captured> {
@@ -615,6 +643,71 @@ mod tests {
         let captured = timeline.take_session().unwrap();
         assert_eq!(captured.samples.len(), 6_400 + 3_200);
         assert_eq!(captured.speech_end, 6_400);
+    }
+
+    #[test]
+    fn snapshot_tail_copies_the_whole_recording_while_it_fits() {
+        let mut timeline = Timeline::new(RATE, 16_000);
+        let epoch = Instant::now();
+        assert_eq!(timeline.snapshot_tail(4_800), None, "idle");
+        feed(&mut timeline, epoch, 1_600);
+        assert_eq!(
+            timeline.snapshot_tail(4_800),
+            None,
+            "a warm ring is not a recording"
+        );
+
+        timeline.begin_session(epoch + ms(100), 0, usize::MAX);
+        feed(&mut timeline, epoch, 3_200);
+        let snapshot = timeline.snapshot_tail(4_800).unwrap();
+        assert_eq!(snapshot.samples.len(), 3_200);
+        assert_eq!(snapshot.samples.first(), Some(&1_600.0));
+        assert_eq!(snapshot.window_start_sample, 0);
+        assert_eq!(snapshot.total_samples, 3_200);
+        assert_eq!(snapshot.sample_rate, RATE);
+    }
+
+    #[test]
+    fn snapshot_tail_slides_with_the_newest_audio() {
+        let mut timeline = Timeline::new(RATE, 16_000);
+        let epoch = Instant::now();
+        feed(&mut timeline, epoch, 1_600);
+        timeline.begin_session(epoch + ms(100), 0, usize::MAX);
+        feed(&mut timeline, epoch, 8_000);
+        let first = timeline.snapshot_tail(4_800).unwrap();
+        assert_eq!(first.samples.len(), 4_800);
+        assert_eq!(first.window_start_sample, 3_200);
+        assert_eq!(first.total_samples, 8_000);
+        assert_eq!(first.samples.first(), Some(&(1_600.0 + 3_200.0)));
+        assert_eq!(first.samples.last(), Some(&(1_600.0 + 7_999.0)));
+
+        feed(&mut timeline, epoch, 1_600);
+        let second = timeline.snapshot_tail(4_800).unwrap();
+        assert_eq!(second.window_start_sample, 4_800);
+        assert_eq!(second.total_samples, 9_600);
+        assert!(
+            second
+                .samples
+                .windows(2)
+                .all(|pair| pair[1] == pair[0] + 1.0),
+            "the window is contiguous"
+        );
+        // Copying leaves the recording whole.
+        timeline.end_session(epoch + ms(700), 0);
+        assert_eq!(timeline.take_session().unwrap().samples.len(), 9_600);
+    }
+
+    #[test]
+    fn snapshot_tail_stops_once_the_stop_is_marked() {
+        let mut timeline = Timeline::new(RATE, 16_000);
+        let epoch = Instant::now();
+        feed(&mut timeline, epoch, 1_600);
+        timeline.begin_session(epoch + ms(100), 0, usize::MAX);
+        feed(&mut timeline, epoch, 3_200);
+        timeline.end_session(epoch + ms(200), 0);
+        assert_eq!(timeline.snapshot_tail(4_800), None);
+        timeline.take_session();
+        assert_eq!(timeline.snapshot_tail(4_800), None);
     }
 
     fn square(amplitude: f32, len: usize) -> Vec<f32> {

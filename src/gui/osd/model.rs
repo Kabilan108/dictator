@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use crate::visual::{StateEvent, StateValue};
+use crate::visual::{PreviewEvent, StateEvent, StateValue};
 
 /// Meter samples kept: a little over two seconds, more than the scope shows.
 const HISTORY: usize = 72;
@@ -26,7 +26,19 @@ const GATE_SILENCE_RMS: f32 = 0.003_162;
 pub(super) enum Input {
     State(StateEvent),
     Meter { rms: f32, peak: f32 },
+    Preview(PreviewEvent),
     Disconnected,
+}
+
+/// The newest live preview of a recording: the words two previews agreed
+/// on, then the newest, which may still change.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PreviewText {
+    pub(super) seq: u64,
+    pub(super) stable: String,
+    pub(super) tentative: String,
+    /// Older words of a long recording were left out of the preview.
+    pub(super) truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,15 +48,19 @@ pub(super) enum Mode {
         since: f64,
         base_ms: i64,
         provider: Option<String>,
+        preview: Option<PreviewText>,
     },
     /// The recording looked like one the gate drops: the island leaves at
     /// once, and comes back as transcribing if the daemon keeps at it.
     Discarding {
         since: f64,
         duration_ms: i64,
+        preview: Option<PreviewText>,
     },
+    /// The preview stays up while the whole recording is transcribed.
     Transcribing {
         duration_ms: i64,
+        preview: Option<PreviewText>,
     },
     Pasted {
         transcript: Option<String>,
@@ -92,13 +108,23 @@ impl Model {
         matches!(self.mode, Mode::Recording { .. })
     }
 
+    /// The live preview the island shows.
+    pub(super) fn preview(&self) -> Option<&PreviewText> {
+        match &self.mode {
+            Mode::Recording { preview, .. } | Mode::Transcribing { preview, .. } => {
+                preview.as_ref()
+            }
+            _ => None,
+        }
+    }
+
     /// The elapsed time a recording shows at `now`.
     pub(super) fn elapsed_ms(&self, now: f64) -> i64 {
         match self.mode {
             Mode::Recording { since, base_ms, .. } => {
                 base_ms + ((now - since).max(0.0) * 1000.0) as i64
             }
-            Mode::Transcribing { duration_ms } | Mode::Discarding { duration_ms, .. } => {
+            Mode::Transcribing { duration_ms, .. } | Mode::Discarding { duration_ms, .. } => {
                 duration_ms
             }
             _ => 0,
@@ -120,6 +146,39 @@ impl Model {
                 }
             }
             Input::State(event) => self.state(event, at),
+            Input::Preview(event) => self.update_preview(event),
+        }
+    }
+
+    /// Takes a newer preview of the current recording; an older or empty one
+    /// is dropped, and so is one with no recording to show it.
+    fn update_preview(&mut self, event: PreviewEvent) {
+        let (Mode::Recording { preview, .. }
+        | Mode::Discarding { preview, .. }
+        | Mode::Transcribing { preview, .. }) = &mut self.mode
+        else {
+            return;
+        };
+        if preview
+            .as_ref()
+            .is_some_and(|current| event.seq <= current.seq)
+            || (event.text.trim().is_empty() && event.tentative.trim().is_empty())
+        {
+            return;
+        }
+        *preview = Some(PreviewText {
+            seq: event.seq,
+            stable: event.text.trim().to_owned(),
+            tentative: event.tentative.trim().to_owned(),
+            truncated: event.truncated,
+        });
+    }
+
+    /// Moves the preview out of a recording that is ending.
+    fn take_preview(&mut self) -> Option<PreviewText> {
+        match &mut self.mode {
+            Mode::Recording { preview, .. } | Mode::Discarding { preview, .. } => preview.take(),
+            _ => None,
         }
     }
 
@@ -139,6 +198,7 @@ impl Model {
                         since: at,
                         base_ms: duration_ms.unwrap_or(0).max(0),
                         provider: non_blank(provider),
+                        preview: None,
                     };
                     self.loudest = 0.0;
                     self.levels.reset();
@@ -150,13 +210,18 @@ impl Model {
                 if matches!(self.mode, Mode::Transcribing { .. }) {
                     return;
                 }
+                let preview = self.take_preview();
                 self.mode = if was_recording && likely_discarded(duration_ms, self.loudest) {
                     Mode::Discarding {
                         since: at,
                         duration_ms,
+                        preview,
                     }
                 } else {
-                    Mode::Transcribing { duration_ms }
+                    Mode::Transcribing {
+                        duration_ms,
+                        preview,
+                    }
                 };
             }
             StateValue::Typing => {
@@ -195,11 +260,14 @@ impl Model {
             {
                 Some(Mode::Leaving)
             }
-            Mode::Discarding { since, duration_ms }
-                if now >= since + DISCARD_GRACE && self.daemon == StateValue::Transcribing =>
-            {
+            Mode::Discarding {
+                since,
+                duration_ms,
+                preview,
+            } if now >= since + DISCARD_GRACE && self.daemon == StateValue::Transcribing => {
                 Some(Mode::Transcribing {
                     duration_ms: *duration_ms,
+                    preview: preview.clone(),
                 })
             }
             _ => None,
@@ -368,7 +436,13 @@ mod tests {
         speak(&mut model, 0.1, 3.0);
         assert_eq!(model.elapsed_ms(2.1), 2000);
         model.apply(state(StateValue::Transcribing, Some(3000)), 3.1);
-        assert_eq!(model.mode, Mode::Transcribing { duration_ms: 3000 });
+        assert_eq!(
+            model.mode,
+            Mode::Transcribing {
+                duration_ms: 3000,
+                preview: None
+            }
+        );
         model.apply(
             Input::State(new_state_event(StateValue::Typing, None, "").with_text("Ship it.")),
             4.0,
@@ -437,7 +511,13 @@ mod tests {
         model.tick(0.5);
         assert!(matches!(model.mode, Mode::Discarding { .. }));
         model.tick(0.66);
-        assert_eq!(model.mode, Mode::Transcribing { duration_ms: 200 });
+        assert_eq!(
+            model.mode,
+            Mode::Transcribing {
+                duration_ms: 200,
+                preview: None
+            }
+        );
     }
 
     #[test]
@@ -446,7 +526,91 @@ mod tests {
         model.apply(state(StateValue::Recording, Some(0)), 0.0);
         speak(&mut model, 0.0, 0.5);
         model.apply(state(StateValue::Transcribing, Some(500)), 0.5);
-        assert_eq!(model.mode, Mode::Transcribing { duration_ms: 500 });
+        assert_eq!(
+            model.mode,
+            Mode::Transcribing {
+                duration_ms: 500,
+                preview: None
+            }
+        );
+    }
+
+    fn preview(seq: u64, text: &str, tentative: &str) -> Input {
+        Input::Preview(PreviewEvent {
+            seq,
+            text: text.into(),
+            tentative: tentative.into(),
+            truncated: false,
+        })
+    }
+
+    fn shown(model: &Model) -> Option<(u64, &str, &str)> {
+        model
+            .preview()
+            .map(|text| (text.seq, text.stable.as_str(), text.tentative.as_str()))
+    }
+
+    #[test]
+    fn a_preview_follows_the_recording_into_transcribing_and_ends_with_it() {
+        let mut model = Model::default();
+        model.apply(preview(1, "early", ""), 0.0);
+        assert_eq!(shown(&model), None, "no recording to show it");
+        model.apply(state(StateValue::Recording, Some(0)), 0.0);
+        speak(&mut model, 0.0, 2.0);
+        model.apply(preview(1, "", "Okay so"), 1.0);
+        model.apply(preview(2, "Okay so", "the plan"), 1.5);
+        assert_eq!(shown(&model), Some((2, "Okay so", "the plan")));
+        model.apply(preview(1, "stale", ""), 1.6);
+        model.apply(preview(2, "repeat", ""), 1.6);
+        model.apply(preview(3, " ", ""), 1.7);
+        assert_eq!(
+            shown(&model),
+            Some((2, "Okay so", "the plan")),
+            "older, repeated or empty"
+        );
+        model.apply(state(StateValue::Recording, Some(1800)), 1.8);
+        assert_eq!(
+            shown(&model),
+            Some((2, "Okay so", "the plan")),
+            "a snapshot keeps it"
+        );
+
+        model.apply(state(StateValue::Transcribing, Some(2000)), 2.0);
+        assert_eq!(shown(&model), Some((2, "Okay so", "the plan")));
+        model.apply(preview(3, "Okay so the plan.", ""), 2.1);
+        assert_eq!(shown(&model), Some((3, "Okay so the plan.", "")));
+        model.apply(
+            Input::State(new_state_event(StateValue::Typing, None, "").with_text("Okay.")),
+            2.4,
+        );
+        assert_eq!(shown(&model), None);
+
+        model.apply(state(StateValue::Recording, Some(0)), 5.0);
+        assert_eq!(shown(&model), None, "a new recording starts blank");
+        model.apply(preview(1, "", "again"), 5.5);
+        assert_eq!(shown(&model), Some((1, "", "again")));
+        model.apply(
+            Input::State(new_state_event(StateValue::Error, None, "")),
+            6.0,
+        );
+        assert_eq!(shown(&model), None);
+
+        model.apply(state(StateValue::Recording, Some(0)), 7.0);
+        model.apply(preview(1, "", "gone"), 7.5);
+        model.apply(Input::Disconnected, 8.0);
+        assert_eq!(shown(&model), None);
+    }
+
+    #[test]
+    fn a_preview_survives_a_recording_that_only_looked_gated() {
+        let mut model = Model::default();
+        model.apply(state(StateValue::Recording, Some(0)), 0.0);
+        model.apply(preview(1, "", "hm"), 0.1);
+        model.apply(state(StateValue::Transcribing, Some(250)), 0.25);
+        assert!(matches!(model.mode, Mode::Discarding { .. }));
+        assert_eq!(shown(&model), None, "not shown while away");
+        model.tick(0.8);
+        assert_eq!(shown(&model), Some((1, "", "hm")));
     }
 
     #[test]

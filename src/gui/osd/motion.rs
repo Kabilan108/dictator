@@ -2,12 +2,15 @@
 //! the content inside it, which fades and slides in layers so a state's
 //! content leaves while the next one arrives. The dot scope is one object
 //! across recording and transcribing: it slides between their layouts on
-//! its own spring instead of cross-fading. Stepped once per display frame on
-//! closed-form springs, so the motion is the same at any frame rate.
+//! its own spring instead of cross-fading. A live preview is the same: its
+//! caption strip is one object under the header row across recording and
+//! transcribing, and opening it only grows the shape, so the header's content
+//! never hands over. Stepped once per display frame on closed-form springs,
+//! so the motion is the same at any frame rate.
 
 use rune::Spring;
 
-use super::model::{Mode, Model};
+use super::model::{Mode, Model, PreviewText};
 use super::placement::Placement;
 
 /// The pause between one content leaving and the next arriving.
@@ -89,7 +92,7 @@ impl Content {
             Mode::Recording { provider, .. } => Content::Recording {
                 provider: provider.clone(),
             },
-            Mode::Transcribing { duration_ms } => Content::Transcribing {
+            Mode::Transcribing { duration_ms, .. } => Content::Transcribing {
                 duration_ms: *duration_ms,
             },
             Mode::Pasted { transcript, .. } => Content::Pasted {
@@ -110,6 +113,8 @@ pub(super) struct Fit {
     /// Where the dot scope's left edge sits from the island's, for content
     /// that shows it.
     pub(super) scope: Option<f32>,
+    /// A header row with a live caption under it.
+    pub(super) captioned: bool,
 }
 
 pub(super) struct Layer {
@@ -154,6 +159,19 @@ pub(super) struct Motion {
     pub(super) scope: Track,
     /// The dot scope's left edge from the island's centre.
     pub(super) scope_x: Track,
+    /// The live caption's presence, 0 to 1.
+    pub(super) caption: Track,
+    /// 0 while recording, 1 once the caption only waits for the final pass.
+    pub(super) caption_dim: Track,
+    /// The caption drawn, kept while it leaves.
+    pub(super) caption_text: Option<PreviewText>,
+    /// This dictation's header sits in a top row over a caption, until it
+    /// is gone; leaving layers keep it there.
+    pub(super) captioned: bool,
+    /// The largest captioned size this dictation reached. The shape never
+    /// shrinks below it while captioned, so words arriving never make it
+    /// wobble.
+    grown: (f32, f32),
     pub(super) layers: Vec<Layer>,
     tab_until: f64,
 }
@@ -171,6 +189,11 @@ impl Motion {
             rise: Track::at(if attached { 0.0 } else { -SINK }),
             scope: Track::at(0.0),
             scope_x: Track::at(0.0),
+            caption: Track::at(0.0),
+            caption_dim: Track::at(0.0),
+            caption_text: None,
+            captioned: false,
+            grown: (0.0, 0.0),
             layers: Vec::new(),
             tab_until: 0.0,
         }
@@ -184,7 +207,7 @@ impl Motion {
         } else {
             self.fade.target == 0.0 && self.fade.x < 0.02
         };
-        away && self.layers.is_empty() && self.scope.x < 0.02
+        away && self.layers.is_empty() && self.scope.x < 0.02 && self.caption.x < 0.02
     }
 
     /// Whether the scope is on its way out rather than in.
@@ -192,21 +215,29 @@ impl Motion {
         self.scope.target == 0.0
     }
 
-    /// Advances one frame. `fit` lays out a content. Returns whether
-    /// anything still moves.
+    /// Advances one frame. `fit` lays out a content with the live preview
+    /// it shows. Returns whether anything still moves.
     pub(super) fn step(
         &mut self,
         model: &Model,
         now: f64,
         dt: f32,
-        fit: impl Fn(&Content) -> Fit,
+        fit: impl Fn(&Content, Option<&PreviewText>) -> Fit,
     ) -> bool {
         let wanted = Content::of(&model.mode);
         let current = self.layers.last().filter(|layer| !layer.leaving());
         if wanted.as_ref() != current.map(|layer| &layer.content) {
             self.change(wanted.clone(), now);
         }
-        let fitted = wanted.as_ref().map(&fit);
+        let preview = model
+            .preview()
+            .filter(|_| wanted.as_ref().is_some_and(Content::scoped));
+        if let Some(preview) = preview {
+            self.caption_text = Some(preview.clone());
+        }
+        let fitted = wanted
+            .as_ref()
+            .map(|content| self.hold(fit(content, preview)));
 
         let tabbing = wanted.is_some() && now < self.tab_until;
         let target = match fitted {
@@ -251,6 +282,7 @@ impl Motion {
         self.layers
             .retain(|layer| !(layer.leaving() && layer.presence.x < 0.02));
         self.step_scope(wanted.as_ref(), fitted, dt);
+        self.step_caption(wanted.as_ref(), fitted, opened, dt);
 
         tabbing
             || !self.width.settled(0.05)
@@ -260,6 +292,8 @@ impl Motion {
             || !self.rise.settled(0.05)
             || !self.scope.settled(1e-3)
             || !self.scope_x.settled(0.05)
+            || !self.caption.settled(1e-3)
+            || !self.caption_dim.settled(1e-3)
             || self
                 .layers
                 .iter()
@@ -318,7 +352,50 @@ impl Motion {
         self.scope_x.step(SCOPE_SLIDE, dt);
     }
 
+    /// Holds a captioned layout at the largest size it has reached.
+    fn hold(&mut self, mut fitted: Fit) -> Fit {
+        if fitted.captioned {
+            self.captioned = true;
+            self.grown = (
+                self.grown.0.max(fitted.size.0),
+                self.grown.1.max(fitted.size.1),
+            );
+            fitted.size = self.grown;
+        }
+        fitted
+    }
+
+    /// The caption arrives once the shape has opened for it, stays across
+    /// recording and transcribing, dims for the final pass and leaves with
+    /// the first content that doesn't show it.
+    fn step_caption(
+        &mut self,
+        wanted: Option<&Content>,
+        fitted: Option<Fit>,
+        opened: bool,
+        dt: f32,
+    ) {
+        let shown = fitted.is_some_and(|fit| fit.captioned);
+        self.caption.target = if shown { 1.0 } else { 0.0 };
+        self.caption_dim.target = if matches!(wanted, Some(Content::Transcribing { .. })) {
+            1.0
+        } else {
+            0.0
+        };
+        if !shown || self.caption.x > 0.0 || opened {
+            let spring = if shown { CONTENT_IN } else { CONTENT_OUT };
+            self.caption.step(spring, dt);
+            self.caption.x = self.caption.x.max(0.0);
+        }
+        self.caption_dim.step(TINT, dt);
+    }
+
     fn change(&mut self, wanted: Option<Content>, now: f64) {
+        if matches!(wanted, Some(Content::Recording { .. })) {
+            self.captioned = false;
+            self.grown = (0.0, 0.0);
+            self.caption_text = None;
+        }
         let showing = self.layers.iter().any(|layer| layer.presence.x > 0.05);
         for layer in &mut self.layers {
             layer.presence.target = 0.0;
@@ -357,21 +434,59 @@ impl Motion {
 mod tests {
     use super::*;
     use crate::gui::osd::model::Input;
-    use crate::visual::{StateValue, new_state_event};
+    use crate::visual::{PreviewEvent, StateValue, new_state_event};
 
     const FRAME: f32 = 1.0 / 120.0;
 
     const RECORDING_SCOPE: f32 = 50.0;
     const TRANSCRIBING_SCOPE: f32 = 16.0;
 
-    fn fit(content: &Content) -> Fit {
+    /// A caption is 380 wide and one line for a short preview, 452 wide
+    /// and two lines for a long one.
+    fn fit(content: &Content, preview: Option<&PreviewText>) -> Fit {
         let (size, scope) = match content {
             Content::Recording { .. } => ((240.0, 40.0), Some(RECORDING_SCOPE)),
             Content::Transcribing { .. } => ((190.0, 40.0), Some(TRANSCRIBING_SCOPE)),
             Content::Pasted { .. } => ((420.0, 64.0), None),
             Content::Failed { .. } => ((360.0, 40.0), None),
         };
-        Fit { size, scope }
+        match preview {
+            Some(preview) => {
+                let long = preview.stable.len() + preview.tentative.len() > 20;
+                Fit {
+                    size: if long { (452.0, 90.0) } else { (380.0, 72.0) },
+                    scope,
+                    captioned: true,
+                }
+            }
+            None => Fit {
+                size,
+                scope,
+                captioned: false,
+            },
+        }
+    }
+
+    fn preview(model: &mut Model, seq: u64, text: &str, at: f64) {
+        model.apply(
+            Input::Preview(PreviewEvent {
+                seq,
+                text: text.into(),
+                tentative: String::new(),
+                truncated: false,
+            }),
+            at,
+        );
+    }
+
+    fn speaking(model: &mut Model, at: f64) {
+        model.apply(
+            Input::Meter {
+                rms: 0.05,
+                peak: 0.3,
+            },
+            at,
+        );
     }
 
     /// Runs `seconds` of frames, returning the widest and narrowest widths seen.
@@ -522,6 +637,121 @@ mod tests {
         ));
         let (_, narrowest) = run(&mut motion, &model, 2.0, 0.1);
         assert!((narrowest - 190.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_preview_grows_the_shape_without_handing_its_content_over() {
+        for placement in [Placement::Floating, Placement::Bottom, Placement::Top] {
+            let mut motion = Motion::new(placement);
+            let mut model = Model::default();
+            state(&mut model, StateValue::Recording, 0.0);
+            speaking(&mut model, 0.5);
+            run(&mut motion, &model, 0.0, 1.5);
+            assert!(!motion.captioned);
+            let born = motion.layers[0].born;
+
+            preview(&mut model, 1, "Okay so", 1.5);
+            let mut t = 1.5;
+            while t < 3.0 {
+                motion.step(&model, t, FRAME, fit);
+                assert_eq!(motion.layers.len(), 1, "{placement:?} at {t}: a handoff");
+                assert!(motion.layers[0].presence.x > 0.97, "{placement:?} at {t}");
+                assert!(
+                    motion.scope.x > 0.97,
+                    "{placement:?} at {t}: the scope left"
+                );
+                let riding = RECORDING_SCOPE - motion.width.x / 2.0;
+                assert!(
+                    (motion.scope_x.x - riding).abs() < 0.5,
+                    "{placement:?} at {t}: the scope {} drifted from its row {riding}",
+                    motion.scope_x.x
+                );
+                t += f64::from(FRAME);
+            }
+            assert_eq!(motion.layers[0].born, born);
+            assert!(motion.captioned);
+            assert!((motion.width.x - 380.0).abs() < 0.05);
+            assert!((motion.height.x - 72.0).abs() < 0.05);
+            assert!((motion.caption.x - 1.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_captioned_shape_only_grows_until_the_next_recording() {
+        let mut motion = Motion::new(Placement::Top);
+        let mut model = Model::default();
+        state(&mut model, StateValue::Recording, 0.0);
+        speaking(&mut model, 0.5);
+        preview(&mut model, 1, "Okay so the plan for tomorrow", 1.0);
+        run(&mut motion, &model, 0.0, 2.0);
+        assert!((motion.width.x - 452.0).abs() < 0.05);
+        assert!((motion.height.x - 90.0).abs() < 0.05);
+
+        preview(&mut model, 2, "Okay", 2.0);
+        let (_, narrowest) = run(&mut motion, &model, 2.0, 1.0);
+        assert!(narrowest > 451.9, "shrank to {narrowest}");
+        assert!((motion.height.x - 90.0).abs() < 0.05);
+
+        model.apply(
+            Input::State(new_state_event(StateValue::Typing, None, "").with_text("Okay.")),
+            3.0,
+        );
+        run(&mut motion, &model, 3.0, 1.0);
+        assert!(
+            (motion.width.x - 420.0).abs() < 0.05,
+            "the paste sizes itself"
+        );
+        state(&mut model, StateValue::Idle, 4.0);
+        model.tick(4.3);
+        run(&mut motion, &model, 4.3, 1.5);
+        assert!(motion.retracted());
+
+        motion.reset();
+        state(&mut model, StateValue::Recording, 6.0);
+        speaking(&mut model, 6.5);
+        preview(&mut model, 1, "Short", 6.5);
+        run(&mut motion, &model, 6.0, 2.0);
+        assert!(
+            (motion.width.x - 380.0).abs() < 0.05,
+            "a new recording starts small"
+        );
+    }
+
+    #[test]
+    fn the_caption_stays_through_transcribing_dims_and_leaves_with_the_paste() {
+        let mut motion = Motion::new(Placement::Floating);
+        let mut model = Model::default();
+        state(&mut model, StateValue::Recording, 0.0);
+        speaking(&mut model, 0.5);
+        preview(&mut model, 1, "Okay so the plan for tomorrow", 1.0);
+        run(&mut motion, &model, 0.0, 2.0);
+        assert!((motion.caption_dim.x).abs() < 1e-3);
+
+        state(&mut model, StateValue::Transcribing, 2.0);
+        let mut t = 2.0;
+        while t < 3.0 {
+            motion.step(&model, t, FRAME, fit);
+            assert!(motion.caption.x > 0.97, "at {t}: {}", motion.caption.x);
+            assert!(
+                (motion.width.x - 452.0).abs() < 0.05,
+                "at {t}: {}",
+                motion.width.x
+            );
+            assert!(motion.scope.x > 0.97);
+            t += f64::from(FRAME);
+        }
+        assert!((motion.caption_dim.x - 1.0).abs() < 1e-3);
+
+        model.apply(
+            Input::State(new_state_event(StateValue::Typing, None, "").with_text("Okay.")),
+            3.0,
+        );
+        run(&mut motion, &model, 3.0, 0.8);
+        assert!(motion.caption.x < 0.02);
+        assert!(
+            motion.caption_text.is_some(),
+            "the leaving caption keeps its words"
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use rune::{Align, AppSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec, Tx};
 
-use crate::visual::{StateEvent, StateValue, new_state_event};
+use crate::visual::{PreviewEvent, StateEvent, StateValue, new_state_event};
 
 use super::controls::Paint;
 use feed::Feed;
@@ -95,8 +95,8 @@ impl Island {
             _ => scope::Phase::Rest,
         };
         let scoping = self.scope.step(&self.model.levels, phase, now, dt);
-        let moving = self.motion.step(&self.model, now, dt, |content| {
-            view::fit(content, p, elapsed)
+        let moving = self.motion.step(&self.model, now, dt, |content, preview| {
+            view::fit(content, p, elapsed, preview)
         });
         scoping || moving
     }
@@ -241,6 +241,44 @@ const SCENES: &[Scene] = &[
         record(island, Some("openai"), 12.6);
         settle(island, 12.6);
     }),
+    ("recording-preview-short", |island| {
+        prepare(island);
+        record(island, Some("siren"), 3.4);
+        preview(island, "Okay, so the plan for", "tomorrow is", false, 3.4);
+        settle(island, 3.4);
+    }),
+    ("recording-preview-long", |island| {
+        prepare(island);
+        record(island, Some("siren"), 24.6);
+        preview(
+            island,
+            "finish the provider switcher first, then write up the migration notes for \
+             the preview endpoint and send them to the team before lunch so they can",
+            "review them",
+            true,
+            24.6,
+        );
+        settle(island, 24.6);
+    }),
+    ("transcribing-preview", |island| {
+        prepare(island);
+        record(island, None, 9.2);
+        preview(
+            island,
+            "Okay, so the plan for tomorrow: finish the provider switcher, then write the \
+             migration notes and send them to the team before lunch.",
+            "",
+            false,
+            9.2,
+        );
+        let duration = Duration::from_millis(9_200);
+        state(
+            island,
+            new_state_event(StateValue::Transcribing, Some(duration), ""),
+            9.2,
+        );
+        settle(island, 9.9);
+    }),
     ("transcribing", |island| {
         prepare(island);
         record(island, None, 7.5);
@@ -301,6 +339,17 @@ fn paste(island: &mut Island, text: &str) {
         new_state_event(StateValue::Typing, None, "").with_text(text),
         0.0,
     );
+}
+
+/// A live preview that arrived at `at`.
+fn preview(island: &mut Island, stable: &str, tentative: &str, truncated: bool, at: f64) {
+    let event = PreviewEvent {
+        seq: 1,
+        text: stable.to_owned(),
+        tentative: tentative.to_owned(),
+        truncated,
+    };
+    island.model.apply(Input::Preview(event), at);
 }
 
 /// A recording that has been going for `seconds` of speech.

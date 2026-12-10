@@ -375,6 +375,14 @@ impl ProviderSelector {
             .map(|provider| provider.model.as_str())
     }
 
+    /// Whether recordings sent to `provider` show live previews.
+    pub fn live_preview(&self, provider: &str) -> bool {
+        self.api
+            .providers
+            .get(provider)
+            .is_some_and(|provider| provider.live_preview)
+    }
+
     pub fn list(&self) -> Vec<ProviderSummary> {
         summaries(&self.api, &self.active())
     }
@@ -415,6 +423,7 @@ mod tests {
             key: key.to_string(),
             model: "model".to_string(),
             send_vocabulary: false,
+            live_preview: false,
         }
     }
 

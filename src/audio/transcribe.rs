@@ -29,6 +29,46 @@ pub struct TranscriptionResponse {
     pub text: String,
 }
 
+/// How long one live preview may take, start to finish. A preview that
+/// misses this is stale anyway.
+pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// A rolling window of a running recording, sent to `<endpoint>/preview`.
+#[derive(Debug, Clone, Default)]
+pub struct PreviewRequest {
+    /// 16 kHz mono 16-bit WAV.
+    pub audio_data: bytes::Bytes,
+    /// Configured provider to send to; empty uses the config default.
+    pub provider: String,
+    /// Empty uses the provider's model.
+    pub model: String,
+    pub language: String,
+    /// The dictation this preview belongs to, so the server can drop older
+    /// previews of it that are still queued.
+    pub session_id: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PreviewResponse {
+    pub text: String,
+    #[serde(default)]
+    pub seq: u64,
+    /// The server heard no speech in the window.
+    #[serde(default)]
+    pub gated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreviewOutcome {
+    Ok(PreviewResponse),
+    /// 409: superseded by a newer preview, preempted by a final
+    /// transcription, or the model is not loaded. Nothing to show.
+    Skipped,
+    /// 404 or 405: the server has no preview endpoint.
+    Unsupported,
+}
+
 pub struct WhisperClient {
     config: ApiConfig,
     http: reqwest::Client,
@@ -163,6 +203,90 @@ impl WhisperClient {
             "transcription completed successfully"
         );
         Ok(parsed)
+    }
+
+    /// Sends one live preview: a single attempt with its own short timeout.
+    /// Cancelling `cancel` drops the request at once, mid-send or mid-body.
+    pub async fn transcribe_preview(
+        &self,
+        cancel: &CancellationToken,
+        req: &PreviewRequest,
+    ) -> Result<PreviewOutcome> {
+        if cancel.is_cancelled() {
+            bail!("preview cancelled");
+        }
+        let provider_name = if req.provider.is_empty() {
+            self.config.active_provider.as_str()
+        } else {
+            req.provider.as_str()
+        };
+        let Some(provider) = self.config.providers.get(provider_name) else {
+            bail!("provider '{provider_name}' not found");
+        };
+        if let Some(problem) = crate::provider::provider_problem(provider) {
+            bail!("provider '{provider_name}' cannot be used: {problem}");
+        }
+        let model = [req.model.as_str(), provider.model.as_str()]
+            .into_iter()
+            .find(|model| !model.is_empty())
+            .unwrap_or("distil-large-v3");
+
+        let mut form = Form::new()
+            .part(
+                "file",
+                Part::stream_with_length(req.audio_data.clone(), req.audio_data.len() as u64)
+                    .file_name("preview.wav")
+                    .mime_str("audio/wav")
+                    .map_err(|e| anyhow!("failed to create form file: {e}"))?,
+            )
+            .text("model", model.to_owned())
+            .text("session_id", req.session_id.clone())
+            .text("seq", req.seq.to_string());
+        if !req.language.is_empty() {
+            form = form.text("language", req.language.clone());
+        }
+        if provider.send_vocabulary
+            && let Some(terms) = self.vocabulary.current()
+        {
+            let terms = serde_json::to_string(&terms)
+                .map_err(|err| anyhow!("failed to encode vocabulary: {err}"))?;
+            form = form.text("vocabulary", terms);
+        }
+
+        let send = self
+            .http
+            .post(preview_endpoint(&provider.endpoint))
+            .bearer_auth(&provider.key)
+            .multipart(form)
+            .timeout(PREVIEW_TIMEOUT)
+            .send();
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("preview cancelled"),
+            result = send => result.map_err(|err| anyhow!("preview request failed: {}", describe_request_error(&err)))?,
+        };
+        match response.status().as_u16() {
+            404 | 405 => return Ok(PreviewOutcome::Unsupported),
+            409 => return Ok(PreviewOutcome::Skipped),
+            _ => {}
+        }
+        let status = response.status();
+        let limit = if status.is_success() {
+            MAX_RESPONSE_BYTES
+        } else {
+            MAX_ERROR_BYTES
+        };
+        let body = read_response(cancel, response, limit).await?;
+        if !status.is_success() {
+            bail!(
+                "preview failed with status {}: {}",
+                status.as_u16(),
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let parsed: PreviewResponse = serde_json::from_slice(&body)
+            .map_err(|err| anyhow!("failed to decode preview: {err}"))?;
+        Ok(PreviewOutcome::Ok(parsed))
     }
 
     /// Sends `provider_name` an authenticated request with no audio, so a
@@ -323,6 +447,18 @@ pub fn normalize_endpoint(endpoint: &str) -> String {
     } else {
         format!("{path}/v1/audio/transcriptions")
     };
+    url.set_path(&path);
+    url.into()
+}
+
+/// The preview endpoint beside a provider's transcription endpoint:
+/// `.../v1/audio/transcriptions` becomes `.../v1/audio/transcriptions/preview`.
+pub fn preview_endpoint(endpoint: &str) -> String {
+    let normalized = normalize_endpoint(endpoint);
+    let Ok(mut url) = reqwest::Url::parse(&normalized) else {
+        return format!("{normalized}/preview");
+    };
+    let path = format!("{}/preview", url.path());
     url.set_path(&path);
     url.into()
 }
@@ -745,6 +881,254 @@ mod tests {
             .await
             .unwrap_err();
         assert!(never_reached_server(&error), "{error:?}");
+    }
+
+    fn preview_request() -> PreviewRequest {
+        PreviewRequest {
+            audio_data: bytes::Bytes::from_static(b"RIFF preview audio"),
+            provider: String::new(),
+            model: "test-model".into(),
+            language: "en".into(),
+            session_id: "42".into(),
+            seq: 7,
+        }
+    }
+
+    /// A provider that answers one request with `response` and reports the
+    /// request line and body it got.
+    async fn mock_preview(
+        response: String,
+    ) -> (WhisperClient, tokio::task::JoinHandle<(String, String)>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = client_for(format!("http://{}", listener.local_addr().unwrap()), 60);
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            (request_line, String::from_utf8_lossy(&body).into_owned())
+        });
+        (client, task)
+    }
+
+    fn reply(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn preview_endpoint_sits_beside_the_transcription_endpoint() {
+        for (endpoint, expected) in [
+            (
+                "https://x.dev/v1/audio/transcriptions",
+                "https://x.dev/v1/audio/transcriptions/preview",
+            ),
+            (
+                "https://x.dev/v1/audio/transcriptions/",
+                "https://x.dev/v1/audio/transcriptions/preview",
+            ),
+            (
+                "http://siren:8000",
+                "http://siren:8000/v1/audio/transcriptions/preview",
+            ),
+            (
+                "https://x.dev/v1?region=us",
+                "https://x.dev/v1/audio/transcriptions/preview?region=us",
+            ),
+            (
+                "https://x.dev/custom/transcriptions",
+                "https://x.dev/custom/transcriptions/preview",
+            ),
+        ] {
+            assert_eq!(preview_endpoint(endpoint), expected, "{endpoint}");
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_posts_the_window_and_returns_its_text() {
+        let (client, server) = mock_preview(reply(
+            "200 OK",
+            r#"{"text":"Hello wor","seq":7,"gated":false,"latency_ms":40}"#,
+        ))
+        .await;
+        let outcome = client
+            .transcribe_preview(&CancellationToken::new(), &preview_request())
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            PreviewOutcome::Ok(PreviewResponse {
+                text: "Hello wor".into(),
+                seq: 7,
+                gated: false,
+            })
+        );
+        let (request_line, multipart) = server.await.unwrap();
+        assert!(
+            request_line.starts_with("POST /v1/audio/transcriptions/preview "),
+            "{request_line}"
+        );
+        for (name, value) in [
+            ("model", "test-model"),
+            ("language", "en"),
+            ("session_id", "42"),
+            ("seq", "7"),
+        ] {
+            assert_eq!(
+                form_field(&multipart, name).as_deref(),
+                Some(value),
+                "{name}"
+            );
+        }
+        assert!(multipart.contains("filename=\"preview.wav\""));
+        assert!(multipart.contains("RIFF preview audio"));
+        assert_eq!(form_field(&multipart, "vocabulary"), None);
+    }
+
+    #[tokio::test]
+    async fn preview_sends_the_glossary_when_the_provider_asks_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glossary.json");
+        std::fs::write(&path, r#"{"version":1,"terms":["Siren"]}"#).unwrap();
+        let (mut client, server) =
+            mock_preview(reply("200 OK", r#"{"text":"","seq":7,"gated":true}"#)).await;
+        client
+            .config
+            .providers
+            .get_mut("openai")
+            .unwrap()
+            .send_vocabulary = true;
+        let client = client.with_glossary_path(path);
+        let outcome = client
+            .transcribe_preview(&CancellationToken::new(), &preview_request())
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            PreviewOutcome::Ok(PreviewResponse { gated: true, .. })
+        ));
+        let (_, multipart) = server.await.unwrap();
+        assert_eq!(
+            form_field(&multipart, "vocabulary").as_deref(),
+            Some(r#"["Siren"]"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_statuses_map_to_outcomes() {
+        for (status, expected) in [
+            ("409 Conflict", Some(PreviewOutcome::Skipped)),
+            ("404 Not Found", Some(PreviewOutcome::Unsupported)),
+            ("405 Method Not Allowed", Some(PreviewOutcome::Unsupported)),
+            ("500 Internal Server Error", None),
+        ] {
+            let (client, server) = mock_preview(reply(status, r#"{"detail":"preempted"}"#)).await;
+            let result = client
+                .transcribe_preview(&CancellationToken::new(), &preview_request())
+                .await;
+            match expected {
+                Some(expected) => assert_eq!(result.unwrap(), expected, "{status}"),
+                None => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("500"), "{status}: {error}");
+                }
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_cancellation_drops_the_request_at_once() {
+        let (client, _, server) = mock_provider(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_vec(),
+            true,
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = client
+            .transcribe_preview(&cancel, &preview_request())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(
+            !server.is_finished(),
+            "an already-cancelled preview never connects"
+        );
+
+        // A stalled body and a server that never answers both stop at the cancel.
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            client
+                .transcribe_preview(&task_cancel, &preview_request())
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("the cancel did not interrupt the stalled body")
+            .unwrap();
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        server.abort();
+
+        let (endpoint, accepted) = silent_provider().await;
+        let client = client_for(endpoint, 60);
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            client
+                .transcribe_preview(&task_cancel, &preview_request())
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("the cancel did not interrupt the send")
+            .unwrap();
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn refused_preview_is_not_retried() {
+        let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reserved.local_addr().unwrap();
+        drop(reserved);
+        let started = std::time::Instant::now();
+        let error = client_for(format!("http://{address}"), 60)
+            .transcribe_preview(&CancellationToken::new(), &preview_request())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("connection failed"), "{error}");
+        assert!(
+            started.elapsed() < RETRY_DELAY,
+            "the preview waited to retry"
+        );
     }
 
     #[test]

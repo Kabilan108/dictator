@@ -109,6 +109,7 @@ fn apply_event(inner: &mut FeedState, event: Event) {
                 inner.samples.clear();
             }
         }
+        Event::Preview(_) => {}
     }
 }
 
