@@ -2,14 +2,16 @@
 //! the bottom edge that opens from a dot when a recording starts, morphs
 //! between states on springs and closes back into the dot when the dictation
 //! ends; `--placement bottom|top` attaches it to that edge instead, grown out
-//! of it. A windowless Rune app with one click-through overlay, fed by the
-//! daemon's OSD socket.
+//! of it. A live preview's words are written on the slate, a second component
+//! clear of the island. A windowless Rune app with one click-through overlay
+//! for both, fed by the daemon's OSD socket.
 
 mod feed;
 mod model;
 mod motion;
 mod placement;
 mod scope;
+mod slate;
 mod view;
 
 use std::path::PathBuf;
@@ -95,9 +97,18 @@ impl Island {
             _ => scope::Phase::Rest,
         };
         let scoping = self.scope.step(&self.model.levels, phase, now, dt);
-        let moving = self.motion.step(&self.model, now, dt, |content, preview| {
-            view::fit(content, p, elapsed, preview)
-        });
+        let advance = |text: &str| view::slate_advance(p, text);
+        let column = slate::Column {
+            width: view::SLATE_TEXT_W,
+            advance: &advance,
+        };
+        let moving = self.motion.step(
+            &self.model,
+            now,
+            dt,
+            |content| view::fit(content, p, elapsed),
+            &column,
+        );
         scoping || moving
     }
 }
@@ -244,33 +255,63 @@ const SCENES: &[Scene] = &[
     ("recording-preview-short", |island| {
         prepare(island);
         record(island, Some("siren"), 3.4);
-        preview(island, "Okay, so the plan for", "tomorrow is", false, 3.4);
+        preview(
+            island,
+            1,
+            "Okay, so the plan for",
+            "tomorrow is",
+            false,
+            3.4,
+        );
         settle(island, 3.4);
     }),
     ("recording-preview-long", |island| {
         prepare(island);
         record(island, Some("siren"), 24.6);
+        preview(island, 1, LONG_WORDS, "review them", true, 24.6);
+        settle(island, 24.6);
+    }),
+    ("recording-preview-unbroken", |island| {
+        prepare(island);
+        record(island, None, 6.8);
         preview(
             island,
-            "finish the provider switcher first, then write up the migration notes for \
-             the preview endpoint and send them to the team before lunch so they can",
-            "review them",
-            true,
-            24.6,
+            1,
+            "see https://example.com/docs/providers/preview-endpoint/migration-notes/2026 \
+             それから明日の予定を確認して、",
+            "チームに送ります",
+            false,
+            6.8,
         );
+        settle(island, 6.8);
+    }),
+    ("recording-preview-undock", |island| {
+        prepare(island);
+        record(island, Some("siren"), 2.0);
+        settle(island, 2.0);
+        preview(
+            island,
+            1,
+            "Okay, so the plan for",
+            "tomorrow is",
+            false,
+            2.0,
+        );
+        play(island, 2.0, 2.09);
+    }),
+    ("recording-preview-roll", |island| {
+        prepare(island);
+        record(island, Some("siren"), 24.6);
+        preview(island, 1, LONG_WORDS, "review them", true, 23.6);
         settle(island, 24.6);
+        let settled = format!("{LONG_WORDS} review them");
+        preview(island, 2, &settled, "and tell me what", true, 24.6);
+        play(island, 24.6, 24.7);
     }),
     ("transcribing-preview", |island| {
         prepare(island);
         record(island, None, 9.2);
-        preview(
-            island,
-            "Okay, so the plan for tomorrow: finish the provider switcher, then write the \
-             migration notes and send them to the team before lunch.",
-            "",
-            false,
-            9.2,
-        );
+        preview(island, 1, TRANSCRIPT, "", false, 9.2);
         let duration = Duration::from_millis(9_200);
         state(
             island,
@@ -278,6 +319,21 @@ const SCENES: &[Scene] = &[
             9.2,
         );
         settle(island, 9.9);
+    }),
+    ("pasted-preview-dock", |island| {
+        prepare(island);
+        record(island, None, 9.2);
+        preview(island, 1, TRANSCRIPT, "", false, 9.2);
+        let duration = Duration::from_millis(9_200);
+        state(
+            island,
+            new_state_event(StateValue::Transcribing, Some(duration), ""),
+            9.2,
+        );
+        settle(island, 9.9);
+        let typing = new_state_event(StateValue::Typing, None, "").with_text(TRANSCRIPT);
+        state(island, typing, 9.9);
+        play(island, 9.9, 10.02);
     }),
     ("transcribing", |island| {
         prepare(island);
@@ -292,11 +348,7 @@ const SCENES: &[Scene] = &[
     }),
     ("pasted", |island| {
         prepare(island);
-        paste(
-            island,
-            "Okay, so the plan for tomorrow: finish the provider switcher, then write the \
-             migration notes and send them to the team before lunch.",
-        );
+        paste(island, TRANSCRIPT);
         settle(island, 0.9);
     }),
     ("pasted-short", |island| {
@@ -316,6 +368,13 @@ const SCENES: &[Scene] = &[
         settle(island, 1.2);
     }),
 ];
+
+const TRANSCRIPT: &str = "Okay, so the plan for tomorrow: finish the provider switcher, then \
+                          write the migration notes and send them to the team before lunch.";
+/// The settled words of a long recording's preview.
+const LONG_WORDS: &str = "finish the provider switcher first, then write up the migration \
+                          notes for the preview endpoint and send them to the team before \
+                          lunch so they can";
 
 /// Scenes take `--placement` from the command line; Rune applies `--theme`
 /// to headless runs itself.
@@ -341,10 +400,10 @@ fn paste(island: &mut Island, text: &str) {
     );
 }
 
-/// A live preview that arrived at `at`.
-fn preview(island: &mut Island, stable: &str, tentative: &str, truncated: bool, at: f64) {
+/// The live preview numbered `seq`, which arrived at `at`.
+fn preview(island: &mut Island, seq: u64, stable: &str, tentative: &str, truncated: bool, at: f64) {
     let event = PreviewEvent {
-        seq: 1,
+        seq,
         text: stable.to_owned(),
         tentative: tentative.to_owned(),
         truncated,
@@ -371,14 +430,21 @@ fn record(island: &mut Island, provider: Option<&str>, seconds: f64) {
     }
 }
 
-/// Steps the island at 120 Hz up to `until` and freezes it there.
+/// Steps the island from the start of its state up to `until` and freezes
+/// it there.
 fn settle(island: &mut Island, until: f64) {
     let start = match island.model.mode {
         Mode::Recording { since, .. } => since,
         _ => 0.0,
     };
+    play(island, start, until);
+}
+
+/// Steps the island at 120 Hz from `from` to `until` and freezes it there:
+/// after a [`settle`], a frame part of the way through a motion.
+fn play(island: &mut Island, from: f64, until: f64) {
     let frame = 1.0 / 120.0;
-    let mut t = start;
+    let mut t = from;
     while t < until {
         island.model.tick(t);
         island.step(t, frame as f32);

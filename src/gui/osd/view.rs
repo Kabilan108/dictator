@@ -3,23 +3,29 @@
 //! with concave fillets that blend it into the edge. Each content layer is
 //! laid out at its own state's size and centred in the surface, which clips
 //! it while the shape morphs. The dot scope is drawn once, over the layers,
-//! wherever the motion has slid it. A live preview turns the recording and
-//! transcribing layouts into a header row over a caption strip; the caption,
-//! like the scope, is drawn once over the layers.
+//! wherever the motion has slid it.
+//!
+//! A live preview is written on the slate, a second component clear of the
+//! island on the side away from the edge: a translucent smoked-glass surface
+//! with a top-lit rim, a fixed text column, and a caret in the record light's
+//! red that breathes with it. Unsettled words are muted over a dotted rule,
+//! the scope's dots again; words that rolled out leave an ellipsis hanging in
+//! the margin.
 
 use rune::{
-    Color, Cx, El, LineCap, Path, ScreenEdge, Shape, Span, TextStyle, canvas, el, row, spacer, text,
+    Color, Cx, El, LineCap, Path, ScreenEdge, Shadow, Shape, Span, TextStyle, canvas, el, row, text,
 };
 
 use super::super::controls::Paint;
 use super::Island;
 use super::model::{Mode, Model, PreviewText};
-use super::motion::{Content, Fit, Layer, Motion};
+use super::motion::{Content, Fit, Layer};
 use super::scope::{COLUMNS, Dot, ROWS};
+use super::slate::{self, Column, INK_FLOOR, Line, Slate};
 
-/// The overlay surface: room for the largest state, a floating island's gap
-/// and its shadow.
-pub(super) const SURFACE: (f32, f32) = (560.0, 156.0);
+/// The overlay surface: room for the tallest island with the slate beside
+/// it, a floating island's gap, and their shadows.
+pub(super) const SURFACE: (f32, f32) = (560.0, 208.0);
 const PILL_H: f32 = 40.0;
 const PAD: f32 = 16.0;
 const GAP: f32 = 12.0;
@@ -44,16 +50,42 @@ const LINE_H: f32 = 18.0;
 /// The transcript and error lines the tall states show before an ellipsis.
 const MAX_LINES: usize = 2;
 const TALL_PAD_Y: f32 = 12.0;
-/// The widest a live caption line runs before it wraps.
-const CAPTION_LINE_MAX: f32 = 420.0;
-/// A captioned island's width stays within these, whatever the words.
-const CAPTION_MIN_W: f32 = 380.0;
-const CAPTION_MAX_W: f32 = 460.0;
-/// Between the header row and the caption, and under the caption.
-const CAPTION_GAP: f32 = 2.0;
-const CAPTION_PAD: f32 = 12.0;
-/// What stands in for the words a caption leaves out.
-const ELLIPSIS: &str = "\u{2026} ";
+/// The slate: its width never follows the words. A row is half the pill's
+/// height, so one row of slate stands as tall as the pill.
+const SLATE_W: f32 = 440.0;
+const SLATE_ROW: f32 = PILL_H / 2.0;
+const SLATE_PAD_X: f32 = 24.0;
+const SLATE_PAD_Y: f32 = 10.0;
+pub(super) const SLATE_TEXT_W: f32 = SLATE_W - SLATE_PAD_X * 2.0;
+const SLATE_RADIUS: f32 = 14.0;
+/// The desktop showing between the island and the slate.
+const SLATE_GAP: f32 = 12.0;
+/// How far behind the island a docked slate tucks, and how much of its
+/// width and height it keeps there.
+const SLATE_TUCK: f32 = 12.0;
+const DOCKED_W: f32 = 0.8;
+const DOCKED_H: f32 = 0.6;
+/// The margin the rolled-history mark hangs in, left of the text column.
+const HANG: f32 = 16.0;
+const HANG_GAP: f32 = 4.0;
+/// The caret, and the room it needs past a full line.
+const CARET_W: f32 = 2.0;
+const CARET_H: f32 = 14.0;
+const CARET_GAP: f32 = 3.0;
+const CARET_ROOM: f32 = 10.0;
+/// How wide the write row's newest words fade in behind the caret.
+const REVEAL: f32 = 10.0;
+/// The dotted rule under unsettled words: its pitch, dot and drop below
+/// the row's top.
+const RULE_PITCH: f32 = 4.0;
+const RULE_DOT: f32 = 1.5;
+const RULE_Y: f32 = 18.5;
+/// How far the line above the write row steps back towards muted ink.
+const HISTORY_INK: f32 = 0.3;
+/// What marks words that rolled out above the top line.
+const ELLIPSIS: &str = "\u{2026}";
+/// One breath of the record light and the caret, in seconds.
+const BREATH: f64 = 1.4;
 
 fn time_style(p: Paint) -> TextStyle {
     p.numeric(p.k.ty.ui_medium)
@@ -71,6 +103,15 @@ fn line_style(p: Paint) -> TextStyle {
     p.k.ty.ui.lh(LINE_H)
 }
 
+fn slate_style(p: Paint) -> TextStyle {
+    p.k.ty.body.lh(SLATE_ROW)
+}
+
+/// The advance of `text` on a slate row.
+pub(super) fn slate_advance(p: Paint, text: &str) -> f32 {
+    rune::text::advance(text, slate_style(p))
+}
+
 fn measure(value: &str, style: TextStyle, max_width: Option<f32>) -> (f32, f32) {
     rune::text::measure(value, &[], style, max_width)
 }
@@ -81,37 +122,9 @@ pub(super) fn clock(milliseconds: i64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-/// How `content` lays out with the live `preview` it shows; `elapsed_ms` is
-/// the recording's clock.
-pub(super) fn fit(
-    content: &Content,
-    p: Paint,
-    elapsed_ms: i64,
-    preview: Option<&PreviewText>,
-) -> Fit {
-    let header = fit_header(content, p, elapsed_ms);
-    let Some(preview) = preview.filter(|_| content.scoped()) else {
-        return header;
-    };
-    let excerpt = tail_excerpt(preview, line_style(p), CAPTION_LINE_MAX, MAX_LINES);
-    let (text_w, text_h) = measure(&excerpt.text, line_style(p), Some(CAPTION_LINE_MAX));
-    let lines = (text_h / LINE_H).round().clamp(1.0, MAX_LINES as f32);
-    let width = header
-        .size
-        .0
-        .max((text_w + PAD * 2.0).clamp(CAPTION_MIN_W, CAPTION_MAX_W));
-    Fit {
-        size: (
-            width.ceil(),
-            (PILL_H + CAPTION_GAP + lines * LINE_H + CAPTION_PAD).ceil(),
-        ),
-        scope: header.scope,
-        captioned: true,
-    }
-}
-
-/// A content's own layout: one row, or a badge beside a line or two.
-fn fit_header(content: &Content, p: Paint, elapsed_ms: i64) -> Fit {
+/// How `content` lays out: one row, or a badge beside a line or two.
+/// `elapsed_ms` is the recording's clock.
+pub(super) fn fit(content: &Content, p: Paint, elapsed_ms: i64) -> Fit {
     match content {
         Content::Recording { provider } => {
             let time = measure(&clock(elapsed_ms), time_style(p), None).0;
@@ -122,7 +135,6 @@ fn fit_header(content: &Content, p: Paint, elapsed_ms: i64) -> Fit {
             Fit {
                 size: ((scope + SCOPE_W + GAP + time + PAD).ceil(), PILL_H),
                 scope: Some(scope),
-                captioned: false,
             }
         }
         Content::Transcribing { duration_ms } => {
@@ -132,7 +144,6 @@ fn fit_header(content: &Content, p: Paint, elapsed_ms: i64) -> Fit {
             Fit {
                 size: (width.ceil(), PILL_H),
                 scope: Some(PAD),
-                captioned: false,
             }
         }
         Content::Pasted { transcript: None } => {
@@ -140,7 +151,6 @@ fn fit_header(content: &Content, p: Paint, elapsed_ms: i64) -> Fit {
             Fit {
                 size: ((PAD * 2.0 + BADGE + 10.0 + label).ceil(), PILL_H),
                 scope: None,
-                captioned: false,
             }
         }
         Content::Pasted {
@@ -155,93 +165,8 @@ fn fit_header(content: &Content, p: Paint, elapsed_ms: i64) -> Fit {
                     (height + TALL_PAD_Y * 2.0).max(PILL_H).ceil(),
                 ),
                 scope: None,
-                captioned: false,
             }
         }
-    }
-}
-
-/// A caption cut to its newest words: `text` starts with [`ELLIPSIS`] for
-/// `lead` bytes when older words are left out, and its words from byte
-/// `tentative` on may still change.
-#[derive(Debug, PartialEq)]
-pub(super) struct Excerpt {
-    pub(super) text: String,
-    pub(super) lead: usize,
-    pub(super) tentative: usize,
-}
-
-/// The newest words of a preview that fit in `max_lines` at `max_width`:
-/// whole words are dropped from the left, so the words just spoken always
-/// show. A preview of a long recording's newest audio starts with an
-/// ellipsis even when it fits.
-pub(super) fn tail_excerpt(
-    preview: &PreviewText,
-    style: TextStyle,
-    max_width: f32,
-    max_lines: usize,
-) -> Excerpt {
-    let words: Vec<(&str, bool)> = preview
-        .stable
-        .split_whitespace()
-        .map(|word| (word, false))
-        .chain(
-            preview
-                .tentative
-                .split_whitespace()
-                .map(|word| (word, true)),
-        )
-        .collect();
-    let compose = |skip: usize| {
-        let mut text = String::new();
-        if skip > 0 || preview.truncated {
-            text.push_str(ELLIPSIS);
-        }
-        let lead = text.len();
-        let mut tentative = None;
-        for (index, (word, unsettled)) in words[skip..].iter().enumerate() {
-            if index > 0 {
-                text.push(' ');
-            }
-            if *unsettled && tentative.is_none() {
-                tentative = Some(text.len());
-            }
-            text.push_str(word);
-        }
-        Excerpt {
-            tentative: tentative.unwrap_or(text.len()),
-            lead,
-            text,
-        }
-    };
-    let line = measure(ELLIPSIS, style, None).1;
-    let fits = |excerpt: &Excerpt| {
-        measure(&excerpt.text, style, Some(max_width)).1 <= line * max_lines as f32 + 0.5
-    };
-    let whole = compose(0);
-    if words.len() < 2 || fits(&whole) {
-        return whole;
-    }
-    // The fewest words to drop; the newest word alone always stays.
-    let (mut fewest, mut most) = (1, words.len() - 1);
-    while fewest < most {
-        let middle = (fewest + most) / 2;
-        if fits(&compose(middle)) {
-            most = middle;
-        } else {
-            fewest = middle + 1;
-        }
-    }
-    compose(most)
-}
-
-/// The top of the header row in an island `height` tall: centred in a
-/// plain pill, at the top over a caption.
-fn header_top(motion: &Motion, height: f32) -> f32 {
-    if motion.captioned {
-        0.0
-    } else {
-        (height - PILL_H) / 2.0
     }
 }
 
@@ -307,7 +232,7 @@ pub(super) fn view(island: &Island, cx: &mut Cx<Island>) -> El {
         let mut scope = scope(island, p)
             .pin(
                 Some((width / 2.0 + motion.scope_x.x - BLOOM_ROOM).round()),
-                Some(header_top(motion, height) + lift * placement.away()),
+                Some((height - PILL_H) / 2.0 + lift * placement.away()),
                 None,
                 None,
             )
@@ -317,12 +242,10 @@ pub(super) fn view(island: &Island, cx: &mut Cx<Island>) -> El {
         }
         body = body.child(scope);
     }
-    if motion.caption.x > 0.005
-        && let Some(preview) = &motion.caption_text
-    {
-        body = body.child(caption(p, motion, preview, placement.away()));
-    }
-    let root = root.child(body);
+    // Under the island, which it docks behind.
+    let root = root
+        .children(docked_slate(island, p, top, (width, height)))
+        .child(body);
     if placement.attached() {
         root.child(fillets(placement.edge(), left, width, height, fill))
     } else {
@@ -389,8 +312,8 @@ fn warm_up(island: &Island, p: Paint) -> El {
     ];
     let layers = contents.into_iter().map(|content| {
         let layer = Layer::settled(content);
-        let (width, height) = fit(&layer.content, p, 0, None).size;
-        content_of(island, p, &layer, false)
+        let (width, height) = fit(&layer.content, p, 0).size;
+        content_of(island, p, &layer)
             .size(width, height)
             .pin(Some(0.0), Some(0.0), None, None)
             .blur(2.0)
@@ -409,60 +332,322 @@ fn warm_up(island: &Island, p: Paint) -> El {
         .children(layers)
         .child(scope(island, p).blur(1.0))
         .child(
-            caption_text(
-                p,
-                &PreviewText {
-                    seq: 0,
-                    stable: "The quick brown fox jumps over".into(),
-                    tentative: "the lazy dog".into(),
-                    truncated: true,
-                },
-                0.0,
-            )
-            .blur(2.0),
+            slate_body(p, &sample_slate(p), 0.0, slate_size(ROWS_MAX), 1.0)
+                .pin(Some(0.0), Some(0.0), None, None)
+                .blur(2.0),
         )
 }
 
-/// The live caption under the header row, faded and slid like a layer.
-fn caption(p: Paint, motion: &Motion, preview: &PreviewText, away: f32) -> El {
-    let (opacity, lift, blur) = arrival(motion.caption.x, motion.caption.target == 0.0);
-    let placed = caption_text(p, preview, motion.caption_dim.x)
-        .pin(
-            Some(PAD),
-            Some(PILL_H + CAPTION_GAP + lift * away),
-            None,
-            None,
-        )
-        .opacity(opacity);
-    if blur > 0.05 {
-        placed.blur(blur)
+/// A full slate with every mark on it: settled and unsettled words, the
+/// dotted rule, the caret and the rolled-history mark.
+fn sample_slate(p: Paint) -> Slate {
+    let advance = |text: &str| slate_advance(p, text);
+    let column = Column {
+        width: SLATE_TEXT_W,
+        advance: &advance,
+    };
+    let sample = PreviewText {
+        seq: 0,
+        stable: "The quick brown fox jumps over the lazy dog, then packs my box with five \
+                 dozen liquor jugs: 0123456789."
+            .into(),
+        tentative: "Sphinx of black quartz".into(),
+        truncated: true,
+    };
+    Slate::settled(&sample, &column)
+}
+
+const ROWS_MAX: f32 = slate::ROWS as f32;
+
+/// A slate `rows` tall.
+fn slate_size(rows: f32) -> (f32, f32) {
+    (SLATE_W, rows * SLATE_ROW + SLATE_PAD_Y * 2.0)
+}
+
+/// The slate where its motion has it: out beside the island, clear of it by
+/// a gap, or part of the way to its dock behind it. `top`, `width` and
+/// `height` are the island's.
+fn docked_slate(island: &Island, p: Paint, top: f32, (width, height): (f32, f32)) -> Option<El> {
+    let slate = &island.motion.slate;
+    let out = slate.presence.x;
+    if out < 0.005 || slate.lines.is_empty() {
+        return None;
+    }
+    let full = slate_size(slate.rows.x);
+    let docked = width.min(SLATE_W) * DOCKED_W;
+    let size = (
+        docked + (full.0 - docked) * out,
+        full.1 * (DOCKED_H + (1.0 - DOCKED_H) * out),
+    );
+    let gap = SLATE_GAP * out - SLATE_TUCK * (1.0 - out).max(0.0);
+    let y = if island.placement.away() < 0.0 {
+        top - gap - size.1
     } else {
-        placed
-    }
+        top + height + gap
+    };
+    let shown = if slate.leaving() { out } else { out * 2.5 };
+    let written = ((out - 0.5) / 0.4).clamp(0.0, 1.0);
+    Some(
+        slate_body(p, slate, island.now, size, written)
+            .pin(Some((SURFACE.0 - size.0) / 2.0), Some(y), None, None)
+            .opacity(shown.clamp(0.0, 1.0) * island.motion.fade.x.clamp(0.0, 1.0)),
+    )
 }
 
-/// The caption's newest words: settled ones in strong ink and those that
-/// may change in muted ink, both a step quieter once `dim` (0 to 1) says
-/// the final pass is running.
-fn caption_text(p: Paint, preview: &PreviewText, dim: f32) -> El {
-    let dim = dim.clamp(0.0, 1.0);
-    let excerpt = tail_excerpt(preview, line_style(p), CAPTION_LINE_MAX, MAX_LINES);
-    let mut spans = Vec::new();
-    if excerpt.lead > 0 {
-        spans.push(Span::new(0, excerpt.lead).color(p.faint()));
+/// The slate's smoked-glass shell, with its page centred in it so the words
+/// keep their place while the shell springs.
+fn slate_body(p: Paint, slate: &Slate, now: f64, size: (f32, f32), written: f32) -> El {
+    let dim = slate.dim.x.clamp(0.0, 1.0);
+    let mut body = el()
+        .key("slate")
+        .size(size.0, size.1)
+        .radius(SLATE_RADIUS)
+        .continuous_corners()
+        .clip_corners([SLATE_RADIUS; 4]);
+    if p.k.dark {
+        let glass = p.k.c.bg_base.mix(p.k.c.black, 0.36).alpha(0.84);
+        let rim_top = 0.25 - 0.08 * dim;
+        let rim_bottom = 0.08 - 0.02 * dim;
+        body = body
+            .fill(glass)
+            .gradient(
+                p.k.c.white.alpha(0.068 - 0.022 * dim),
+                p.k.c.black.alpha(0.055),
+            )
+            .border_gradient(
+                p.hair,
+                p.k.c.white.alpha(rim_top),
+                p.k.c.white.alpha(rim_bottom),
+            )
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 8.0,
+                blur: 22.0,
+                spread: -3.0,
+                color: p.k.c.black.alpha(0.42),
+                inset: false,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 6.0,
+                spread: 0.0,
+                color: p.k.c.black.alpha(0.26),
+                inset: false,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: p.k.c.white.alpha(0.11 - 0.04 * dim),
+                inset: true,
+            });
+    } else {
+        let glass = p.k.c.bg_base.mix(p.k.c.layer_01, 0.30).alpha(0.90);
+        body = body
+            .fill(glass)
+            .gradient(
+                p.k.c.white.alpha(0.42 - 0.12 * dim),
+                p.k.c.black.alpha(0.015),
+            )
+            .border_gradient(
+                p.hair,
+                p.k.c.white.alpha(0.94 - 0.18 * dim),
+                p.k.c.black.alpha(0.13),
+            )
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 8.0,
+                blur: 20.0,
+                spread: -2.0,
+                color: p.k.c.black.alpha(0.12),
+                inset: false,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 6.0,
+                spread: 0.0,
+                color: p.k.c.black.alpha(0.07),
+                inset: false,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 0.0,
+                spread: 0.5,
+                color: p.k.c.black.alpha(0.11),
+                inset: false,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: p.k.c.white.alpha(0.85 - 0.20 * dim),
+                inset: true,
+            });
     }
-    if excerpt.tentative < excerpt.text.len() {
-        spans.push(
-            Span::new(excerpt.tentative, excerpt.text.len()).color(p.muted().mix(p.faint(), dim)),
-        );
+    body.child(
+        page(p, slate, now)
+            .pin(
+                Some((size.0 - SLATE_TEXT_W) / 2.0 - HANG),
+                Some(0.0),
+                None,
+                None,
+            )
+            .opacity(written),
+    )
+}
+
+/// The slate's words: its lines on their rows, the dotted rule under the
+/// unsettled ones, the caret after the newest and the mark for those that
+/// rolled out. Its text column starts [`HANG`] in.
+fn page(p: Paint, slate: &Slate, now: f64) -> El {
+    let rows = slate.rows.x;
+    let top = slate.top();
+    let bottom = slate.lines.last().map_or(top, |line| line.number);
+    let dim = slate.dim.x.clamp(0.0, 1.0);
+    let inked = INK_FLOOR + (1.0 - INK_FLOOR) * slate.ink.x.clamp(0.0, 1.0);
+    let size = (
+        HANG + SLATE_TEXT_W + CARET_ROOM,
+        rows * SLATE_ROW + SLATE_PAD_Y * 2.0,
+    );
+    let mut page = el().key("page").size(size.0, size.1);
+    let mut rule = Shape::new();
+    for line in slate.gone.iter().chain(&slate.lines) {
+        let row = (line.number - top) as f32 + slate.roll.x;
+        // A line fades as it rolls out of the top row or up into the last.
+        let presence = (row + 1.0).min(rows - row).clamp(0.0, 1.0);
+        if presence < 0.01 {
+            continue;
+        }
+        let y = SLATE_PAD_Y + row * SLATE_ROW;
+        let newest = line.number == bottom;
+        let depth = match bottom - line.number {
+            0 => 0.0,
+            1 => slate.recede.x.clamp(0.0, 1.0),
+            _ => 1.0,
+        };
+        let words = line_of(p, line, depth, dim, inked)
+            .key(format!("line{}", line.number))
+            .opacity(presence);
+        // The write row's words show up to the caret, which writes them.
+        let written = if newest {
+            slate.caret_x.x.min(line.width)
+        } else {
+            line.width
+        };
+        page = page.child(if newest {
+            el().key("write-row")
+                .pin(Some(HANG), Some(y), None, None)
+                .size((written + REVEAL).max(0.0), SLATE_ROW)
+                .clip_fade_linear(0.0, 0.0, REVEAL, 0.0)
+                .child(words.pin(Some(0.0), Some(0.0), None, None))
+        } else {
+            words.pin(Some(HANG), Some(y), None, None)
+        });
+        let ink = p.muted().alpha(0.8 * (1.0 - dim) * presence);
+        let mut x = (line.tentative_x / RULE_PITCH).ceil() * RULE_PITCH + RULE_DOT / 2.0;
+        while line.tentative < line.text.len() && x <= written - RULE_DOT / 2.0 {
+            rule = dot_at(rule, [HANG + x, y + RULE_Y], RULE_DOT, ink);
+            x += RULE_PITCH;
+        }
     }
-    text(excerpt.text)
-        .key("caption")
-        .font(line_style(p))
-        .color(p.strong().mix(p.muted(), dim))
+    let rolled = slate.rolled.x.clamp(0.0, 1.0);
+    let mark = (rolled > 0.01).then(|| {
+        text(ELLIPSIS)
+            .key("rolled")
+            .font(slate_style(p))
+            .color(p.faint())
+            .opacity(rolled)
+            .a11y_hidden()
+            .pin(
+                Some(HANG - HANG_GAP - slate_advance(p, ELLIPSIS)),
+                Some(SLATE_PAD_Y),
+                None,
+                None,
+            )
+    });
+    page.children(mark)
+        .child(
+            canvas(rule)
+                .key("rule")
+                .pin(Some(0.0), Some(0.0), None, None)
+                .size(size.0, size.1)
+                .a11y_hidden(),
+        )
+        .children(caret(p, slate, now))
+}
+
+/// One line's words: settled ones in strong ink, a step back for the line
+/// above the write row by its `depth`; unsettled ones muted. The final pass
+/// mutes them all by `dim`, and the words new to the latest preview are
+/// `inked` of the way in. All three run 0 to 1.
+fn line_of(p: Paint, line: &Line, depth: f32, dim: f32, inked: f32) -> El {
+    let settled = p
+        .strong()
+        .mix(p.muted(), HISTORY_INK * depth)
+        .mix(p.muted(), dim);
+    let end = line.text.len();
+    let mut cuts = vec![line.tentative.min(end), line.fresh.min(end), end];
+    cuts.sort_unstable();
+    cuts.dedup();
+    let spans: Vec<Span> = cuts
+        .windows(2)
+        .map(|range| {
+            let ink = if range[0] >= line.tentative {
+                p.muted()
+            } else {
+                settled
+            };
+            let ink = if range[0] >= line.fresh {
+                ink.alpha(inked)
+            } else {
+                ink
+            };
+            Span::new(range[0], range[1]).color(ink)
+        })
+        .collect();
+    text(&line.text)
+        .font(slate_style(p))
+        .color(settled)
         .spans(spans)
-        .max_lines(MAX_LINES)
-        .w(CAPTION_LINE_MAX)
+}
+
+/// How lit the record light and the caret are at `now`, 0 to 1: one breath
+/// for both.
+fn breath(now: f64) -> f32 {
+    (0.5 + 0.5 * (now * std::f64::consts::TAU / BREATH).cos()) as f32
+}
+
+/// The caret after the newest word, in the record light's red and breathing
+/// with it, over a soft bloom. It rides the newest line's row and goes out
+/// for the final pass.
+fn caret(p: Paint, slate: &Slate, now: f64) -> Option<El> {
+    let row = (slate.lines.len() as f32 - 1.0) + slate.roll.x;
+    let lit = (1.0 - slate.dim.x) * (slate.rows.x - row).clamp(0.0, 1.0);
+    if lit < 0.01 {
+        return None;
+    }
+    let breath = breath(now);
+    let bloom = if p.k.dark { 0.5 } else { 0.22 };
+    let x = HANG + slate.caret_x.x + CARET_GAP;
+    let y = SLATE_PAD_Y + row * SLATE_ROW + (SLATE_ROW - CARET_H) / 2.0;
+    let bar = |grow: f32, alpha: f32| {
+        el().size(CARET_W + grow * 2.0, CARET_H + grow * 2.0)
+            .radius(CARET_W / 2.0 + grow)
+            .fill(p.danger().alpha(alpha * lit))
+            .pin(Some(x - grow), Some(y - grow), None, None)
+            .a11y_hidden()
+    };
+    Some(
+        el().key("caret")
+            .a11y_hidden()
+            .child(bar(2.0, bloom * breath).blur(2.5))
+            .child(bar(0.0, 0.55 + 0.45 * breath)),
+    )
 }
 
 /// How far along arriving or leaving something is: its opacity, how far it
@@ -479,25 +664,14 @@ fn arrival(presence: f32, leaving: bool) -> (f32, f32, f32) {
 /// A content layer at its own size, centred in the island, faded and slid
 /// by how far it has arrived or left: in from away from the edge, out
 /// towards it.
-/// Over a caption, a header row spans the island's width at its top.
 fn place(island: &Island, p: Paint, layer: &Layer, island_size: (f32, f32), elapsed: i64) -> El {
-    let captioned = island.motion.captioned && layer.content.scoped();
-    let (width, height) = if captioned {
-        (island_size.0, PILL_H)
-    } else {
-        fit(&layer.content, p, elapsed, None).size
-    };
-    let top = if captioned {
-        header_top(&island.motion, island_size.1)
-    } else {
-        (island_size.1 - height) / 2.0
-    };
+    let (width, height) = fit(&layer.content, p, elapsed).size;
     let (opacity, lift, blur) = arrival(layer.presence.x, layer.leaving());
-    let mut placed = content_of(island, p, layer, captioned)
+    let mut placed = content_of(island, p, layer)
         .size(width, height)
         .pin(
             Some(((island_size.0 - width) / 2.0).round()),
-            Some(top + lift * island.placement.away()),
+            Some((island_size.1 - height) / 2.0 + lift * island.placement.away()),
             None,
             None,
         )
@@ -513,12 +687,10 @@ fn scope_slot() -> El {
     el().w(SCOPE_W).h(SCOPE_H).a11y_hidden()
 }
 
-/// A content's own row. `captioned` spreads a header row across the island,
-/// its clock against the right edge.
-fn content_of(island: &Island, p: Paint, layer: &Layer, captioned: bool) -> El {
+/// A content's own row.
+fn content_of(island: &Island, p: Paint, layer: &Layer) -> El {
     let now = island.now;
     let since = (now - layer.born).max(0.0);
-    let spread = captioned.then(spacer);
     match &layer.content {
         Content::Recording { provider } => {
             let provider = provider.as_ref().map(|name| {
@@ -537,7 +709,6 @@ fn content_of(island: &Island, p: Paint, layer: &Layer, captioned: bool) -> El {
                 .children(provider)
                 .child(record_dot(p, now))
                 .child(scope_slot())
-                .children(spread)
                 .child(
                     text(clock(island.model.elapsed_ms(now)))
                         .font(time_style(p))
@@ -551,7 +722,6 @@ fn content_of(island: &Island, p: Paint, layer: &Layer, captioned: bool) -> El {
             .center_y()
             .child(scope_slot())
             .child(text("Transcribing").font(label_style(p)).color(p.text()))
-            .children(spread)
             .child(
                 text(clock(*duration_ms))
                     .font(time_style(p))
@@ -591,10 +761,10 @@ fn tall(p: Paint, key: &str, badge: El, line: &str) -> El {
 
 /// The record light: a steady dot with a ring that breathes out from it.
 fn record_dot(p: Paint, now: f64) -> El {
-    let phase = (now / 1.4).fract() as f32;
+    let phase = (now / BREATH).fract() as f32;
     let ring = DOT + (DOT_BOX - DOT) * phase;
     let centre = |size: f32| Some((DOT_BOX - size) / 2.0);
-    let glow = 0.82 + 0.18 * (now as f32 * std::f32::consts::TAU / 1.4).cos();
+    let glow = 0.64 + 0.36 * breath(now);
     el().key("dot")
         .size(DOT_BOX, DOT_BOX)
         .a11y_hidden()
@@ -721,6 +891,7 @@ fn alert_badge(p: Paint) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::osd::placement::Placement;
 
     #[test]
     fn clock_reads_minutes_and_padded_seconds() {
@@ -731,18 +902,18 @@ mod tests {
         }
     }
 
+    const PARAGRAPH: &str = "Okay, so the plan for tomorrow is to finish the provider switcher. ";
+
     #[test]
     fn a_long_transcript_fits_the_surface_at_two_lines() {
         let p = Paint::new(true, 1.0);
-        let paragraph =
-            "Okay, so the plan for tomorrow is to finish the provider switcher. ".repeat(12);
+        let paragraph = PARAGRAPH.repeat(12);
         let short = fit(
             &Content::Failed {
                 message: "Transcription failed".into(),
             },
             p,
             0,
-            None,
         )
         .size
         .1;
@@ -754,107 +925,111 @@ mod tests {
                 message: paragraph.clone(),
             },
         ] {
-            let (_, height) = fit(&content, p, 0, None).size;
+            let (_, height) = fit(&content, p, 0).size;
             assert!(height > short, "two lines should be taller than one");
-            assert!(height <= (LINE_H * MAX_LINES as f32 + TALL_PAD_Y * 2.0).ceil());
-            assert!(height <= SURFACE.1);
+            assert_eq!(height, TALLEST_PILL);
         }
     }
 
-    fn preview(stable: &str, tentative: &str, truncated: bool) -> PreviewText {
-        PreviewText {
+    /// What a shadow and a spring's overshoot need past a component's edge.
+    const SHADOW_ROOM: f32 = 32.0;
+    /// A pasted or failed island at its two lines.
+    const TALLEST_PILL: f32 = LINE_H * MAX_LINES as f32 + TALL_PAD_Y * 2.0;
+
+    #[test]
+    fn the_island_and_the_slate_fit_the_surface_with_room_for_their_shadows() {
+        let slate = slate_size(ROWS_MAX);
+        assert!(slate.0 + SHADOW_ROOM * 2.0 <= SURFACE.0);
+        assert!(SURFACE.0 <= 720.0 && SURFACE.1 <= 260.0);
+        for placement in [Placement::Floating, Placement::Bottom, Placement::Top] {
+            // The slate is still docking as a paste grows the island.
+            let stack = placement.gap() + TALLEST_PILL + SLATE_GAP + slate.1;
+            assert!(
+                stack + SHADOW_ROOM <= SURFACE.1,
+                "{placement:?}: {stack} leaves no room"
+            );
+        }
+        assert_eq!(
+            slate_size(1.0).1,
+            PILL_H,
+            "one row stands as tall as the pill"
+        );
+    }
+
+    fn written(stable: &str, tentative: &str, truncated: bool) -> Slate {
+        let p = Paint::new(true, 1.0);
+        let advance = |text: &str| slate_advance(p, text);
+        let column = Column {
+            width: SLATE_TEXT_W,
+            advance: &advance,
+        };
+        let preview = PreviewText {
             seq: 1,
             stable: stable.into(),
             tentative: tentative.into(),
             truncated,
+        };
+        Slate::settled(&preview, &column)
+    }
+
+    #[test]
+    fn a_preview_never_changes_how_the_island_lays_out() {
+        let p = Paint::new(true, 1.0);
+        let recording = fit(&Content::Recording { provider: None }, p, 4_000);
+        assert_eq!(recording.size.1, PILL_H);
+        assert!(
+            recording.size.0 < SLATE_W / 2.0 + 40.0,
+            "{:?}",
+            recording.size
+        );
+        let transcribing = fit(&Content::Transcribing { duration_ms: 9_000 }, p, 0);
+        assert_eq!(transcribing.size.1, PILL_H);
+    }
+
+    #[test]
+    fn the_slate_keeps_every_line_inside_its_column() {
+        let p = Paint::new(true, 1.0);
+        let unbroken = "https://example.com/".to_owned() + &"path-segment/".repeat(14);
+        let wide = "W".repeat(90);
+        let cjk = "今日は良い天気ですね。明日の予定を確認して、チームに送ります。".repeat(3);
+        let mixed = format!("see {unbroken} and {cjk}");
+        for words in [PARAGRAPH.repeat(4), unbroken, wide, cjk, mixed] {
+            for (stable, tentative) in [(words.as_str(), ""), ("", words.as_str())] {
+                let slate = written(stable, tentative, false);
+                assert_eq!(slate.lines.len(), slate::ROWS, "{words}");
+                for line in &slate.lines {
+                    let (width, height) = measure(&line.text, slate_style(p), None);
+                    assert!(width <= SLATE_TEXT_W + 1.0, "{} is {width} wide", line.text);
+                    assert_eq!(height, SLATE_ROW, "{} is not one row", line.text);
+                    assert!(line.tentative_x <= line.width);
+                }
+                assert_eq!(slate.rolled.x, 1.0, "the start rolled out: {words}");
+                let newest = &slate.lines[slate::ROWS - 1];
+                assert!(
+                    words.trim_end().ends_with(newest.text.trim_end()),
+                    "the newest words show: {}",
+                    newest.text
+                );
+            }
         }
     }
 
-    fn excerpt(preview: &PreviewText) -> Excerpt {
-        let p = Paint::new(true, 1.0);
-        tail_excerpt(preview, line_style(p), CAPTION_LINE_MAX, MAX_LINES)
+    #[test]
+    fn the_slate_shows_a_short_preview_whole_on_one_row() {
+        let slate = written("Okay, so the plan for", "tomorrow is", false);
+        assert_eq!(slate.lines.len(), 1);
+        let line = &slate.lines[0];
+        assert_eq!(line.text, "Okay, so the plan for tomorrow is");
+        assert_eq!(&line.text[line.tentative..], "tomorrow is");
+        assert_eq!((slate.rows.x, slate.rolled.x), (1.0, 0.0));
+        assert!(slate.caret_x.x + CARET_GAP + CARET_W <= SLATE_TEXT_W + CARET_ROOM);
+        assert_eq!(written("the notes", "and send", true).rolled.x, 1.0);
     }
 
     #[test]
-    fn a_short_caption_is_whole_with_its_tentative_words_marked() {
-        let shown = excerpt(&preview("Okay, so the plan", "for tomor", false));
-        assert_eq!(
-            shown,
-            Excerpt {
-                text: "Okay, so the plan for tomor".into(),
-                lead: 0,
-                tentative: "Okay, so the plan ".len(),
-            }
-        );
-        let settled = excerpt(&preview("All settled.", "", false));
-        assert_eq!(settled.tentative, settled.text.len());
-        let fresh = excerpt(&preview("", "Okay so", false));
-        assert_eq!((fresh.lead, fresh.tentative), (0, 0));
-    }
-
-    #[test]
-    fn a_rolling_caption_starts_with_an_ellipsis() {
-        let shown = excerpt(&preview("the migration notes", "and send", true));
-        assert!(shown.text.starts_with(ELLIPSIS));
-        assert_eq!(shown.lead, ELLIPSIS.len());
-        assert_eq!(&shown.text[shown.lead..], "the migration notes and send");
-        assert_eq!(&shown.text[shown.tentative..], "and send");
-    }
-
-    #[test]
-    fn a_long_caption_keeps_its_newest_words_in_two_lines() {
-        let p = Paint::new(true, 1.0);
-        let stable = (1..=80)
-            .map(|n| format!("word{n}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let shown = excerpt(&preview(&stable, "newest tentative", false));
-        assert!(shown.text.starts_with(ELLIPSIS), "{}", shown.text);
-        assert!(
-            shown.text.ends_with("word80 newest tentative"),
-            "{}",
-            shown.text
-        );
-        assert_eq!(&shown.text[shown.tentative..], "newest tentative");
-        let (_, height) = measure(&shown.text, line_style(p), Some(CAPTION_LINE_MAX));
-        assert!(height <= LINE_H * MAX_LINES as f32 + 0.5, "{height}");
-        // As many words as fit: one more would not.
-        let first_kept = shown.text[shown.lead..].split(' ').next().unwrap();
-        let index: usize = first_kept.trim_start_matches("word").parse().unwrap();
-        let one_more = format!("{ELLIPSIS}word{} {}", index - 1, &shown.text[shown.lead..]);
-        let (_, taller) = measure(&one_more, line_style(p), Some(CAPTION_LINE_MAX));
-        assert!(taller > LINE_H * MAX_LINES as f32 + 0.5, "{one_more}");
-    }
-
-    #[test]
-    fn a_caption_widens_the_island_within_its_bounds_and_fits_the_surface() {
-        let p = Paint::new(true, 1.0);
-        let recording = Content::Recording { provider: None };
-        let plain = fit(&recording, p, 4_000, None);
-        assert!(!plain.captioned);
-        let short = fit(&recording, p, 4_000, Some(&preview("", "Okay", false)));
-        assert!(short.captioned);
-        assert_eq!(
-            short.scope, plain.scope,
-            "the scope keeps its place in the row"
-        );
-        assert_eq!(short.size.0, CAPTION_MIN_W);
-        assert_eq!(short.size.1, PILL_H + CAPTION_GAP + LINE_H + CAPTION_PAD);
-        let long_words = "Okay, so the plan for tomorrow: finish the provider switcher. ".repeat(4);
-        let long = fit(&recording, p, 4_000, Some(&preview(&long_words, "", true)));
-        assert!(long.size.0 <= CAPTION_MAX_W && long.size.0 > short.size.0);
-        assert_eq!(
-            long.size.1,
-            PILL_H + CAPTION_GAP + LINE_H * 2.0 + CAPTION_PAD
-        );
-        assert!(
-            long.size.1 <= SURFACE.1 - 28.0 - 24.0,
-            "room for the float gap and shadow"
-        );
-
-        let transcribing = Content::Transcribing { duration_ms: 9_000 };
-        assert!(fit(&transcribing, p, 0, Some(&preview("", "Okay", false))).captioned);
-        let pasted = Content::Pasted { transcript: None };
-        assert!(!fit(&pasted, p, 0, Some(&preview("", "Okay", false))).captioned);
+    fn the_caret_breathes_with_the_record_light() {
+        assert!((breath(0.0) - 1.0).abs() < 1e-6);
+        assert!(breath(BREATH / 2.0) < 1e-6);
+        assert!((breath(BREATH * 3.0) - 1.0).abs() < 1e-5);
     }
 }
