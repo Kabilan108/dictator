@@ -268,9 +268,14 @@ impl Motion {
             .last()
             .is_some_and(|layer| !layer.leaving() && layer.presence.x > 0.5);
         let held = matches!(wanted, Some(Content::Transcribing { .. }));
-        let writing = self
-            .slate
-            .step(preview, held, opened && arrived, dt, column);
+        let writing = self.slate.step(
+            model.recording_id(),
+            preview,
+            held,
+            opened && arrived,
+            dt,
+            column,
+        );
 
         tabbing
             || writing
@@ -748,6 +753,17 @@ mod tests {
         preview(&mut model, 1, "Again", 8.2);
         run(&mut motion, &model, 8.2, 2.0);
         assert_eq!(motion.slate.lines[0].text, "Again");
+        assert!((motion.slate.presence.x - 1.0).abs() < 1e-3);
+
+        // Batched restart (Idle -> Recording -> new seq=1 preview) before any
+        // motion frame observes preview=None.
+        state(&mut model, StateValue::Idle, 10.2);
+        state(&mut model, StateValue::Recording, 10.21);
+        preview(&mut model, 1, "Fresh batch", 10.22);
+        run(&mut motion, &model, 10.22, 1.0);
+        assert_eq!(motion.slate.lines.len(), 1);
+        assert_eq!(motion.slate.lines[0].text, "Fresh batch");
+        assert_eq!(motion.slate.rows.x, 1.0);
         assert!((motion.slate.presence.x - 1.0).abs() < 1e-3);
     }
 

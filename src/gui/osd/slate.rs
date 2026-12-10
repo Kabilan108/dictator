@@ -294,6 +294,7 @@ pub(super) struct Slate {
     pub(super) lines: Vec<Line>,
     /// Lines that rolled out, drawn until the roll settles.
     pub(super) gone: Vec<Line>,
+    generation: Option<u64>,
     seq: Option<u64>,
     reached: usize,
     /// The lines are leaving: the next preview is laid out from nothing.
@@ -313,6 +314,7 @@ impl Default for Slate {
             rolled: Track::at(0.0),
             lines: Vec::new(),
             gone: Vec::new(),
+            generation: None,
             seq: None,
             reached: 0,
             stale: false,
@@ -326,6 +328,8 @@ impl Slate {
         let mut slate = Self::default();
         slate.write(preview, column);
         slate.presence = Track::at(1.0);
+        slate.generation = Some(1);
+        slate.seq = Some(preview.seq);
         slate
     }
 
@@ -343,17 +347,25 @@ impl Slate {
         self.lines.first().map_or(0, |line| line.number)
     }
 
-    /// Advances one frame. `ready` says the pill is open for the slate to
-    /// undock from; `held` that the recording is over and the words wait
-    /// for the final pass. Returns whether anything still moves.
+    /// Advances one frame. `generation` identifies the active recording so a
+    /// batched restart resets the slate even if no frame observes `preview=None`.
+    /// `ready` says the pill is open for the slate to undock from; `held` that
+    /// the recording is over and the words wait for the final pass. Returns
+    /// whether anything still moves.
     pub(super) fn step(
         &mut self,
+        generation: u64,
         preview: Option<&PreviewText>,
         held: bool,
         ready: bool,
         dt: f32,
         column: &Column,
     ) -> bool {
+        if self.generation != Some(generation) {
+            self.stale = true;
+            self.seq = None;
+            self.generation = Some(generation);
+        }
         match preview {
             Some(preview) if self.seq != Some(preview.seq) => {
                 self.write(preview, column);
@@ -415,6 +427,7 @@ impl Slate {
             *self = Self {
                 presence: self.presence,
                 dim: self.dim,
+                generation: self.generation,
                 rows: Track::at(lines.len() as f32),
                 caret_x: Track::at(lines.last().map_or(0.0, |line| line.width)),
                 rolled: Track::at(if rolled { 1.0 } else { 0.0 }),
@@ -532,7 +545,7 @@ mod tests {
     fn run(slate: &mut Slate, preview: &PreviewText, seconds: f32) {
         let mut t = 0.0;
         while t < seconds {
-            slate.step(Some(preview), false, true, FRAME, &column());
+            slate.step(1, Some(preview), false, true, FRAME, &column());
             t += FRAME;
         }
     }
@@ -594,7 +607,7 @@ mod tests {
             "nine ten",
             false,
         );
-        slate.step(Some(&more), false, true, FRAME, &column());
+        slate.step(1, Some(&more), false, true, FRAME, &column());
         assert_eq!(shown(&slate), ["five six seven eight", "nine ten"]);
         assert_eq!(slate.top(), 1);
         assert!(slate.roll.x > 0.9, "the lines start a row low");
@@ -626,7 +639,7 @@ mod tests {
         assert_eq!(slate.rolled.x, 1.0);
 
         let again = preview(3, "For five six seven eight", "nine", true);
-        slate.step(Some(&again), false, true, FRAME, &column());
+        slate.step(1, Some(&again), false, true, FRAME, &column());
         assert_eq!(shown(&slate), ["five six seven eight", "nine"]);
         assert_eq!(slate.top(), 1);
         assert_eq!(slate.gone[0].text, "three For");
@@ -653,12 +666,12 @@ mod tests {
         let mut slate = Slate::settled(&preview(1, "one two", "three", false), &column());
         assert_eq!(slate.ink.x, 1.0);
         let next = preview(2, "one two three", "four", false);
-        slate.step(Some(&next), false, true, FRAME, &column());
+        slate.step(1, Some(&next), false, true, FRAME, &column());
         let line = &slate.lines[0];
         assert_eq!(&line.text[line.fresh..], "four");
         assert!(slate.ink.x < 0.2);
         let revised = preview(3, "one two", "free fall", false);
-        slate.step(Some(&revised), false, true, FRAME, &column());
+        slate.step(1, Some(&revised), false, true, FRAME, &column());
         let line = &slate.lines[0];
         assert_eq!(&line.text[line.fresh..], "free fall");
     }
@@ -692,7 +705,7 @@ mod tests {
         let mut slate = Slate::default();
         let words = preview(1, "Okay", "so", false);
         for _ in 0..30 {
-            slate.step(Some(&words), false, false, FRAME, &column());
+            slate.step(1, Some(&words), false, false, FRAME, &column());
         }
         assert_eq!(slate.presence.x, 0.0, "waits for the pill");
         run(&mut slate, &words, 1.5);
@@ -700,7 +713,7 @@ mod tests {
 
         let mut t = 0.0;
         while t < 1.0 {
-            slate.step(None, false, true, FRAME, &column());
+            slate.step(1, None, false, true, FRAME, &column());
             t += FRAME;
         }
         assert!(slate.docked());
@@ -713,14 +726,22 @@ mod tests {
             &preview(4, "one two three four five six", "seven", true),
             &column(),
         );
-        slate.step(None, false, true, FRAME, &column());
+        slate.step(1, None, false, true, FRAME, &column());
         assert_eq!(slate.presence.target, 0.0);
         let fresh = preview(1, "", "one two", false);
-        slate.step(Some(&fresh), false, true, FRAME, &column());
+        slate.step(2, Some(&fresh), false, true, FRAME, &column());
         assert_eq!(shown(&slate), ["one two"]);
         assert_eq!(slate.top(), 0);
         assert_eq!((slate.rows.x, slate.rolled.x), (1.0, 0.0));
         assert_eq!(slate.presence.target, 1.0);
+
+        // A generation bump resets even when no frame observes `preview=None`
+        // and the new recording starts at the same `seq`.
+        let restarted = preview(1, "", "batched restart", false);
+        slate.step(3, Some(&restarted), false, true, FRAME, &column());
+        assert_eq!(shown(&slate), ["batched restart"]);
+        assert_eq!(slate.top(), 0);
+        assert_eq!((slate.rows.x, slate.rolled.x), (1.0, 0.0));
     }
 
     #[test]
@@ -729,7 +750,7 @@ mod tests {
         let mut slate = Slate::settled(&words, &column());
         let mut t = 0.0;
         while t < 1.0 {
-            slate.step(Some(&words), true, true, FRAME, &column());
+            slate.step(1, Some(&words), true, true, FRAME, &column());
             t += FRAME;
         }
         assert_eq!(slate.dim.x, 1.0);

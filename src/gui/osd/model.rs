@@ -78,6 +78,7 @@ pub(super) struct Model {
     pub(super) mode: Mode,
     daemon: StateValue,
     loudest: f32,
+    recording_id: u64,
     pub(super) levels: Levels,
 }
 
@@ -87,6 +88,7 @@ impl Default for Model {
             mode: Mode::Hidden,
             daemon: StateValue::Idle,
             loudest: 0.0,
+            recording_id: 0,
             levels: Levels::default(),
         }
     }
@@ -106,6 +108,11 @@ impl Model {
 
     pub(super) fn recording(&self) -> bool {
         matches!(self.mode, Mode::Recording { .. })
+    }
+
+    /// Monotonic counter incremented each time a new recording starts.
+    pub(super) fn recording_id(&self) -> u64 {
+        self.recording_id
     }
 
     /// The live preview the island shows.
@@ -194,6 +201,7 @@ impl Model {
         match value {
             StateValue::Recording => {
                 if !self.recording() {
+                    self.recording_id = self.recording_id.wrapping_add(1);
                     self.mode = Mode::Recording {
                         since: at,
                         base_ms: duration_ms.unwrap_or(0).max(0),
