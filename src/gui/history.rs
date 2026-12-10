@@ -132,7 +132,7 @@ fn list_row(p: Paint, recording: &Recording, selected: bool) -> El {
     };
     let tag = if recording.failed {
         Some(("failed", p.danger()))
-    } else if recording.revision > 0 {
+    } else if recording.edited {
         Some(("edited", p.accent()))
     } else {
         None

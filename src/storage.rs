@@ -18,6 +18,15 @@ const SCHEMA_VERSION: i64 = 1;
 const MAX_HISTORY_PAGE: usize = 100;
 const RECENT_LATENCY_LIMIT: i64 = 60;
 const ACTIVITY_DAYS: u64 = 30;
+/// The revision source of a transcript cleanup saved with its transcription.
+const CLEANUP_SOURCE: &str = "cleanup";
+/// Whether someone changed a recording's text: its current revision is past
+/// the transcription and is not the cleanup saved with it.
+const EDITED: &str = "(recordings.current_revision > 0 AND NOT EXISTS (
+    SELECT 1 FROM transcript_revisions edited
+    WHERE edited.recording_id = recordings.id
+      AND edited.revision_no = recordings.current_revision
+      AND edited.source = 'cleanup'))";
 static DATABASE_CREATION_LOCK: Mutex<()> = Mutex::new(());
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS transcripts (
@@ -150,6 +159,41 @@ pub struct RecordingSummary {
     pub error: Option<String>,
     pub current_revision: i64,
     pub attempt_count: i64,
+    /// Whether the current text is someone's edit or restore rather than the
+    /// transcription or its cleanup.
+    #[serde(default)]
+    pub edited: bool,
+}
+
+/// One transcription's words: as the provider heard them, and the cleanup
+/// pasted in their place when it changed them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transcribed<'a> {
+    pub heard: &'a str,
+    pub cleaned: Option<&'a str>,
+}
+
+impl<'a> Transcribed<'a> {
+    /// The text that was pasted, which the recording and the legacy table
+    /// keep.
+    pub fn pasted(&self) -> &'a str {
+        self.cleaned.unwrap_or(self.heard)
+    }
+
+    /// The recording's current revision: 0 for the transcription, 1 for its
+    /// cleanup.
+    fn current_revision(&self) -> i64 {
+        i64::from(self.cleaned.is_some())
+    }
+}
+
+impl<'a> From<&'a str> for Transcribed<'a> {
+    fn from(heard: &'a str) -> Self {
+        Self {
+            heard,
+            cleaned: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -337,28 +381,41 @@ impl Db {
             .map(|_| ())
     }
 
-    pub fn save_transcript_attempt(
+    /// Saves a completed transcription. A cleaned one keeps the words as
+    /// heard as revision 0 and the cleanup as revision 1, which is current.
+    pub fn save_transcript_attempt<'a>(
         &self,
         duration_ms: i64,
-        text: &str,
+        text: impl Into<Transcribed<'a>>,
         audio_path: &str,
         model: &str,
         latency_ms: Option<i64>,
     ) -> Result<i64> {
+        let text = text.into();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO transcripts (duration_ms, text, audio_path, model) VALUES (?, ?, ?, ?)",
-            params![duration_ms, text, audio_path, model],
+            params![duration_ms, text.pasted(), audio_path, model],
         )?;
         let legacy_id = tx.last_insert_rowid();
         tx.execute(
             "INSERT INTO recordings
              (duration_ms, text, audio_path, model, status, current_revision, legacy_transcript_id)
-             VALUES (?, ?, ?, ?, 'complete', 0, ?)",
-            params![duration_ms, text, audio_path, model, legacy_id],
+             VALUES (?, ?, ?, ?, 'complete', ?, ?)",
+            params![
+                duration_ms,
+                text.pasted(),
+                audio_path,
+                model,
+                text.current_revision(),
+                legacy_id
+            ],
         )?;
         let recording_id = tx.last_insert_rowid();
-        insert_revision(&tx, recording_id, 0, text, "model")?;
+        insert_revision(&tx, recording_id, 0, text.heard, "model")?;
+        if let Some(cleaned) = text.cleaned {
+            insert_revision(&tx, recording_id, 1, cleaned, CLEANUP_SOURCE)?;
+        }
         insert_attempt(&tx, recording_id, latency_ms, "complete", None, Some(model))?;
         tx.commit()?;
         Ok(recording_id)
@@ -464,23 +521,30 @@ impl Db {
             .map(|_| ())
     }
 
-    pub fn save_retried_transcript_attempt(
+    pub fn save_retried_transcript_attempt<'a>(
         &self,
         duration_ms: i64,
-        text: &str,
+        text: impl Into<Transcribed<'a>>,
         audio_path: &str,
         model: &str,
         latency_ms: Option<i64>,
     ) -> Result<i64> {
-        self.complete_retry_attempt(None, duration_ms, text, audio_path, model, latency_ms)
+        self.complete_retry_attempt(
+            None,
+            duration_ms,
+            text.into(),
+            audio_path,
+            model,
+            latency_ms,
+        )
     }
 
     /// Completes the exact failed recording selected by the GUI/IPC caller.
-    pub fn save_retried_recording_attempt(
+    pub fn save_retried_recording_attempt<'a>(
         &self,
         recording_id: i64,
         duration_ms: i64,
-        text: &str,
+        text: impl Into<Transcribed<'a>>,
         audio_path: &str,
         model: &str,
         latency_ms: Option<i64>,
@@ -488,7 +552,7 @@ impl Db {
         self.complete_retry_attempt(
             Some(recording_id),
             duration_ms,
-            text,
+            text.into(),
             audio_path,
             model,
             latency_ms,
@@ -499,7 +563,7 @@ impl Db {
         &self,
         requested_recording_id: Option<i64>,
         duration_ms: i64,
-        text: &str,
+        text: Transcribed<'_>,
         audio_path: &str,
         model: &str,
         latency_ms: Option<i64>,
@@ -509,7 +573,7 @@ impl Db {
         // databases. The canonical recording is updated in the same transaction.
         tx.execute(
             "INSERT INTO transcripts (duration_ms, text, audio_path, model) VALUES (?, ?, ?, ?)",
-            params![duration_ms, text, audio_path, model],
+            params![duration_ms, text.pasted(), audio_path, model],
         )?;
         let legacy_id = tx.last_insert_rowid();
         let existing = if let Some(id) = requested_recording_id {
@@ -535,7 +599,7 @@ impl Db {
             tx.execute(
                 "UPDATE recordings SET duration_ms = ?, text = ?, model = ?, status = 'complete',
                  error = NULL, current_revision = 0, legacy_transcript_id = ? WHERE id = ?",
-                params![duration_ms, text, model, legacy_id, id],
+                params![duration_ms, text.pasted(), model, legacy_id, id],
             )?;
             id
         } else {
@@ -543,15 +607,29 @@ impl Db {
                 "INSERT INTO recordings
                  (duration_ms, text, audio_path, model, status, current_revision, legacy_transcript_id)
                  VALUES (?, ?, ?, ?, 'complete', 0, ?)",
-                params![duration_ms, text, audio_path, model, legacy_id],
+                params![duration_ms, text.pasted(), audio_path, model, legacy_id],
             )?;
             tx.last_insert_rowid()
         };
         tx.execute(
             "INSERT OR IGNORE INTO transcript_revisions
              (recording_id, revision_no, text, source) VALUES (?, 0, ?, 'model')",
-            params![recording_id, text],
+            params![recording_id, text.heard],
         )?;
+        if let Some(cleaned) = text.cleaned {
+            tx.execute(
+                "INSERT INTO transcript_revisions (recording_id, revision_no, text, source)
+                 SELECT ?1, COALESCE(MAX(revision_no), -1) + 1, ?2, ?3
+                 FROM transcript_revisions WHERE recording_id = ?1",
+                params![recording_id, cleaned, CLEANUP_SOURCE],
+            )?;
+            tx.execute(
+                "UPDATE recordings SET current_revision =
+                 (SELECT MAX(revision_no) FROM transcript_revisions WHERE recording_id = ?1)
+                 WHERE id = ?1",
+                params![recording_id],
+            )?;
+        }
         insert_attempt(&tx, recording_id, latency_ms, "complete", None, Some(model))?;
         tx.execute(
             "DELETE FROM failed_transcriptions WHERE audio_path = ?",
@@ -666,10 +744,12 @@ impl Db {
         let (cursor_timestamp, cursor_id) = query.before.as_ref().map_or((None, None), |cursor| {
             (Some(sql_timestamp(cursor.timestamp)), Some(cursor.id))
         });
-        let predicate = "(?1 = '' OR lower(text) LIKE '%' || ?1 || '%'
+        let predicate = format!(
+            "(?1 = '' OR lower(text) LIKE '%' || ?1 || '%'
             OR lower(COALESCE(error, '')) LIKE '%' || ?1 || '%')
-            AND (?2 = 'all' OR (?2 = 'edited' AND current_revision > 0)
-            OR (?2 = 'failed' AND status = 'failed'))";
+            AND (?2 = 'all' OR (?2 = 'edited' AND {EDITED})
+            OR (?2 = 'failed' AND status = 'failed'))"
+        );
         let total = self.conn.query_row(
             &format!("SELECT COUNT(*) FROM recordings WHERE {predicate}"),
             params![search, filter],
@@ -678,7 +758,8 @@ impl Db {
         let sql = format!(
             "SELECT id, timestamp, duration_ms, text, audio_path, model, status, error,
                     current_revision,
-                    (SELECT COUNT(*) FROM transcription_attempts a WHERE a.recording_id = recordings.id)
+                    (SELECT COUNT(*) FROM transcription_attempts a WHERE a.recording_id = recordings.id),
+                    {EDITED}
              FROM recordings WHERE {predicate}
                AND (?3 IS NULL OR timestamp < ?3 OR (timestamp = ?3 AND id < ?4))
              ORDER BY timestamp DESC, id DESC LIMIT ?5"
@@ -790,10 +871,12 @@ impl Db {
             edited_recordings,
             total_duration_ms,
         ) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(status = 'complete'), 0),
-                        COALESCE(SUM(status = 'failed'), 0), COALESCE(SUM(current_revision > 0), 0),
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(status = 'complete'), 0),
+                        COALESCE(SUM(status = 'failed'), 0), COALESCE(SUM({EDITED}), 0),
                         COALESCE(SUM(CASE WHEN status = 'complete' THEN duration_ms ELSE 0 END), 0)
-                 FROM recordings",
+                 FROM recordings"
+            ),
             [],
             |row| {
                 Ok((
@@ -1023,10 +1106,13 @@ impl Db {
 
     fn recording_summary(&self, id: i64) -> Result<Option<RecordingSummary>> {
         self.conn.query_row(
-            "SELECT id, timestamp, duration_ms, text, audio_path, model, status, error,
+            &format!(
+                "SELECT id, timestamp, duration_ms, text, audio_path, model, status, error,
                     current_revision,
-                    (SELECT COUNT(*) FROM transcription_attempts a WHERE a.recording_id = recordings.id)
-             FROM recordings WHERE id = ?",
+                    (SELECT COUNT(*) FROM transcription_attempts a WHERE a.recording_id = recordings.id),
+                    {EDITED}
+             FROM recordings WHERE id = ?"
+            ),
             params![id], map_recording_summary,
         ).optional().map_err(Into::into)
     }
@@ -1245,6 +1331,7 @@ fn map_recording_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecordingS
         error: row.get(7)?,
         current_revision: row.get(8)?,
         attempt_count: row.get(9)?,
+        edited: row.get(10)?,
     })
 }
 
@@ -1753,6 +1840,88 @@ mod tests {
         assert_eq!(detail.revisions[0].text, "model text");
         assert_eq!(detail.recording.current_revision, 2);
         assert_eq!(db.get_transcripts(1).unwrap()[0].text, "model text");
+    }
+
+    #[test]
+    fn a_cleaned_transcript_keeps_the_heard_words_and_is_not_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("app.db")).unwrap();
+        let cleaned = Transcribed {
+            heard: "um so we ship",
+            cleaned: Some("So we ship."),
+        };
+        let id = db
+            .save_transcript_attempt(1000, cleaned, "/tmp/a.wav", "m", Some(100))
+            .unwrap();
+        let plain = db
+            .save_transcript_attempt(1000, "as heard", "/tmp/b.wav", "m", Some(100))
+            .unwrap();
+        let failed = db
+            .save_failed_attempt(1000, Some("/tmp/c.wav"), "timeout", Some("m"), None)
+            .unwrap();
+        let retried = db
+            .save_retried_recording_attempt(
+                failed,
+                1000,
+                Transcribed {
+                    heard: "uh retried",
+                    cleaned: Some("Retried."),
+                },
+                "/tmp/c.wav",
+                "m",
+                Some(200),
+            )
+            .unwrap();
+        assert_eq!(retried, failed);
+
+        for (id, heard, pasted) in [
+            (id, "um so we ship", "So we ship."),
+            (failed, "uh retried", "Retried."),
+        ] {
+            let detail = db.get_recording(id).unwrap().unwrap();
+            assert_eq!(detail.recording.text, pasted);
+            assert_eq!(detail.recording.current_revision, 1);
+            assert!(!detail.recording.edited);
+            let revisions: Vec<_> = detail
+                .revisions
+                .iter()
+                .map(|revision| {
+                    (
+                        revision.revision_no,
+                        revision.text.as_str(),
+                        revision.source.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(revisions, [(0, heard, "model"), (1, pasted, "cleanup")]);
+        }
+        let plain_detail = db.get_recording(plain).unwrap().unwrap();
+        assert_eq!(plain_detail.revisions.len(), 1);
+        assert_eq!(plain_detail.recording.current_revision, 0);
+        let legacy: Vec<_> = db
+            .get_transcripts(10)
+            .unwrap()
+            .into_iter()
+            .map(|transcript| transcript.text)
+            .collect();
+        assert!(legacy.contains(&"So we ship.".to_string()));
+        assert!(legacy.contains(&"Retried.".to_string()));
+        assert!(!legacy.iter().any(|text| text.starts_with("um")));
+
+        let edited = HistoryQuery {
+            filter: HistoryFilter::Edited,
+            ..HistoryQuery::default()
+        };
+        assert_eq!(db.get_history(&edited).unwrap().total, 0);
+        assert_eq!(db.get_stats().unwrap().edited_recordings, 0);
+
+        db.append_revision(id, 1, "So we ship today.", "user")
+            .unwrap();
+        let page = db.get_history(&edited).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.recordings[0].id, id);
+        assert!(page.recordings[0].edited);
+        assert_eq!(db.get_stats().unwrap().edited_recordings, 1);
     }
 
     #[test]

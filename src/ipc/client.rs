@@ -166,6 +166,10 @@ impl Client {
         decode_provider_check(&self.send_command(ACTION_CHECK_PROVIDER, &args).await?)
     }
 
+    pub async fn cleanup(&self) -> Result<CleanupStatus> {
+        decode_cleanup(&self.send_command(ACTION_CLEANUP, &[]).await?)
+    }
+
     pub async fn is_connected(&self) -> bool {
         matches!(
             tokio::time::timeout(CONNECTION_TIMEOUT, self.connect()).await,

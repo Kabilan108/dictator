@@ -7,15 +7,25 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::audio::{TranscriptionRequest, WhisperClient};
-use crate::storage::Db;
-use crate::utils;
+use crate::cleanup::Cleaner;
+use crate::storage::{Db, Transcribed};
+use crate::utils::{self, CleanupStyle};
 
 // The recorder can emit 64 MiB of PCM plus its 44-byte WAV header.
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024 + 44;
 
+/// The cleanup a retry runs: the model, and the style in effect when the
+/// retry started (`None` when cleanup is off).
+pub(crate) struct Cleanup {
+    pub cleaner: Arc<Cleaner>,
+    pub style: Option<CleanupStyle>,
+}
+
 pub struct RetryOutput {
+    /// The transcript, cleaned when cleanup changed it.
     pub text: String,
     pub recording_id: i64,
     /// Keep recovered text available even if history could not be saved.
@@ -34,7 +44,7 @@ struct LoadedAudio {
 /// Callers should print the text even when saving history failed, and send
 /// diagnostics to stderr so transcripts remain safe to pipe elsewhere.
 pub async fn run(audio_file: Option<PathBuf>) -> Result<RetryOutput> {
-    run_inner(audio_file, None, None, Arc::new(Mutex::new(())), None).await
+    run_inner(audio_file, None, None, Arc::new(Mutex::new(())), None, None).await
 }
 
 /// Retries one canonical recording by ID. This is used by daemon IPC so a GUI
@@ -45,6 +55,7 @@ pub async fn run_recording(recording_id: i64) -> Result<RetryOutput> {
         Some(recording_id),
         None,
         Arc::new(Mutex::new(())),
+        None,
         None,
     )
     .await
@@ -60,16 +71,18 @@ pub async fn run_recording_with_cancel(
         Some(cancel),
         Arc::new(Mutex::new(())),
         None,
+        None,
     )
     .await
 }
 
-/// `provider` is the daemon's provider when the retry started.
+/// `provider` and `cleanup` are the daemon's when the retry started.
 pub(crate) async fn run_recording_with_cancel_and_fence(
     recording_id: i64,
     cancel: CancellationToken,
     persistence_fence: Arc<Mutex<()>>,
     provider: String,
+    cleanup: Cleanup,
 ) -> Result<RetryOutput> {
     run_inner(
         None,
@@ -77,17 +90,20 @@ pub(crate) async fn run_recording_with_cancel_and_fence(
         Some(cancel),
         persistence_fence,
         Some(provider),
+        Some(cleanup),
     )
     .await
 }
 
-/// A `None` provider reads the saved override, as the `retry` command does.
+/// A `None` provider or cleanup reads the saved settings, as the `retry`
+/// command does.
 async fn run_inner(
     audio_file: Option<PathBuf>,
     requested_recording_id: Option<i64>,
     external_cancel: Option<CancellationToken>,
     persistence_fence: Arc<Mutex<()>>,
     provider: Option<String>,
+    cleanup: Option<Cleanup>,
 ) -> Result<RetryOutput> {
     // A process-held advisory lock prevents two terminals from submitting the
     // same pending recording. The OS releases it even if the process crashes.
@@ -153,6 +169,18 @@ async fn run_inner(
         .context("failed to join configuration reader task")??;
     let provider_name =
         provider.unwrap_or_else(|| crate::provider::effective_provider(&config.api));
+    let cleanup = cleanup.unwrap_or_else(|| {
+        let settings =
+            crate::cleanup::effective_settings(&config.cleanup, &crate::provider::runtime_path());
+        let cleaner = Arc::new(Cleaner::new(crate::cleanup::model_dir(&config.cleanup)));
+        if settings.enabled {
+            cleaner.warm();
+        }
+        Cleanup {
+            cleaner,
+            style: settings.enabled.then_some(settings.style),
+        }
+    });
     let provider = config
         .api
         .providers
@@ -239,7 +267,22 @@ async fn run_inner(
     }
 
     let transcript = response.text;
+    let cleaned = match cleanup.style {
+        Some(style) => {
+            let cleaner = Arc::clone(&cleanup.cleaner);
+            let text = transcript.clone();
+            let model = model.clone();
+            tokio::task::spawn_blocking(move || cleaner.clean_dictation(&text, style, &model))
+                .await
+                .unwrap_or_else(|err| {
+                    warn!(err = %err, "transcript cleanup task failed; keeping the words as heard");
+                    None
+                })
+        }
+        None => None,
+    };
     let saved_text = transcript.clone();
+    let saved_cleaned = cleaned.clone();
     let persistence_cancel = cancel.clone();
     let success_fence = Arc::clone(&persistence_fence);
     let saved = tokio::task::spawn_blocking(move || {
@@ -248,18 +291,22 @@ async fn run_inner(
         if persistence_cancel.is_cancelled() {
             bail!("transcription cancelled");
         }
+        let text = Transcribed {
+            heard: &saved_text,
+            cleaned: saved_cleaned.as_deref(),
+        };
         match recording_id {
             Some(recording_id) => db.save_retried_recording_attempt(
                 recording_id,
                 duration_ms,
-                &saved_text,
+                text,
                 &audio_path,
                 &model,
                 Some(latency_ms),
             ),
             None => db.save_retried_transcript_attempt(
                 duration_ms,
-                &saved_text,
+                text,
                 &audio_path,
                 &model,
                 Some(latency_ms),
@@ -276,7 +323,7 @@ async fn run_inner(
         Err(_) => recording_id.unwrap_or_default(),
     };
     Ok(RetryOutput {
-        text: transcript,
+        text: cleaned.unwrap_or(transcript),
         recording_id: saved_recording_id,
         save_error: saved.err(),
     })

@@ -82,9 +82,9 @@ The window opens floating at its own size on tiling compositors (niri, sway,
 Hyprland), so it needs no window rule, and it follows the system's light or
 dark appearance.
 
-The Settings screen switches the transcription provider, orders and forgets
-microphones, and edits the glossary; each change applies to the next recording
-with no restart. The remaining daemon configuration is shown read-only. Microphone
+The Settings screen switches the transcription provider, turns transcript
+cleanup on or off and picks its style, orders and forgets microphones, and edits
+the glossary; each change applies to the next recording with no restart. The remaining daemon configuration is shown read-only. Microphone
 priorities live in a separate app-owned preferences file; Home Manager's
 `config.json` is never rewritten by the GUI. Discovery retains disconnected
 devices and their order, appends new devices, and resolves an input when a new
@@ -347,6 +347,7 @@ Notes:
 - `displayServer` controls the default runtime dependencies and environment (Wayland vs X11).
 - If you already manage a config file, set `services.dictator.configFile = /path/to/config.json;`.
 - `settings` is written to `config.json` as is, so provider options such as `send_vocabulary = true;` pass through. `api.active_provider` is the default provider; `dictator provider use` can switch to another configured provider without a rebuild (see [Switching providers](#switching-providers)). The glossary itself lives in the data directory, outside Home Manager's control (see [Vocabulary glossary](#vocabulary-glossary)).
+- `cleanupModel` defaults to the flake's `cleanup-model` package, the transcript cleanup model fetched from its GitHub release. Set it to `null` to supply the model yourself (see [Transcript cleanup](#transcript-cleanup)).
 - To use `${env:VAR}` in the config, set `services.dictator.environmentFile` (supports strings like `${XDG_RUNTIME_DIR}/...`) or `services.dictator.environment`.
 - The service sandbox derives its writable config, data, and state directories
   from Home Manager's XDG paths, or from absolute `XDG_CONFIG_HOME`,
@@ -572,6 +573,27 @@ The `notifications` field controls desktop notifications:
 | `"all"` | Notify for idle, recording, transcribing, typing, and error states |
 | `"errors_only"` | Notify only when an operation fails |
 | `"off"` | Disable desktop notifications |
+
+### Transcript cleanup
+
+Before it pastes, the daemon cleans up the transcript on your machine with [Hex Cleanup Tagger v3.1](https://github.com/anomalyco/hex) (Apache-2.0 weights, ~27 MB zip / ~35 MB unpacked; MIT-licensed Rust decoder by Christopher Langton). It drops fillers, false starts and self-corrections, so "Send the report on Tuesday, no wait, Wednesday." becomes "Send the report on Wednesday." It writes spoken times and numbers as digits ("at two thirty" becomes "at 2:30") and joins glossary terms the provider split ("Cloud sync" becomes "CloudSync"). It never removes glossary terms, negations, digits or code. The model only knows English, so turn cleanup off if you dictate in another language.
+
+```json
+"cleanup": {
+  "enabled": true,
+  "style": "prose"
+}
+```
+
+`enabled` defaults to `true`. `style` passes `<style:prose>` (default) or `<style:casual>` to the tagger. On already-punctuated providers such as Cohere Transcribe or Whisper, `casual` currently has little effect because Dictator only sends the tagger prefix and does not run Hex's separate rule-based chat formatter. The Cleanup section of the desktop app's settings changes both. The app stores its choice under `cleanup` in `runtime.json`, next to the provider override, and the daemon reads it when a recording or retry starts.
+
+Parakeet models transcribe without punctuation, so for a model whose name contains `parakeet`, cleanup punctuates the text. Other models punctuate as they go, and cleanup only adjusts punctuation that is already there or that its own deletions disturbed.
+
+The daemon loads the model in the background when a recording starts, which takes about 0.3 s, and frees it after 5 minutes unused or when you turn cleanup off. A warm run takes a few milliseconds. A transcript waits at most 1 s for a loaded model and 3 s for one still loading. If the model is late, missing or fails, the daemon pastes the words as heard.
+
+When cleanup changes a transcript, history keeps both texts. Revision 0 holds the words as heard and revision 1, the current one, holds the cleaned text. History marks a recording as edited only after you change it yourself.
+
+The daemon reads the model from `DICTATOR_CLEANUP_MODEL_DIR`, then `cleanup.model_dir`, then `$XDG_DATA_HOME/dictator/models/cleanup-v3`. The Home Manager module points `DICTATOR_CLEANUP_MODEL_DIR` at the flake's `cleanup-model` package for the service and your session. Without Nix, unpack [the release bundle](https://github.com/anomalyco/hex/releases/download/model-cleanup-tagger-3/HexCleanupTagger-3-onnx.zip) so that `runtime.json`, `tokenizer.json` and `cleanup_tagger_v3.int8.onnx` sit directly in that folder.
 
 ### Vocabulary glossary
 

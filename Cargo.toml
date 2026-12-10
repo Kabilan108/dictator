@@ -32,6 +32,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 tokio-util = "0.7"
 tracing = "0.1"
+tract-linalg = { version = "=0.23.11", features = ["multithread-mm"] }
+tract-onnx = { version = "=0.23.11", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["json", "fmt", "std", "registry"] }
 uuid = { version = "1", features = ["v4"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
@@ -39,6 +41,7 @@ rune = { git = "https://github.com/anomalyco/rune.git", rev = "4fbd2d6ac4dd12595
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00", optional = true }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00", optional = true }
 futures-util = { version = "0.3", default-features = false }
+unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 
 [dev-dependencies]

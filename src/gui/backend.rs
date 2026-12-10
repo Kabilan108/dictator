@@ -6,12 +6,14 @@ use std::time::Instant;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 
+use crate::cleanup::{CleanupSettings, CleanupStatus};
 use crate::ipc::{Client, DaemonState};
 use crate::provider::{CheckOutcome, ProviderCheck};
 use crate::storage::{
     DailyActivity, Db, HistoryFilter, HistoryQuery, RecordingDetail, RecordingStats,
     RecordingStatus,
 };
+use crate::utils::{CleanupConfig, CleanupStyle};
 
 const PAGE_SIZE: usize = 50;
 
@@ -34,6 +36,8 @@ pub struct Recording {
     pub failed: bool,
     pub error: String,
     pub revision: i64,
+    /// Someone changed the text, past the transcription and its cleanup.
+    pub edited: bool,
     pub attempts: usize,
 }
 
@@ -127,6 +131,8 @@ pub struct ManagedSettings {
     pub notifications: String,
     /// Whether the config default provider receives the glossary.
     pub send_vocabulary: bool,
+    /// The config's cleanup choices, which the app's switches override.
+    pub cleanup: CleanupConfig,
 }
 
 /// The glossary file as stored. A missing file (`exists == false`) sends no
@@ -176,12 +182,13 @@ pub struct ConnectionReport {
     pub checked_at: DateTime<Utc>,
 }
 
-/// The config default, checked without its key while the daemon cannot
-/// check it.
+/// What the app goes by while the daemon cannot answer: the config default
+/// provider, checked without its key, and the config's cleanup choices.
 #[derive(Clone, Debug, Default)]
 struct Fallback {
     provider: String,
     endpoint: String,
+    cleanup: CleanupConfig,
 }
 
 #[derive(Debug)]
@@ -228,6 +235,11 @@ pub enum Request {
         from: String,
         to: String,
     },
+    /// Answered with [`Reply::Cleanup`].
+    Cleanup,
+    /// Stores the switches in `runtime.json`; answered with
+    /// [`Reply::Cleanup`].
+    SetCleanup(CleanupSettings),
 }
 
 /// Replies cross an mpsc channel a few times per second, so the size spread
@@ -251,6 +263,8 @@ pub enum Reply {
     GlossaryAdded(Result<Glossary, String>),
     /// Answers [`Request::Providers`] and [`Request::SetProvider`].
     Providers(Result<Vec<ProviderInfo>, String>),
+    /// Answers [`Request::Cleanup`] and [`Request::SetCleanup`].
+    Cleanup(Result<CleanupStatus, String>),
 }
 
 pub struct Backend {
@@ -267,6 +281,7 @@ impl Backend {
         let fallback = Fallback {
             provider: managed_settings.provider.clone(),
             endpoint: managed_settings.endpoint.clone(),
+            cleanup: managed_settings.cleanup.clone(),
         };
         thread::Builder::new()
             .name("dictator-gui-backend".to_string())
@@ -360,7 +375,9 @@ fn live_request_kind(request: &Request) -> LiveRequestKind {
         | Request::CheckConnection
         | Request::Glossary
         | Request::AddGlossaryTerm(_)
-        | Request::RemoveGlossaryTerm(_) => LiveRequestKind::Service,
+        | Request::RemoveGlossaryTerm(_)
+        | Request::Cleanup
+        | Request::SetCleanup(_) => LiveRequestKind::Service,
     }
 }
 
@@ -427,6 +444,7 @@ fn failed_reply(request: Request, message: &str) -> Reply {
             Reply::Glossary(Err(message.to_string()))
         }
         Request::AddGlossaryTerm(_) => Reply::GlossaryAdded(Err(message.to_string())),
+        Request::Cleanup | Request::SetCleanup(_) => Reply::Cleanup(Err(message.to_string())),
     }
 }
 
@@ -658,8 +676,29 @@ async fn active_provider(client: &Client, fallback: &Fallback) -> Fallback {
         .map(|provider| Fallback {
             provider: provider.name,
             endpoint: provider.endpoint,
+            cleanup: fallback.cleanup.clone(),
         })
         .unwrap_or_else(|| fallback.clone())
+}
+
+/// Cleanup as the daemon will run it next, or as this app reads the
+/// settings and the model folder while the daemon cannot say.
+fn cleanup_status(runtime: &tokio::runtime::Runtime, config: &CleanupConfig) -> CleanupStatus {
+    runtime
+        .block_on(Client::new().cleanup())
+        .unwrap_or_else(|error| {
+            tracing::debug!(error = %format!("{error:#}"), "reading cleanup status locally");
+            let settings =
+                crate::cleanup::effective_settings(config, &crate::provider::runtime_path());
+            let folder = crate::cleanup::model_dir(config);
+            CleanupStatus {
+                enabled: settings.enabled,
+                style: settings.style,
+                model_dir: folder.display().to_string(),
+                problem: crate::cleanup::bundle_problem(&folder).unwrap_or_default(),
+                loaded: false,
+            }
+        })
 }
 
 fn map_provider(provider: crate::ipc::ProviderSummary) -> ProviderInfo {
@@ -755,6 +794,16 @@ fn handle_live_service(
             crate::glossary::rename(&crate::glossary::glossary_path(), &from, &to)
                 .map(|terms| Glossary::from_stored(Some(terms)))
                 .map_err(|error| format!("{error:#}")),
+        ),
+        Request::Cleanup => Reply::Cleanup(Ok(cleanup_status(runtime, &fallback.cleanup))),
+        Request::SetCleanup(wanted) => Reply::Cleanup(
+            crate::cleanup::save_settings(
+                &crate::provider::runtime_path(),
+                &fallback.cleanup,
+                wanted,
+            )
+            .map(|_| cleanup_status(runtime, &fallback.cleanup))
+            .map_err(|error| format!("{error:#}")),
         ),
         Request::History { .. }
         | Request::Detail(_)
@@ -878,6 +927,7 @@ fn map_recording(recording: crate::storage::RecordingSummary) -> Recording {
         failed: recording.status == RecordingStatus::Failed,
         error: recording.error.unwrap_or_default(),
         revision: recording.current_revision,
+        edited: recording.edited,
         attempts: recording.attempt_count.max(0) as usize,
     }
 }
@@ -974,6 +1024,7 @@ fn read_managed_settings(demo: bool) -> ManagedSettings {
             paste_shortcut: "ctrl_shift_v".to_string(),
             notifications: "errors_only".to_string(),
             send_vocabulary: true,
+            cleanup: CleanupConfig::default(),
         };
     }
     let config_path = crate::utils::CONFIG_DIR.join("config.json");
@@ -996,6 +1047,7 @@ fn read_managed_settings(demo: bool) -> ManagedSettings {
             paste_shortcut: "ctrl_shift_v".to_string(),
             notifications: "errors_only".to_string(),
             send_vocabulary: false,
+            cleanup: CleanupConfig::default(),
         })
 }
 
@@ -1013,6 +1065,8 @@ fn parse_managed_settings(
         audio: ReadOnlyAudio,
         #[serde(default)]
         typing: ReadOnlyTyping,
+        #[serde(default)]
+        cleanup: serde_json::Value,
     }
     #[derive(Default, serde::Deserialize)]
     struct ReadOnlyApi {
@@ -1082,6 +1136,7 @@ fn parse_managed_settings(
             config.notifications
         },
         send_vocabulary: provider.is_some_and(|provider| provider.send_vocabulary),
+        cleanup: serde_json::from_value(config.cleanup).unwrap_or_default(),
     })
 }
 
@@ -1094,6 +1149,13 @@ fn run_demo_worker(requests: Receiver<Request>, replies: Sender<Reply>) {
     let mut microphones = demo_microphones();
     let mut providers = demo_providers();
     let mut glossary: Vec<String> = DEMO_GLOSSARY.map(str::to_string).to_vec();
+    let mut cleanup = CleanupStatus {
+        enabled: true,
+        style: CleanupStyle::Prose,
+        model_dir: "/nix/store/hex-cleanup-tagger-3/cleanup-v3".to_string(),
+        problem: String::new(),
+        loaded: true,
+    };
     let mut status = Status {
         state: DaemonState::Idle,
         duration_ms: 0,
@@ -1118,7 +1180,7 @@ fn run_demo_worker(requests: Receiver<Request>, replies: Sender<Reply>) {
                     .iter()
                     .filter(|recording| match filter {
                         Filter::All => true,
-                        Filter::Edited => recording.revision > 0,
+                        Filter::Edited => recording.edited,
                         Filter::Failed => recording.failed,
                     })
                     .filter(|recording| {
@@ -1172,6 +1234,7 @@ fn run_demo_worker(requests: Receiver<Request>, replies: Sender<Reply>) {
                         }
                         recording.text = text;
                         recording.revision += 1;
+                        recording.edited = true;
                         let revisions = revision_history.entry(id).or_default();
                         revisions.push(Revision {
                             number: recording.revision,
@@ -1206,6 +1269,7 @@ fn run_demo_worker(requests: Receiver<Request>, replies: Sender<Reply>) {
                             .ok_or_else(|| "revision not found".to_string())?;
                         recording.text = restored_text;
                         recording.revision += 1;
+                        recording.edited = true;
                         revisions.push(Revision {
                             number: recording.revision,
                             timestamp: Utc::now(),
@@ -1302,6 +1366,13 @@ fn run_demo_worker(requests: Receiver<Request>, replies: Sender<Reply>) {
                 crate::glossary::replace_term(&mut glossary, &from, &to)
                     .map(|()| Glossary::from_stored(Some(glossary.clone()))),
             ),
+            Request::Cleanup => Reply::Cleanup(Ok(cleanup.clone())),
+            Request::SetCleanup(wanted) => {
+                cleanup.enabled = wanted.enabled;
+                cleanup.style = wanted.style;
+                cleanup.loaded = wanted.enabled;
+                Reply::Cleanup(Ok(cleanup.clone()))
+            }
         };
         if replies.send(reply).is_err() {
             break;
@@ -1544,6 +1615,7 @@ fn demo_recordings() -> Vec<Recording> {
                     String::new()
                 },
                 revision: if !failed && index % 7 == 0 { 1 } else { 0 },
+                edited: !failed && index % 7 == 0,
                 attempts: if failed { 2 } else { 1 },
             }
         })
@@ -1632,7 +1704,7 @@ fn demo_stats(recordings: &[Recording]) -> Stats {
             .count() as i64,
         edited: recordings
             .iter()
-            .filter(|recording| recording.revision > 0)
+            .filter(|recording| recording.edited)
             .count() as i64,
         words,
         duration_ms,
@@ -2018,6 +2090,7 @@ mod tests {
         let default = Fallback {
             provider: "siren".to_string(),
             endpoint: "https://siren.example.test/v1".to_string(),
+            ..Fallback::default()
         };
 
         let missing = Client::with_path(dir.path().join("missing.sock"));
