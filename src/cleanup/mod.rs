@@ -11,8 +11,10 @@
 //! units and code for closed-grammar formatting. Permanent safety vetoes keep
 //! glossary terms, negations, digits and code whatever the model says, and
 //! deterministic passes then join glossary compounds and tidy emails and
-//! developer tokens. A missing model, a late answer or any failure keeps the
-//! transcript exactly as heard.
+//! developer tokens. Hex's rule-based dictation style (`style`) then writes
+//! the tagged text as Prose, Casual or Notes, whether or not the tagger
+//! changed it. A missing model, a late answer or any failure keeps the
+//! transcript exactly as heard, with no style applied.
 
 mod atoms;
 mod bpe;
@@ -26,6 +28,7 @@ mod onnx;
 mod post;
 mod safety;
 mod settings;
+mod style;
 mod tagger;
 mod v3;
 
@@ -243,8 +246,8 @@ impl Cleaner {
         )
     }
 
-    /// The cleaned transcript, or `None` when it stays as heard: not
-    /// English, nothing said, nothing to change, or no answer in time.
+    /// The cleaned and styled transcript, or `None` when it stays as heard:
+    /// not English, nothing said, nothing to change, or no answer in time.
     /// Blocks for at most the time budget.
     pub fn clean(&self, text: &str, job: &Job<'_>) -> Option<String> {
         if !applies_to(job.language) {
@@ -273,8 +276,23 @@ impl Cleaner {
             )
         })
         .ok()?;
-        (cleaned != text).then_some(cleaned)
+        styled(text, &cleaned, job)
     }
+}
+
+/// The tagger's answer in the job's style, or `None` when that reads as
+/// heard (spaces around the transcript aside). Runs on every answer, so a
+/// transcript the tagger left alone is still styled.
+fn styled(heard: &str, tagged: &str, job: &Job<'_>) -> Option<String> {
+    let styled = style::format(tagged, job.style, style_language(job.language));
+    (styled != heard.trim()).then_some(styled)
+}
+
+/// The language the style pass reads: Dictator's default (empty) language is
+/// English, which the style's English-only rules need named.
+fn style_language(language: &str) -> &str {
+    let language = language.trim();
+    if language.is_empty() { "en" } else { language }
 }
 
 /// One line for the model, with the policy it is read under.
@@ -644,6 +662,81 @@ mod tests {
             |_, _| panic!("asked about no words"),
         );
         assert_eq!(result.as_deref(), Ok(" \n "));
+    }
+
+    fn job(style: CleanupStyle, language: &str) -> Job<'_> {
+        Job {
+            style,
+            model: "cohere-transcribe",
+            language,
+            glossary: &[],
+        }
+    }
+
+    /// The style runs on every tagger answer, including one that changed
+    /// nothing, and a transcript already in its style stays as heard.
+    #[test]
+    fn the_style_pass_follows_the_tagger_even_when_it_changed_nothing() {
+        let said = "Yeah, I'll text John about the iPhone order tomorrow.";
+        let tagged = cleaned(said, &[], &[]);
+        assert_eq!(tagged, said);
+        assert_eq!(styled(said, &tagged, &job(CleanupStyle::Prose, "")), None);
+        assert_eq!(
+            styled(said, &tagged, &job(CleanupStyle::Casual, "")).as_deref(),
+            Some("yeah i'll text John about the iPhone order tomorrow")
+        );
+        assert_eq!(
+            styled(said, &tagged, &job(CleanupStyle::Notes, "")).as_deref(),
+            Some("I'll text John about the iPhone order tomorrow")
+        );
+
+        let said = "um so buy milk. call the dentist. i'm gonna book the flights";
+        let tagged = cleaned(said, &[], &["um"]);
+        assert_eq!(
+            styled(said, &tagged, &job(CleanupStyle::Prose, "")).as_deref(),
+            Some("So buy milk. Call the dentist. I'm going to book the flights.")
+        );
+        assert_eq!(
+            styled(said, &tagged, &job(CleanupStyle::Notes, "en-US")).as_deref(),
+            Some("- So buy milk\n- Call the dentist\n- I'm gonna book the flights")
+        );
+
+        // Spaces around the transcript alone are no cleanup.
+        assert_eq!(
+            styled(
+                " We meet at noon.\n",
+                "We meet at noon.",
+                &job(CleanupStyle::Prose, "")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_default_language_is_styled_as_english() {
+        assert_eq!(style_language(""), "en");
+        assert_eq!(style_language("  "), "en");
+        assert_eq!(style_language("en-GB"), "en-GB");
+        assert_eq!(
+            styled(
+                "i'm gonna go",
+                "i'm gonna go",
+                &job(CleanupStyle::Prose, "")
+            )
+            .as_deref(),
+            Some("I'm going to go.")
+        );
+        // A language named other than English keeps the English-only rules
+        // out (the tagger never reads one, so this is the style alone).
+        assert_eq!(
+            styled(
+                "i'm gonna go",
+                "i'm gonna go",
+                &job(CleanupStyle::Prose, "de")
+            )
+            .as_deref(),
+            Some("I'm gonna go.")
+        );
     }
 
     #[test]

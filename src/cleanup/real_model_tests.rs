@@ -13,6 +13,12 @@ use super::*;
 
 const WHISPER: &str = "whisper-large-v3-turbo";
 const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
+const COHERE: &str = "cohere-transcribe-03-2026";
+const STYLES: [CleanupStyle; 3] = [
+    CleanupStyle::Prose,
+    CleanupStyle::Casual,
+    CleanupStyle::Notes,
+];
 
 fn bundle() -> PathBuf {
     let folder = std::env::var_os(MODEL_DIR_ENV)
@@ -175,4 +181,83 @@ fn style_and_asr_policy_change_the_answer() {
     }
     assert_ne!(parakeet_prose, whisper_prose, "Parakeet text is punctuated");
     assert_ne!(parakeet_prose, parakeet_casual, "prose and casual differ");
+}
+
+/// Each line's first letter.
+fn line_starts(text: &str) -> Vec<char> {
+    text.lines()
+        .filter_map(|line| line.chars().find(|c| c.is_alphabetic()))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs DICTATOR_CLEANUP_MODEL_DIR pointing at the published schema-3 bundle"]
+fn each_style_writes_the_tagged_text_its_own_way() {
+    let warm = Warm::new();
+    let said = [
+        (
+            COHERE,
+            "Yeah, I'll text John about the iPhone order tomorrow.",
+        ),
+        (
+            WHISPER,
+            "Um, so I'm gonna call the dentist. Then, uh, buy milk. And book the flights.",
+        ),
+        (COHERE, "Shopping list: eggs, milk, and bread."),
+        (
+            PARAKEET,
+            "um so the build is green we can ship today i'll tag the release",
+        ),
+        (
+            PARAKEET,
+            "i'm gonna call the dentist then buy milk and book the flights",
+        ),
+    ];
+    for (model, text) in said {
+        let [prose, casual, notes] = STYLES.map(|style| warm.clean(text, model, style));
+        for styled in [&prose, &casual, &notes] {
+            assert!(!words(styled).contains(&"um".into()), "{styled}");
+        }
+
+        assert!(
+            line_starts(&prose).iter().all(|c| c.is_uppercase()),
+            "{prose}"
+        );
+        assert!(prose.ends_with(['.', '!', '?', ':']), "{prose}");
+        assert!(!words(&prose).contains(&"gonna".into()), "{prose}");
+        assert!(!prose.contains("i'"), "{prose}");
+
+        assert!(
+            line_starts(&casual).iter().all(|c| c.is_lowercase()),
+            "{casual}"
+        );
+        assert!(!casual.ends_with('.'), "{casual}");
+        assert!(!casual.contains("I'"), "{casual}");
+
+        assert!(!notes.ends_with('.'), "{notes}");
+        assert!(
+            line_starts(&notes).iter().all(|c| c.is_uppercase()),
+            "{notes}"
+        );
+    }
+
+    // An already-clean transcript the tagger leaves alone is still styled.
+    let clean = "Yeah, I'll text John about the iPhone order tomorrow.";
+    assert_eq!(
+        warm.clean(clean, COHERE, CleanupStyle::Casual),
+        "yeah i'll text John about the iPhone order tomorrow"
+    );
+    assert_eq!(
+        warm.clean(
+            "Shopping list: eggs, milk, and bread.",
+            COHERE,
+            CleanupStyle::Notes
+        ),
+        "Shopping list:\n- Eggs\n- Milk\n- Bread"
+    );
+    let notes = warm.clean(said[1].1, WHISPER, CleanupStyle::Notes);
+    assert!(
+        notes.lines().count() >= 2 && notes.lines().all(|line| line.starts_with("- ")),
+        "{notes}"
+    );
 }

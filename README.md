@@ -585,11 +585,19 @@ Before it pastes, the daemon cleans up the transcript on your machine with [Hex 
 }
 ```
 
-`enabled` defaults to `true`. `style` passes `<style:prose>` (default) or `<style:casual>` to the tagger. On already-punctuated providers such as Cohere Transcribe or Whisper, `casual` currently has little effect because Dictator only sends the tagger prefix and does not run Hex's separate rule-based chat formatter. The Cleanup section of the desktop app's settings changes both. The app stores its choice under `cleanup` in `runtime.json`, next to the provider override, and the daemon reads it when a recording or retry starts.
+`enabled` defaults to `true`. `style` picks how the cleaned text is written, with Hex's rule-based dictation style applied after the tagger:
+
+| Value | Behavior |
+|-------|----------|
+| `"prose"` (default) | Full sentences: a capital at each sentence start, "I", a closing mark on each line, and "gonna", "wanna", "gotta", "kinda" and "lemme" written out (never inside quotes). |
+| `"casual"` | Chat-style: sentences start lowercase (acronyms such as "NASA" and words like "iPhone" keep their capitals), "I" becomes "i", an opening "yeah," or "ok," loses its comma, and a one-line message of up to three sentences drops its final full stop. |
+| `"notes"` | Concise lines with no opening "so," "and then" or final full stop. Several sentences, a colon list ("Shopping list: eggs, milk and bread") or spoken "bullet", "new line" and "new paragraph" become lines and `- ` bullets. |
+
+The tagger gets `<style:casual>` for `casual` and `<style:prose>` otherwise. The style applies whenever the tagger answers, including when it changed nothing, so an already-clean Cohere Transcribe or Whisper transcript is still written in the chosen style. The Cleanup section of the desktop app's settings changes both. The app stores its choice under `cleanup` in `runtime.json`, next to the provider override, and the daemon reads it when a recording or retry starts.
 
 Parakeet models transcribe without punctuation, so for a model whose name contains `parakeet`, cleanup punctuates the text. Other models punctuate as they go, and cleanup only adjusts punctuation that is already there or that its own deletions disturbed.
 
-The daemon loads the model in the background when a recording starts, which takes about 0.3 s, and frees it after 5 minutes unused or when you turn cleanup off. A warm run takes a few milliseconds. A transcript waits at most 1 s for a loaded model and 3 s for one still loading. If the model is late, missing or fails, the daemon pastes the words as heard.
+The daemon loads the model in the background when a recording starts, which takes about 0.3 s, and frees it after 5 minutes unused or when you turn cleanup off. A warm run takes a few milliseconds. A transcript waits at most 1 s for a loaded model and 3 s for one still loading. If the model is late, missing or fails, the daemon pastes the words as heard, with no style applied.
 
 When cleanup changes a transcript, history keeps both texts. Revision 0 holds the words as heard and revision 1, the current one, holds the cleaned text. History marks a recording as edited only after you change it yourself.
 

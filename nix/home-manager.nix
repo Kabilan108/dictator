@@ -152,9 +152,9 @@ in
         `api.active_provider` is the default provider; `dictator provider use`
         switches the running daemon to another configured provider and saves
         the choice in $XDG_CONFIG_HOME/dictator/runtime.json, without a rebuild.
-        `cleanup.enabled` (default true) and `cleanup.style` ("prose" or
-        "casual") are on-device transcript cleanup's defaults; the desktop
-        app's switches override them in the same runtime.json.
+        `cleanup.enabled` (default true) and `cleanup.style` ("prose",
+        "casual" or "notes") are on-device transcript cleanup's defaults;
+        the desktop app's switches override them in the same runtime.json.
       '';
       example = {
         enable_osd = true;
