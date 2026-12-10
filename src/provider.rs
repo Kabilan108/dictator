@@ -10,10 +10,14 @@
 //!
 //! A missing file or key means "use the config default". Choosing the default
 //! again removes the key, so a later change to the default takes effect.
+//! The same file keeps the desktop app's cleanup switches under `cleanup`
+//! (see [`crate::cleanup`]); every change is made under a lock on
+//! `.runtime.json.lock`, so one writer never drops another's key.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -260,6 +264,32 @@ fn read_runtime(path: &Path) -> Result<Option<RuntimeFile>> {
 /// replaced, so a damaged file cannot block switching for good. Read errors
 /// and an unsupported version still fail, leaving the file alone.
 pub fn save_override(path: &Path, provider: Option<&str>) -> Result<()> {
+    modify_runtime(path, |file| {
+        file.active_provider = provider.map(str::to_string);
+    })
+}
+
+/// Reads another setting kept in the runtime file, such as `cleanup`.
+pub(crate) fn load_runtime_entry(path: &Path, key: &str) -> Result<Option<Value>> {
+    Ok(read_runtime(path)?.and_then(|mut file| file.other.remove(key)))
+}
+
+/// Stores `value` under `key`, or removes the key for `None`, keeping the
+/// provider override and every other key. Malformed files are handled as in
+/// [`save_override`].
+pub(crate) fn save_runtime_entry(path: &Path, key: &str, value: Option<Value>) -> Result<()> {
+    modify_runtime(path, |file| match value {
+        Some(value) => {
+            file.other.insert(key.to_string(), value);
+        }
+        None => {
+            file.other.remove(key);
+        }
+    })
+}
+
+fn modify_runtime(path: &Path, change: impl FnOnce(&mut RuntimeFile)) -> Result<()> {
+    let _lock = lock_runtime(path)?;
     let existing = match read_runtime(path) {
         Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
             let aside = path.with_extension("json.corrupt");
@@ -275,7 +305,7 @@ pub fn save_override(path: &Path, provider: Option<&str>) -> Result<()> {
         active_provider: None,
         other: BTreeMap::new(),
     });
-    file.active_provider = provider.map(str::to_string);
+    change(&mut file);
     if file.active_provider.is_none() && file.other.is_empty() {
         return match fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -284,6 +314,35 @@ pub fn save_override(path: &Path, provider: Option<&str>) -> Result<()> {
         };
     }
     write_runtime(path, &file)
+}
+
+/// Takes the lock on the runtime file, held until the returned file closes.
+fn lock_runtime(path: &Path) -> Result<File> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("runtime settings path has no parent: {}", path.display()))?;
+    create_private_dir(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    let name = path
+        .file_name()
+        .map_or_else(|| RUNTIME_FILE.into(), |name| name.to_string_lossy());
+    let lock_path = parent.join(format!(".{name}.lock"));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open {}", lock_path.display()))?;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err).with_context(|| format!("failed to lock {}", lock_path.display()));
+        }
+    }
 }
 
 fn write_runtime(path: &Path, file: &RuntimeFile) -> Result<()> {
@@ -361,6 +420,12 @@ impl ProviderSelector {
             path,
             active: Mutex::new(active),
         }
+    }
+
+    /// The file the override is kept in, which also holds the cleanup
+    /// switches.
+    pub fn runtime_path(&self) -> &Path {
+        &self.path
     }
 
     pub fn active(&self) -> String {

@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use crate::cleanup::CleanupStatus;
 pub use crate::provider::{CheckOutcome, ProviderCheck, ProviderSummary};
 
 /// Request from cli to daemon.
@@ -14,7 +15,7 @@ pub struct Command {
     /// unique identifier for request correlation
     pub id: String,
     /// command action: start, stop, toggle, cancel, status, retry, mic,
-    /// providers, use_provider, check_provider
+    /// providers, use_provider, check_provider, cleanup
     pub action: String,
     /// optional command arguments
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -93,6 +94,10 @@ pub const ACTION_USE_PROVIDER: &str = "use_provider";
 /// an authenticated request with no audio. Replies with
 /// [`DATA_KEY_PROVIDER_CHECK`].
 pub const ACTION_CHECK_PROVIDER: &str = "check_provider";
+/// Reports transcript cleanup as the daemon will run it next, in
+/// [`DATA_KEY_CLEANUP`]. The switches themselves live in `runtime.json`; the
+/// daemon rereads them here and frees the model when cleanup is off.
+pub const ACTION_CLEANUP: &str = "cleanup";
 
 pub const MIC_RELEASE: &str = "release";
 pub const MIC_RESUME: &str = "resume";
@@ -143,6 +148,8 @@ pub const DATA_KEY_PROVIDER: &str = "provider";
 pub const DATA_KEY_PROVIDERS: &str = "providers";
 /// A JSON [`ProviderCheck`].
 pub const DATA_KEY_PROVIDER_CHECK: &str = "provider_check";
+/// A JSON [`CleanupStatus`].
+pub const DATA_KEY_CLEANUP: &str = "cleanup";
 
 // Error messages
 pub const ERR_INVALID_COMMAND: &str = "invalid command";
@@ -163,6 +170,18 @@ pub fn decode_providers(response: &Response) -> Result<Vec<ProviderSummary>> {
         .get(DATA_KEY_PROVIDERS)
         .ok_or_else(|| anyhow!("daemon reply has no provider list"))?;
     serde_json::from_str(encoded).context("daemon sent an invalid provider list")
+}
+
+/// Reads the status from a [`ACTION_CLEANUP`] reply.
+pub fn decode_cleanup(response: &Response) -> Result<CleanupStatus> {
+    if !response.success {
+        bail!("{}", response.error);
+    }
+    let encoded = response
+        .data
+        .get(DATA_KEY_CLEANUP)
+        .ok_or_else(|| anyhow!("daemon reply has no cleanup status"))?;
+    serde_json::from_str(encoded).context("daemon sent an invalid cleanup status")
 }
 
 /// Reads the result from a [`ACTION_CHECK_PROVIDER`] reply.

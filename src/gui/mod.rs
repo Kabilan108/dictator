@@ -23,6 +23,7 @@ use rune::{
     Anim, AppSpec, Cx, El, Icon, KeyEvent, TextEdit, TextStyle, Tx, col, el, icon, row, text,
 };
 
+use crate::cleanup::{CleanupSettings, CleanupStatus};
 use crate::ipc::DaemonState;
 use crate::provider::{CheckOutcome, ProviderCheck};
 
@@ -176,6 +177,9 @@ struct Ui {
     providers: Vec<ProviderInfo>,
     provider_error: String,
     provider_pending: Option<String>,
+    cleanup: Option<CleanupStatus>,
+    cleanup_error: String,
+    cleanup_pending: usize,
     glossary: Option<Glossary>,
     glossary_input: TextEdit,
     glossary_error: String,
@@ -241,6 +245,9 @@ impl Ui {
             providers: Vec::new(),
             provider_error: String::new(),
             provider_pending: None,
+            cleanup: None,
+            cleanup_error: String::new(),
+            cleanup_pending: 0,
             glossary: None,
             glossary_input: TextEdit::new(""),
             glossary_error: String::new(),
@@ -411,6 +418,7 @@ impl Ui {
                 self.backend.send(Request::Microphones);
                 self.backend.send(Request::Glossary);
                 self.backend.send(Request::Providers);
+                self.request_cleanup();
                 if self.connection.is_none() {
                     self.check_connection();
                 }
@@ -874,7 +882,42 @@ impl Ui {
                     Err(error) => self.provider_error = error,
                 }
             }
+            Reply::Cleanup(result) => {
+                self.cleanup_pending = self.cleanup_pending.saturating_sub(1);
+                match result {
+                    Ok(status) => {
+                        self.cleanup = Some(status);
+                        self.cleanup_error.clear();
+                    }
+                    Err(error) => self.cleanup_error = error,
+                }
+            }
         }
+    }
+
+    fn request_cleanup(&mut self) {
+        self.cleanup_pending += 1;
+        self.backend.send(Request::Cleanup);
+    }
+
+    fn set_cleanup(&mut self, wanted: CleanupSettings) {
+        if self.cleanup_pending > 0 || wanted == self.cleanup_settings() {
+            return;
+        }
+        self.cleanup_pending += 1;
+        self.backend.send(Request::SetCleanup(wanted));
+    }
+
+    /// The cleanup switches as the app shows them: the daemon's answer, or
+    /// the config's choices before one arrives.
+    fn cleanup_settings(&self) -> CleanupSettings {
+        self.cleanup.as_ref().map_or_else(
+            || CleanupSettings::from_config(&self.backend.managed_settings.cleanup),
+            |status| CleanupSettings {
+                enabled: status.enabled,
+                style: status.style,
+            },
+        )
     }
 
     /// What the sidebar's status row says: the daemon's state while it
@@ -1261,4 +1304,59 @@ fn nav_row(ui: &Ui, p: Paint, pane: Pane) -> El {
             ui.set_pane(pane);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::CleanupStyle;
+
+    #[test]
+    fn cleanup_update_ignores_second_change_until_reply_arrives() {
+        let mut ui = Ui::new(true);
+        ui.set_pane(Pane::Settings);
+        ui.settle();
+        assert_eq!(ui.cleanup_pending, 0);
+        assert_eq!(
+            ui.cleanup_settings(),
+            CleanupSettings {
+                enabled: true,
+                style: CleanupStyle::Prose,
+            }
+        );
+
+        let mut disable = ui.cleanup_settings();
+        disable.enabled = false;
+        ui.set_cleanup(disable);
+        assert_eq!(ui.cleanup_pending, 1);
+
+        // Selecting Casual before the disable reply arrives must not overwrite
+        // `enabled = false` with the stale `enabled = true` state.
+        let mut stale_casual = ui.cleanup_settings();
+        stale_casual.style = CleanupStyle::Casual;
+        ui.set_cleanup(stale_casual);
+        assert_eq!(ui.cleanup_pending, 1);
+
+        ui.settle();
+        assert_eq!(ui.cleanup_pending, 0);
+        assert_eq!(
+            ui.cleanup_settings(),
+            CleanupSettings {
+                enabled: false,
+                style: CleanupStyle::Prose,
+            }
+        );
+
+        let mut casual = ui.cleanup_settings();
+        casual.style = CleanupStyle::Casual;
+        ui.set_cleanup(casual);
+        ui.settle();
+        assert_eq!(
+            ui.cleanup_settings(),
+            CleanupSettings {
+                enabled: false,
+                style: CleanupStyle::Casual,
+            }
+        );
+    }
 }

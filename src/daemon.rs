@@ -11,12 +11,13 @@ use crate::audio::{
     CaptureSummary, LevelSample, Recorder, StopOutcome, TranscriptionRequest, WhisperClient,
     write_audio_data,
 };
+use crate::cleanup::{self, Cleaner, CleanupStatus};
 use crate::ipc::{self, CommandHandler, DaemonState, Server, StatusData};
 use crate::notifier::Notifier;
 use crate::provider::{self, ProviderCheck, ProviderSelector, ProviderSummary};
-use crate::storage::Db;
+use crate::storage::{Db, Transcribed};
 use crate::typing::Typer;
-use crate::utils::{Config, NotificationMode, get_path_to_recording};
+use crate::utils::{CleanupStyle, Config, NotificationMode, get_path_to_recording};
 use crate::visual::{self, Sink, SocketSink, StateEvent, StateValue};
 
 pub const ERROR_DISPLAY_DURATION: Duration = Duration::from_secs(5);
@@ -99,6 +100,9 @@ struct Operation {
     /// Chosen when the recording or retry started; a later switch applies to
     /// the next one.
     provider: String,
+    /// The cleanup style, read when the recording or retry started; `None`
+    /// when cleanup is off.
+    cleanup: Option<CleanupStyle>,
     /// What the operation pastes, once it is typing.
     text: String,
 }
@@ -109,6 +113,7 @@ impl Operation {
             id,
             cancel,
             provider,
+            cleanup: None,
             text: String::new(),
         }
     }
@@ -149,6 +154,7 @@ pub struct Daemon {
     recorder: Recorder,
     transcriber: WhisperClient,
     providers: ProviderSelector,
+    cleaner: Arc<Cleaner>,
     notifier: Notifier,
     visual_sink: RwLock<Sink>,
     typer: Typer,
@@ -182,6 +188,22 @@ impl Daemon {
             .map_err(|e| anyhow!("failed to create transcription client: {e}"))?;
         let providers = ProviderSelector::load(&cfg.api, provider::runtime_path());
         info!(provider = %providers.active(), "transcription provider");
+        let cleaner = Arc::new(Cleaner::new(cleanup::model_dir(&cfg.cleanup)));
+        let settings = cleanup::effective_settings(&cfg.cleanup, providers.runtime_path());
+        match cleanup::bundle_problem(cleaner.folder()) {
+            None => info!(
+                enabled = settings.enabled,
+                style = ?settings.style,
+                folder = %cleaner.folder().display(),
+                "transcript cleanup"
+            ),
+            Some(problem) => info!(
+                enabled = settings.enabled,
+                folder = %cleaner.folder().display(),
+                %problem,
+                "transcript cleanup unavailable; transcripts are pasted as heard"
+            ),
+        }
 
         let notifier = if cfg.notifications == NotificationMode::Off {
             Notifier::Noop
@@ -208,6 +230,7 @@ impl Daemon {
             recorder,
             transcriber,
             providers,
+            cleaner,
             notifier,
             visual_sink: RwLock::new(Sink::Noop),
             typer,
@@ -677,6 +700,7 @@ impl Daemon {
         recording_duration: Duration,
         stopped_at: Instant,
         provider: String,
+        cleanup: Option<CleanupStyle>,
     ) {
         if cancel.is_cancelled() {
             return;
@@ -772,14 +796,14 @@ impl Daemon {
             }
         };
 
+        let latency = request_started.elapsed();
+        let cleaned = self.clean_transcript(&text, cleanup, &provider).await;
+        let transcribed = Transcribed {
+            heard: &text,
+            cleaned: cleaned.as_deref(),
+        };
         if self
-            .type_and_save(
-                operation_id,
-                &cancel,
-                &text,
-                &dictation,
-                request_started.elapsed(),
-            )
+            .type_and_save(operation_id, &cancel, transcribed, &dictation, latency)
             .await
             .is_err()
         {
@@ -992,11 +1016,61 @@ impl Daemon {
         }
     }
 
+    /// The transcript cleaned in `style`, or `None` when it is pasted as
+    /// heard. Waits at most the cleanup's time budget.
+    async fn clean_transcript(
+        &self,
+        text: &str,
+        style: Option<CleanupStyle>,
+        provider: &str,
+    ) -> Option<String> {
+        let style = style?;
+        let cleaner = Arc::clone(&self.cleaner);
+        let text = text.to_owned();
+        let model = self
+            .providers
+            .model(provider)
+            .unwrap_or_default()
+            .to_owned();
+        tokio::task::spawn_blocking(move || cleaner.clean_dictation(&text, style, &model))
+            .await
+            .unwrap_or_else(|err| {
+                warn!(err = %err, "transcript cleanup task failed; pasting as heard");
+                None
+            })
+    }
+
+    /// The cleanup style for a recording or retry starting now. Warms the
+    /// model so the transcript finds it loaded, or frees it when cleanup is
+    /// off.
+    fn cleanup_for_operation(&self) -> Option<CleanupStyle> {
+        let settings =
+            cleanup::effective_settings(&self.config.cleanup, self.providers.runtime_path());
+        if settings.enabled {
+            self.cleaner.warm();
+            Some(settings.style)
+        } else {
+            self.cleaner.release();
+            None
+        }
+    }
+
+    /// Cleanup as the next recording will run it. Rereads the switches, so
+    /// turning cleanup off in the app frees the model here.
+    fn cleanup_status(&self) -> CleanupStatus {
+        let settings =
+            cleanup::effective_settings(&self.config.cleanup, self.providers.runtime_path());
+        if !settings.enabled {
+            self.cleaner.release();
+        }
+        self.cleaner.status(settings)
+    }
+
     async fn type_and_save(
         self: &Arc<Self>,
         operation_id: u64,
         cancel: &CancellationToken,
-        text: &str,
+        text: Transcribed<'_>,
         dictation: &Dictation<'_>,
         latency: Duration,
     ) -> Result<()> {
@@ -1004,7 +1078,7 @@ impl Daemon {
             return Ok(());
         }
         let transition_daemon = Arc::clone(self);
-        let typed = text.to_owned();
+        let typed = text.pasted().to_owned();
         let revision = tokio::task::spawn_blocking(move || {
             let _command = transition_daemon.command_lock.lock().unwrap();
             let revision = transition_daemon
@@ -1022,7 +1096,7 @@ impl Daemon {
         };
         self.notify_state(DaemonState::Typing, revision);
 
-        if let Err(err) = self.typer.type_text(cancel, text).await {
+        if let Err(err) = self.typer.type_text(cancel, text.pasted()).await {
             if cancel.is_cancelled() {
                 debug!("typing cancelled");
                 return Ok(());
@@ -1050,12 +1124,16 @@ impl Daemon {
         let duration_ms = dictation.duration.as_millis() as i64;
 
         let daemon = Arc::clone(self);
-        let text = text.to_owned();
+        let heard = text.heard.to_owned();
+        let cleaned = text.cleaned.map(str::to_owned);
         let audio_path = dictation.audio_path.to_owned();
         let saved = tokio::task::spawn_blocking(move || match daemon.db.lock().unwrap().as_ref() {
             Some(db) => db.save_transcript_attempt(
                 duration_ms,
-                &text,
+                Transcribed {
+                    heard: &heard,
+                    cleaned: cleaned.as_deref(),
+                },
                 &audio_path,
                 &model,
                 Some(i64::try_from(latency.as_millis()).unwrap_or(i64::MAX)),
@@ -1113,13 +1191,17 @@ impl Daemon {
             bail!("{}: {err:#}", ipc::ERR_RECORDING_FAILED);
         }
         self.recovered_retry_text.lock().unwrap().take();
+        let cleanup = self.cleanup_for_operation();
 
         let cancel = self.shutdown_cancel.child_token();
         let (operation_id, revision) = {
             let mut state = self.state.write().unwrap();
             state.next_operation_id = state.next_operation_id.wrapping_add(1).max(1);
             let operation_id = state.next_operation_id;
-            state.operation = Some(Operation::new(operation_id, cancel.clone(), provider));
+            state.operation = Some(Operation {
+                cleanup,
+                ..Operation::new(operation_id, cancel.clone(), provider)
+            });
             state.state = DaemonState::Recording;
             state.last_error = None;
             state.recording_duration = Duration::ZERO;
@@ -1173,11 +1255,18 @@ impl Daemon {
         let cancel = self.shutdown_cancel.child_token();
         let retry_cancel = cancel.clone();
         let provider = self.providers.active();
+        let cleanup = crate::retry::Cleanup {
+            cleaner: Arc::clone(&self.cleaner),
+            style: self.cleanup_for_operation(),
+        };
         let (operation_id, revision) = {
             let mut state = self.state.write().unwrap();
             state.next_operation_id = state.next_operation_id.wrapping_add(1).max(1);
             let operation_id = state.next_operation_id;
-            state.operation = Some(Operation::new(operation_id, cancel, provider.clone()));
+            state.operation = Some(Operation {
+                cleanup: cleanup.style,
+                ..Operation::new(operation_id, cancel, provider.clone())
+            });
             state.state = DaemonState::Transcribing;
             state.last_error = None;
             state.recording_duration = Duration::ZERO;
@@ -1194,6 +1283,7 @@ impl Daemon {
                 retry_cancel,
                 persistence_fence,
                 provider,
+                cleanup,
             )
             .await;
             let persisted = match &result {
@@ -1276,6 +1366,7 @@ impl Daemon {
             id: operation_id,
             cancel,
             provider,
+            cleanup,
             ..
         } = operation;
 
@@ -1292,6 +1383,7 @@ impl Daemon {
                     recording_duration,
                     stopped_at,
                     provider,
+                    cleanup,
                 )
                 .await;
         });
@@ -1502,6 +1594,10 @@ impl CommandHandler for Arc<Daemon> {
         Some(self.providers.active())
     }
 
+    fn cleanup_status(&self) -> Result<CleanupStatus> {
+        Ok(Daemon::cleanup_status(self))
+    }
+
     fn check_provider(&self, name: Option<&str>) -> Result<ProviderCheck> {
         let name = name.map_or_else(|| self.providers.active(), str::to_string);
         Ok(self.runtime.block_on(self.transcriber.check(&name)))
@@ -1666,6 +1762,7 @@ mod tests {
         let transcriber = WhisperClient::new(&config.api).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let providers = ProviderSelector::load(&config.api, dir.path().join("runtime.json"));
+        let cleaner = Arc::new(Cleaner::new(dir.path().join("cleanup-v3")));
         let db = Db::open(&dir.path().join("app.db")).unwrap();
         let (notification_tx, _) = watch::channel(NotificationUpdate {
             state: DaemonState::Idle,
@@ -1676,6 +1773,7 @@ mod tests {
             recorder,
             transcriber,
             providers,
+            cleaner,
             notifier: Notifier::Noop,
             visual_sink: RwLock::new(Sink::Noop),
             typer: Typer::with_backend(Backend::Wayland),
@@ -2254,6 +2352,7 @@ mod tests {
                     Duration::from_secs(4),
                     Instant::now(),
                     "openai".into(),
+                    None,
                 )
                 .await;
         });

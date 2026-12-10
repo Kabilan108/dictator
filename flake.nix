@@ -117,6 +117,19 @@
               mainProgram = "dictator-gui";
             };
           });
+          # Hex Cleanup Tagger v3.1, the schema-3 ONNX bundle transcript
+          # cleanup reads from DICTATOR_CLEANUP_MODEL_DIR.
+          cleanup-model = pkgs.fetchzip {
+            name = "hex-cleanup-tagger-3";
+            url = "https://github.com/anomalyco/hex/releases/download/model-cleanup-tagger-3/HexCleanupTagger-3-onnx.zip";
+            stripRoot = true;
+            hash = "sha256-U5A90KVT6u5v/DXjyDolvHamnruf7HuoEpl9zsojVyk=";
+            meta = {
+              description = "Hex Cleanup Tagger v3.1 ONNX bundle for dictator's transcript cleanup";
+              homepage = "https://github.com/anomalyco/hex";
+              license = lib.licenses.asl20;
+            };
+          };
         }
       );
       devShells = forAllSystems (

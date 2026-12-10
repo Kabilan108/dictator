@@ -55,11 +55,15 @@ let
     "${stateRoot}/dictator"
   ];
   prepareWritableAppDirectories = lib.escapeShellArgs writableAppDirectories;
+  cleanupModelDir = lib.optionalAttrs (cfg.cleanupModel != null) {
+    DICTATOR_CLEANUP_MODEL_DIR = "${cfg.cleanupModel}";
+  };
   serviceEnvironment = {
     XDG_CONFIG_HOME = configRoot;
     XDG_DATA_HOME = dataRoot;
     XDG_STATE_HOME = stateRoot;
   }
+  // cleanupModelDir
   // cfg.environment;
 in
 {
@@ -146,6 +150,9 @@ in
         `api.active_provider` is the default provider; `dictator provider use`
         switches the running daemon to another configured provider and saves
         the choice in $XDG_CONFIG_HOME/dictator/runtime.json, without a rebuild.
+        `cleanup.enabled` (default true) and `cleanup.style` ("prose" or
+        "casual") are on-device transcript cleanup's defaults; the desktop
+        app's switches override them in the same runtime.json.
       '';
       example = {
         enable_osd = true;
@@ -169,6 +176,19 @@ in
           max_duration_min = 5;
         };
       };
+    };
+
+    cleanupModel = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = self.packages.${pkgs.system}.cleanup-model;
+      defaultText = "dictator.packages.${pkgs.system}.cleanup-model";
+      description = ''
+        The Hex Cleanup Tagger v3.1 bundle that transcript cleanup reads,
+        passed to the daemon and the session as DICTATOR_CLEANUP_MODEL_DIR.
+        Set to null to place the model yourself (`cleanup.model_dir` in
+        settings, or $XDG_DATA_HOME/dictator/models/cleanup-v3); until it is
+        there, transcripts are pasted as heard.
+      '';
     };
 
     configFile = lib.mkOption {
@@ -242,6 +262,11 @@ in
 
     home.file."${configRoot}/dictator/config.json" = lib.mkIf (configSource != null) {
       source = configSource;
+    };
+
+    # `dictator retry` and the desktop app find the model the daemon uses.
+    home.sessionVariables = lib.optionalAttrs (serviceEnvironment ? DICTATOR_CLEANUP_MODEL_DIR) {
+      DICTATOR_CLEANUP_MODEL_DIR = lib.mkDefault serviceEnvironment.DICTATOR_CLEANUP_MODEL_DIR;
     };
 
     systemd.user.services.dictator = {

@@ -16,6 +16,8 @@ pub struct Config {
     pub audio: AudioConfig,
     #[serde(default)]
     pub typing: TypingConfig,
+    #[serde(default)]
+    pub cleanup: CleanupConfig,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,6 +78,42 @@ pub struct TypingConfig {
     pub niri_app_shortcuts: BTreeMap<String, PasteShortcut>,
 }
 
+/// On-device transcript cleanup; see [`crate::cleanup`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanupConfig {
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub style: CleanupStyle,
+    /// The model bundle's folder; `DICTATOR_CLEANUP_MODEL_DIR` overrides it,
+    /// and `$XDG_DATA_HOME/dictator/models/cleanup-v3` is used without either.
+    #[serde(default)]
+    pub model_dir: Option<String>,
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: CleanupStyle::default(),
+            model_dir: None,
+        }
+    }
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+/// Style prefix passed to the cleanup tagger (`prose` or `casual`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupStyle {
+    #[default]
+    Prose,
+    Casual,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PasteShortcut {
@@ -121,6 +159,7 @@ pub fn default_config() -> Config {
             max_duration_min: 5,
         },
         typing: TypingConfig::default(),
+        cleanup: CleanupConfig::default(),
     }
 }
 
@@ -481,6 +520,38 @@ mod tests {
         let cfg: Config = serde_json::from_value(value).unwrap();
 
         assert_eq!(cfg.typing, TypingConfig::default());
+    }
+
+    #[test]
+    fn legacy_config_without_cleanup_enables_prose_cleanup() {
+        let mut value = serde_json::to_value(default_config()).unwrap();
+        value.as_object_mut().unwrap().remove("cleanup");
+        let cfg: Config = serde_json::from_value(value).unwrap();
+        assert_eq!(cfg.cleanup, CleanupConfig::default());
+        assert!(cfg.cleanup.enabled);
+        assert_eq!(cfg.cleanup.style, CleanupStyle::Prose);
+        assert_eq!(cfg.cleanup.model_dir, None);
+
+        let partial: CleanupConfig =
+            serde_json::from_value(serde_json::json!({"style": "casual"})).unwrap();
+        assert!(partial.enabled);
+        assert_eq!(partial.style, CleanupStyle::Casual);
+        assert!(
+            serde_json::from_value::<CleanupConfig>(serde_json::json!({"style": "loud"})).is_err()
+        );
+    }
+
+    #[test]
+    fn a_config_file_without_cleanup_merges_onto_the_defaults() {
+        let mut base = serde_json::to_value(default_config()).unwrap();
+        deep_merge(
+            &mut base,
+            serde_json::json!({"cleanup": {"enabled": false, "model_dir": "/models/cleanup"}}),
+        );
+        let cfg: Config = serde_json::from_value(base).unwrap();
+        assert!(!cfg.cleanup.enabled);
+        assert_eq!(cfg.cleanup.style, CleanupStyle::Prose);
+        assert_eq!(cfg.cleanup.model_dir.as_deref(), Some("/models/cleanup"));
     }
 
     #[test]

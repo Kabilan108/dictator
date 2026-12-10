@@ -1,6 +1,7 @@
 //! The Settings pane. What can change while the daemon runs is editable
-//! here: the transcription provider, the microphone order and the glossary.
-//! The rest comes from `config.json` and is shown read-only.
+//! here: the transcription provider, transcript cleanup, the microphone
+//! order and the glossary. The rest comes from `config.json` and is shown
+//! read-only.
 //!
 //! Lists grow with the page instead of scrolling inside their card. Rune
 //! sends the wheel to the innermost scroll area under the pointer and never
@@ -8,15 +9,20 @@
 //! the page from scrolling.
 
 use rune::{El, Key, KeyEvent, Tx, col, el, icon, row, text};
-use rune_kit::{ButtonVariant, ControlSize, TextInput};
+use rune_kit::{ButtonVariant, ControlSize, SegmentedControl, State, Switch, TextInput};
 
 use crate::glossary::MAX_TERMS;
+use crate::utils::CleanupStyle;
 
 use super::backend::{Microphone, ProviderInfo, Request};
 use super::controls::{self, GUTTER, Paint, ROW_PX, SECTION_GAP, Tone};
 use super::{Ui, describe_check, icons, logic};
 
 const CHIP_H: f32 = 28.0;
+const CLEANUP_STYLES: [(CleanupStyle, &str); 2] = [
+    (CleanupStyle::Prose, "Prose"),
+    (CleanupStyle::Casual, "Casual"),
+];
 
 pub(super) fn pane(ui: &Ui, p: Paint, _layer: &mut Vec<El>) -> (Vec<El>, El) {
     let page = col()
@@ -26,6 +32,7 @@ pub(super) fn pane(ui: &Ui, p: Paint, _layer: &mut Vec<El>) -> (Vec<El>, El) {
         .pb(GUTTER)
         .gap(SECTION_GAP)
         .child(providers(ui, p))
+        .child(cleanup(ui, p))
         .child(microphones(ui, p))
         .child(glossary(ui, p))
         .child(daemon(ui, p));
@@ -70,6 +77,87 @@ fn providers(ui: &Ui, p: Paint) -> El {
         );
     }
     controls::section(p, "providers", "Transcription provider", None, body)
+}
+
+fn cleanup(ui: &Ui, p: Paint) -> El {
+    let settings = ui.cleanup_settings();
+    let pending = ui.cleanup_pending > 0;
+    let switch = Switch::new(settings.enabled)
+        .label("Clean up dictation")
+        .hide_label()
+        .disabled(pending)
+        .on_toggle(|ui: &mut Ui| {
+            let mut wanted = ui.cleanup_settings();
+            wanted.enabled = !wanted.enabled;
+            ui.set_cleanup(wanted);
+        })
+        .build(p.k)
+        .key("switch");
+    let labels: Vec<&str> = CLEANUP_STYLES.iter().map(|(_, label)| *label).collect();
+    let selected = CLEANUP_STYLES
+        .iter()
+        .position(|(style, _)| *style == settings.style);
+    let mut style = SegmentedControl::new(&labels, selected)
+        .label("Style")
+        .fit()
+        .on_pick(|ui: &mut Ui, index: usize, tx: &mut Tx| {
+            tx.instant();
+            let mut wanted = ui.cleanup_settings();
+            wanted.style = CLEANUP_STYLES[index].0;
+            ui.set_cleanup(wanted);
+        });
+    if pending {
+        for index in 0..CLEANUP_STYLES.len() {
+            style = style.segment_state(index, State::Disabled);
+        }
+    }
+    let style = style.build(p.k).key("style");
+    let rows = vec![
+        controls::setting_row(
+            p,
+            "cleanup-enabled",
+            "Clean up dictation",
+            Some(
+                "Drops fillers, false starts and self-corrections, and writes numbers and times as digits, on this computer",
+            ),
+            switch,
+        ),
+        controls::setting_row(
+            p,
+            "cleanup-style",
+            "Style",
+            Some("Prose uses standard punctuation; Casual requests lighter tagger punctuation"),
+            style,
+        ),
+    ];
+    let mut body = col().children(controls::separated(p, rows));
+    let note = if !ui.cleanup_error.is_empty() {
+        Some((
+            format!("Cleanup cannot be changed right now: {}", ui.cleanup_error),
+            Tone::Warn,
+        ))
+    } else {
+        ui.cleanup
+            .as_ref()
+            .filter(|status| !status.problem.is_empty())
+            .map(|status| {
+                (
+                    format!(
+                        "Dictation is pasted as heard: {} ({})",
+                        status.problem, status.model_dir
+                    ),
+                    Tone::Neutral,
+                )
+            })
+    };
+    if let Some((message, tone)) = note {
+        body = body.child(
+            controls::note(p, "cleanup-note", &message, tone)
+                .px(ROW_PX)
+                .pb(12.0),
+        );
+    }
+    controls::section(p, "cleanup", "Cleanup", None, body)
 }
 
 fn provider_row(ui: &Ui, p: Paint, provider: &ProviderInfo) -> El {

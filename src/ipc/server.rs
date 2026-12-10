@@ -71,6 +71,9 @@ pub trait CommandHandler: Send + Sync + 'static {
     fn check_provider(&self, _name: Option<&str>) -> Result<ProviderCheck> {
         bail!("provider checks are not supported")
     }
+    fn cleanup_status(&self) -> Result<CleanupStatus> {
+        bail!("transcript cleanup is not supported")
+    }
 }
 
 struct Running {
@@ -466,6 +469,20 @@ fn process_command(handler: &dyn CommandHandler, cmd: &Command, received_at: Ins
                     response
                         .data
                         .insert(DATA_KEY_PROVIDER_CHECK.into(), encoded);
+                }
+                Err(e) => err = Some(e),
+            }
+        }
+        ACTION_CLEANUP => {
+            let result = if cmd.args.is_empty() {
+                handler.cleanup_status()
+            } else {
+                Err(anyhow!("{ACTION_CLEANUP} takes no arguments"))
+            };
+            match result.and_then(|status| serde_json::to_string(&status).map_err(Into::into)) {
+                Ok(encoded) => {
+                    response.success = true;
+                    response.data.insert(DATA_KEY_CLEANUP.into(), encoded);
                 }
                 Err(e) => err = Some(e),
             }
