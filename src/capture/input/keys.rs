@@ -655,6 +655,11 @@ impl Mods {
     }
 }
 
+/// Whether a key counts as typing to libinput, which lets modifiers pass.
+pub(super) fn is_typing(code: u16) -> bool {
+    !matches!(code, 29 | 42 | 54 | 56 | 58 | 97 | 100 | 125 | 126 | 464)
+}
+
 fn keycode(code: u16) -> Keycode {
     Keycode::new(u32::from(code) + XKB_OFFSET)
 }

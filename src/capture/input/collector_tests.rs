@@ -397,6 +397,7 @@ fn a_silent_compositor_delays_neither_start_nor_stop_for_long() {
             niri: None,
             wayland: Some(stream),
             devices,
+            config: None,
             layout: Box::new(|| None),
         };
         let collector = Collector::start_in(Options::default(), places);
@@ -426,6 +427,7 @@ fn a_recording_without_input_devices_or_wayland_still_collects_windows() {
         niri: Some(socket),
         wayland: None,
         devices: directory.path().join("no-devices"),
+        config: None,
         layout: Box::new(|| None),
     };
     let collector = Collector::start_in(options, places);

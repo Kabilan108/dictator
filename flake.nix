@@ -238,6 +238,8 @@
             libGL
             vulkan-loader
             openssl
+            libinput # Pointer devices during a screen capture
+            udev
           ];
           guiLibraries = with pkgs; [
             libxkbcommon

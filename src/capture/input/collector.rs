@@ -22,7 +22,7 @@ use super::keys::{DrawKey, KeyInput, KeyTracker, Motion, RepeatRate, Showing, Sh
 use super::live::{Live, LiveFeed, PointerPosition};
 use super::niri::{self, Change, Desktop, Follower, Layouts};
 use super::pointer::PointerLog;
-use super::settings::{self, Xkb};
+use super::settings::{self, InputSettings, Xkb};
 use super::space::{TargetSpace, overlap_fraction};
 
 /// How long starting waits for a source that does not answer.
@@ -341,10 +341,10 @@ fn settle<T>(
     settled
 }
 
-/// Layout news for the thread that reads keys; xkbcommon's state cannot be
-/// shared between threads.
+/// News for the thread that reads devices; xkbcommon's and libinput's state
+/// cannot be shared between threads.
 #[derive(Default)]
-struct KeyboardNews {
+struct DeviceNews {
     /// Every keymap announced since the last look: the last one can be a
     /// virtual keyboard's.
     keymaps: Vec<String>,
@@ -355,6 +355,7 @@ struct KeyboardNews {
     /// That is being looked up again.
     doubt: bool,
     lost: bool,
+    touchpads_on: Option<bool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -376,15 +377,17 @@ fn update(core: &Mutex<Core>, change: impl FnOnce(&mut Core)) {
 struct KeyReader {
     tracker: KeyTracker,
     layouts: Layouts,
-    news: Arc<Mutex<KeyboardNews>>,
+    touchpads_on: bool,
+    news: Arc<Mutex<DeviceNews>>,
     core: Arc<Mutex<Core>>,
 }
 
 impl KeyReader {
-    fn new(news: Arc<Mutex<KeyboardNews>>, core: Arc<Mutex<Core>>) -> Self {
+    fn new(news: Arc<Mutex<DeviceNews>>, core: Arc<Mutex<Core>>) -> Self {
         Self {
             tracker: KeyTracker::new(),
             layouts: Layouts::default(),
+            touchpads_on: true,
             news,
             core,
         }
@@ -395,6 +398,7 @@ impl KeyReader {
         if let Some(repeat) = news.repeat {
             self.tracker.set_repeat(repeat);
         }
+        self.touchpads_on = news.touchpads_on.unwrap_or(self.touchpads_on);
         let mut changed = !news.keymaps.is_empty() || news.configured.is_some();
         for keymap in news.keymaps {
             self.tracker.announce(keymap);
@@ -452,12 +456,34 @@ impl KeyReader {
         self.tracker.modifier_codes().chain([draw_key]).collect()
     }
 
-    fn run(mut self, directory: &Path, stop: &StopSignal, ready: &mpsc::Sender<Vec<String>>) {
+    /// `config` is where niri's settings may be; without it libinput, which
+    /// finds devices by itself, stays out.
+    fn run(
+        mut self,
+        directory: &Path,
+        config: Option<&[PathBuf]>,
+        stop: &StopSignal,
+        ready: &mpsc::Sender<Vec<String>>,
+    ) {
         self.catch_up();
+        let mut warnings = Vec::new();
+        let settings = config.map(|paths| {
+            InputSettings::load(paths).unwrap_or_else(|error| {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    warnings.push(
+                        "Could not read niri's input settings, so touchpad taps and \
+                         scrolling follow niri's defaults."
+                            .into(),
+                    );
+                }
+                InputSettings::of_niri()
+            })
+        });
         let mut batch = Batch::default();
-        let mut devices = Devices::open(directory, self.followed().into_iter(), &mut batch);
+        let followed = self.followed().into_iter();
+        let mut devices = Devices::open(directory, settings, followed, &mut batch);
         self.take(&mut batch);
-        let mut warnings: Vec<String> = devices.warning().into_iter().collect();
+        warnings.extend(devices.warning());
         let keys = lock(&self.core).keys;
         if keys != KeyDisplay::Off && !self.tracker.has_layout() {
             warnings.push("Found no keyboard layout, so this recording shows no keys.".into());
@@ -476,6 +502,7 @@ impl KeyReader {
                 return;
             }
             self.take(&mut batch);
+            devices.set_touchpads(self.touchpads_on);
             if devices.follow(self.followed().into_iter(), &mut batch) {
                 self.take(&mut batch);
             }
@@ -488,6 +515,8 @@ struct Places {
     niri: Option<PathBuf>,
     wayland: Option<UnixStream>,
     devices: PathBuf,
+    /// Where niri's config may be; `None` keeps libinput out of tests.
+    config: Option<Vec<PathBuf>>,
     /// Finds out niri's configured layout.
     layout: LayoutSource,
 }
@@ -500,6 +529,7 @@ impl Places {
             niri: niri::socket_path().ok(),
             wayland: cursor::connect().ok(),
             devices: "/dev/input".into(),
+            config: Some(settings::config_paths()),
             layout: Box::new(|| settings::physical_layout(&settings::config_paths())),
         }
     }
@@ -581,15 +611,20 @@ impl Collector {
             warnings,
             threads: Threads::default(),
         };
-        let news = Arc::new(Mutex::new(KeyboardNews {
+        let news = Arc::new(Mutex::new(DeviceNews {
             configured: follower.as_ref().map(|_| (places.layout)()),
-            ..KeyboardNews::default()
+            ..DeviceNews::default()
         }));
         let started = [
             follower.map_or(Ok(()), |follower| {
                 collector.follow_niri(follower, places.layout, &news)
             }),
-            collector.follow_devices(places.wayland, output_name, places.devices, news),
+            collector.follow_devices(
+                places.wayland,
+                output_name,
+                (places.devices, places.config),
+                news,
+            ),
         ];
         collector
             .warnings
@@ -604,7 +639,7 @@ impl Collector {
         &mut self,
         mut follower: Follower,
         layout: LayoutSource,
-        news: &Arc<Mutex<KeyboardNews>>,
+        news: &Arc<Mutex<DeviceNews>>,
     ) -> Result<(), String> {
         update(&self.core, |core| {
             core.windows_changed(follower.desktop(), monotonic_ns());
@@ -625,6 +660,7 @@ impl Collector {
                     Change::Layouts => {
                         lock(&news).layouts = Some(follower.desktop().layouts().clone());
                     }
+                    Change::Touchpad(on) => lock(&news).touchpads_on = Some(on),
                     Change::Config => {
                         {
                             let mut news = lock(&news);
@@ -647,8 +683,8 @@ impl Collector {
         &mut self,
         wayland: Option<UnixStream>,
         output: String,
-        directory: PathBuf,
-        news: Arc<Mutex<KeyboardNews>>,
+        (directory, config): (PathBuf, Option<Vec<PathBuf>>),
+        news: Arc<Mutex<DeviceNews>>,
     ) -> Result<(), String> {
         let stop = StopSignal::new()
             .map_err(|error| format!("Could not start following input: {error}."))?;
@@ -660,7 +696,7 @@ impl Collector {
         let reader_core = Arc::clone(&self.core);
         let (ready, is_ready) = mpsc::channel();
         self.threads.spawn("keys", move || {
-            KeyReader::new(news, reader_core).run(&directory, &stop, &ready);
+            KeyReader::new(news, reader_core).run(&directory, config.as_deref(), &stop, &ready);
         })?;
         match is_ready.recv_timeout(START_TIMEOUT) {
             Ok(warnings) => {
@@ -676,7 +712,7 @@ impl Collector {
         wayland: Option<UnixStream>,
         output: String,
         stop: &Arc<StopSignal>,
-        news: &Arc<Mutex<KeyboardNews>>,
+        news: &Arc<Mutex<DeviceNews>>,
     ) -> Result<(), String> {
         let missing = "Could not connect to the Wayland compositor, \
                        so this recording has no clicks or pointer.";

@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use input::{ClickMethod, ScrollMethod, TapButtonMap};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 
 const INCLUDE_DEPTH: usize = 10;
@@ -27,12 +28,48 @@ pub(super) struct Xkb {
     pub(super) keymap: Option<String>,
 }
 
+/// One pointer section. The default is what niri does for an empty one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Section {
+    pub(super) off: bool,
+    pub(super) tap: bool,
+    pub(super) dwt: bool,
+    pub(super) dwtp: bool,
+    pub(super) drag: Option<bool>,
+    pub(super) drag_lock: bool,
+    pub(super) natural_scroll: bool,
+    pub(super) left_handed: bool,
+    pub(super) middle_emulation: bool,
+    pub(super) disabled_on_external_mouse: bool,
+    pub(super) click_method: Option<ClickMethod>,
+    pub(super) scroll_method: Option<ScrollMethod>,
+    pub(super) scroll_button: Option<u32>,
+    pub(super) scroll_button_lock: bool,
+    pub(super) tap_button_map: Option<TapButtonMap>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct InputSettings {
     pub(super) xkb: Xkb,
+    pub(super) touchpad: Section,
+    pub(super) mouse: Section,
+    pub(super) trackpoint: Section,
+    pub(super) trackball: Section,
 }
 
 impl InputSettings {
+    /// The config niri writes on its first start, and falls back to.
+    pub(super) fn of_niri() -> Self {
+        Self {
+            touchpad: Section {
+                tap: true,
+                natural_scroll: true,
+                ..Section::default()
+            },
+            ..Self::default()
+        }
+    }
+
     /// From the first of `paths` that exists; an error when none does or it
     /// cannot be understood.
     pub(super) fn load(paths: &[PathBuf]) -> io::Result<Self> {
@@ -78,11 +115,20 @@ impl InputSettings {
 
     fn merge(&mut self, input: &KdlNode, from: &Path) -> io::Result<()> {
         for node in children(input) {
-            if node.name().value() == "keyboard" {
-                for node in children(node).filter(|node| node.name().value() == "xkb") {
-                    self.xkb = Xkb::read(node, from)?;
+            let section = match node.name().value() {
+                "keyboard" => {
+                    for node in children(node).filter(|node| node.name().value() == "xkb") {
+                        self.xkb = Xkb::read(node, from)?;
+                    }
+                    continue;
                 }
-            }
+                "touchpad" => &mut self.touchpad,
+                "mouse" => &mut self.mouse,
+                "trackpoint" => &mut self.trackpoint,
+                "trackball" => &mut self.trackball,
+                _ => continue,
+            };
+            *section = Section::read(node);
         }
         Ok(())
     }
@@ -115,6 +161,57 @@ impl Xkb {
             }
         }
         Ok(xkb)
+    }
+}
+
+impl Section {
+    fn read(node: &KdlNode) -> Self {
+        let mut section = Self::default();
+        for setting in children(node) {
+            match setting.name().value() {
+                "off" => section.off = true,
+                "tap" => section.tap = true,
+                "dwt" => section.dwt = true,
+                "dwtp" => section.dwtp = true,
+                "drag" => section.drag = value(setting).and_then(|v| v.as_bool()),
+                "drag-lock" => section.drag_lock = true,
+                "natural-scroll" => section.natural_scroll = true,
+                "left-handed" => section.left_handed = true,
+                "middle-emulation" => section.middle_emulation = true,
+                "disabled-on-external-mouse" => section.disabled_on_external_mouse = true,
+                "click-method" => {
+                    section.click_method = match text(setting) {
+                        Some("clickfinger") => Some(ClickMethod::Clickfinger),
+                        Some("button-areas") => Some(ClickMethod::ButtonAreas),
+                        _ => None,
+                    };
+                }
+                "scroll-method" => {
+                    section.scroll_method = match text(setting) {
+                        Some("no-scroll") => Some(ScrollMethod::NoScroll),
+                        Some("two-finger") => Some(ScrollMethod::TwoFinger),
+                        Some("edge") => Some(ScrollMethod::Edge),
+                        Some("on-button-down") => Some(ScrollMethod::OnButtonDown),
+                        _ => None,
+                    };
+                }
+                "scroll-button" => {
+                    section.scroll_button = value(setting)
+                        .and_then(|v| v.as_i64())
+                        .and_then(|v| v.try_into().ok());
+                }
+                "scroll-button-lock" => section.scroll_button_lock = true,
+                "tap-button-map" => {
+                    section.tap_button_map = match text(setting) {
+                        Some("left-right-middle") => Some(TapButtonMap::LeftRightMiddle),
+                        Some("left-middle-right") => Some(TapButtonMap::LeftMiddleRight),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        section
     }
 }
 
@@ -171,10 +268,12 @@ fn children(node: &KdlNode) -> impl Iterator<Item = &KdlNode> {
     node.children().into_iter().flat_map(KdlDocument::nodes)
 }
 
+fn value(node: &KdlNode) -> Option<&KdlValue> {
+    node.get(0).map(kdl::KdlEntry::value)
+}
+
 fn text(node: &KdlNode) -> Option<&str> {
-    node.get(0)
-        .map(kdl::KdlEntry::value)
-        .and_then(KdlValue::as_string)
+    value(node)?.as_string()
 }
 
 fn resolve(name: &str, from: &Path) -> Option<PathBuf> {
@@ -233,6 +332,44 @@ mod tests {
             xkb.options.as_deref(),
             Some("ctrl:swapcaps,grp:win_space_toggle")
         );
+    }
+
+    #[test]
+    fn every_pointer_setting_is_read_as_niri_writes_it() {
+        let config = r#"
+            input {
+                touchpad {
+                    tap
+                    // dwt
+                    /-dwtp
+                    drag false
+                    natural-scroll
+                    click-method "clickfinger"
+                    scroll-method "two-finger"
+                    tap-button-map "left-middle-right"
+                    accel-speed 0.2
+                }
+                mouse { left-handed; }
+                trackpoint { scroll-method "on-button-down"; scroll-button 273; }
+            }
+            include "host.kdl"
+        "#;
+        let host = "input { mouse { natural-scroll; }; }";
+        let settings = load(&[("config.kdl", config), ("host.kdl", host)]).unwrap();
+        assert_eq!(
+            settings.touchpad,
+            Section {
+                tap: true,
+                drag: Some(false),
+                natural_scroll: true,
+                click_method: Some(ClickMethod::Clickfinger),
+                scroll_method: Some(ScrollMethod::TwoFinger),
+                tap_button_map: Some(TapButtonMap::LeftMiddleRight),
+                ..Section::default()
+            }
+        );
+        assert!(settings.mouse.natural_scroll && !settings.mouse.left_handed);
+        assert_eq!(settings.trackpoint.scroll_button, Some(273));
     }
 
     #[test]

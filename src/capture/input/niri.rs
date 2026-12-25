@@ -118,6 +118,8 @@ pub(super) enum Change {
     Layouts,
     /// niri took a new config.
     Config,
+    /// The touchpad was switched on or off.
+    Touchpad(bool),
     Nothing,
 }
 
@@ -384,6 +386,7 @@ impl Desktop {
                 let failed: bool = take(&mut body, "failed")?;
                 return (!failed).then_some(Change::Config);
             }
+            "TouchpadToggled" => return Some(Change::Touchpad(take(&mut body, "on")?)),
             _ => return None,
         }
         Some(Change::Windows)

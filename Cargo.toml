@@ -43,6 +43,7 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "e6
 futures-util = { version = "0.3", default-features = false }
 unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+input = { version = "0.10", default-features = false, features = ["udev", "libinput_1_21"], optional = true }
 # KDL 1, the version niri's config is written in.
 kdl = { version = "4.7", optional = true }
 wayland-client = { version = "0.31", optional = true }
@@ -63,7 +64,7 @@ lto = "thin"
 default = []
 gui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode"]
 # Screen capture without its on-screen parts; `dictator-capture` needs both.
-capture = ["dep:kdl", "dep:wayland-client", "dep:wayland-protocols", "dep:xkbcommon"]
+capture = ["dep:input", "dep:kdl", "dep:wayland-client", "dep:wayland-protocols", "dep:xkbcommon"]
 
 [[bin]]
 name = "dictator-gui"

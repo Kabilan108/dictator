@@ -1,4 +1,8 @@
-//! Keyboards and mice in `/dev/input`, read without grabbing them.
+//! Keyboards in `/dev/input`, read without grabbing them.
+//!
+//! Every device has one owner. A device that can type is read here, buttons
+//! and wheel included: libinput must never see a key. All other pointers
+//! belong to `pointers`, unless libinput is not to be had.
 
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
@@ -13,7 +17,9 @@ use std::time::Duration;
 use crate::capture::clock::monotonic_ns;
 use crate::capture::model::Button;
 
-use super::keys::{KeyInput, Motion};
+use super::keys::{KeyInput, Motion, is_typing};
+use super::pointers::Pointers;
+use super::settings::InputSettings;
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -34,7 +40,7 @@ const KEY_COUNT: usize = 0x300;
 const LED_NUML: usize = 0;
 const LED_CAPSL: usize = 1;
 /// One notch in high-resolution wheel units.
-const NOTCH: f64 = 120.0;
+pub(super) const NOTCH: f64 = 120.0;
 /// How often one wait goes back for events that came in meanwhile.
 const ROUNDS: usize = 16;
 
@@ -78,11 +84,28 @@ pub(super) struct Batch {
     /// A device lost events or went away, so for this batch it is not known
     /// which modifiers were down when.
     uncertain: bool,
+    /// When a key other than a modifier last went down, not which. It stays
+    /// from batch to batch.
+    typed_ns: Option<u64>,
 }
 
 impl Batch {
     pub(super) fn push(&mut self, input: Input) {
+        if let Input::Key(KeyInput {
+            code,
+            motion: Motion::Press | Motion::Repeat,
+            at_ns,
+            ..
+        }) = input
+            && is_typing(code)
+        {
+            self.typed_ns = self.typed_ns.max(Some(at_ns));
+        }
         self.inputs.push(input);
+    }
+
+    pub(super) fn typed_ns(&self) -> Option<u64> {
+        self.typed_ns
     }
 
     pub(super) fn is_certain(&self) -> bool {
@@ -155,6 +178,23 @@ struct Decoder {
     down: Bits,
     fine_wheel: (bool, bool),
     dropping: bool,
+    mouse: MouseSettings,
+}
+
+/// niri's `mouse` section, as far as it matters without libinput.
+#[derive(Clone, Copy, Default)]
+pub(super) struct MouseSettings {
+    pub(super) off: bool,
+    pub(super) left_handed: bool,
+    pub(super) natural_scroll: bool,
+}
+
+/// Which devices to read, and how.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Scope {
+    /// Also those that only point, for want of libinput.
+    pub(super) all_pointers: bool,
+    pub(super) mouse: MouseSettings,
 }
 
 impl Decoder {
@@ -185,16 +225,16 @@ impl Decoder {
                 _ if self.dropping => {}
                 (EV_KEY, _) => self.key(code, value, at_ns, batch),
                 (EV_REL, REL_WHEEL) if !self.fine_wheel.1 => {
-                    wheel(0.0, -f64::from(value), at_ns, batch);
+                    self.wheel(0.0, -f64::from(value), at_ns, batch);
                 }
                 (EV_REL, REL_HWHEEL) if !self.fine_wheel.0 => {
-                    wheel(f64::from(value), 0.0, at_ns, batch);
+                    self.wheel(f64::from(value), 0.0, at_ns, batch);
                 }
                 (EV_REL, REL_WHEEL_HI_RES) => {
-                    wheel(0.0, -f64::from(value) / NOTCH, at_ns, batch);
+                    self.wheel(0.0, -f64::from(value) / NOTCH, at_ns, batch);
                 }
                 (EV_REL, REL_HWHEEL_HI_RES) => {
-                    wheel(f64::from(value) / NOTCH, 0.0, at_ns, batch);
+                    self.wheel(f64::from(value) / NOTCH, 0.0, at_ns, batch);
                 }
                 _ => {}
             }
@@ -213,15 +253,18 @@ impl Decoder {
         }
         match (code, motion) {
             (BTN_LEFT | BTN_RIGHT | BTN_MIDDLE, Motion::Press | Motion::Release) => {
-                batch.push(Input::Button {
-                    button: match code {
-                        BTN_LEFT => Button::Left,
-                        BTN_RIGHT => Button::Right,
-                        _ => Button::Middle,
-                    },
-                    pressed: motion == Motion::Press,
-                    at_ns,
-                });
+                let button = match button(code) {
+                    Some(Button::Left) if self.mouse.left_handed => Some(Button::Right),
+                    Some(Button::Right) if self.mouse.left_handed => Some(Button::Left),
+                    button => button,
+                };
+                if let Some(button) = button.filter(|_| !self.mouse.off) {
+                    batch.push(Input::Button {
+                        button,
+                        pressed: motion == Motion::Press,
+                        at_ns,
+                    });
+                }
             }
             (BTN_MISC..KEY_OK, _) => {}
             _ => batch.push(self.key_input(code, motion, at_ns)),
@@ -235,6 +278,17 @@ impl Decoder {
             motion,
             at_ns,
         })
+    }
+
+    fn wheel(&self, dx: f64, dy: f64, at_ns: u64, batch: &mut Batch) {
+        let sign = if self.mouse.natural_scroll { -1.0 } else { 1.0 };
+        if (dx != 0.0 || dy != 0.0) && !self.mouse.off {
+            batch.push(Input::Wheel {
+                dx: dx * sign,
+                dy: dy * sign,
+                at_ns,
+            });
+        }
     }
 
     /// Lets go of what came up unseen, then reports what went down unseen as
@@ -254,10 +308,14 @@ impl Decoder {
     }
 }
 
-fn wheel(dx: f64, dy: f64, at_ns: u64, batch: &mut Batch) {
-    if dx != 0.0 || dy != 0.0 {
-        batch.push(Input::Wheel { dx, dy, at_ns });
-    }
+/// The buttons a recording knows.
+pub(super) fn button(code: u16) -> Option<Button> {
+    Some(match code {
+        BTN_LEFT => Button::Left,
+        BTN_RIGHT => Button::Right,
+        BTN_MIDDLE => Button::Middle,
+        _ => return None,
+    })
 }
 
 struct Device {
@@ -268,10 +326,33 @@ struct Device {
     kinds: Kinds,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Kinds {
-    keyboard: bool,
-    pointer: bool,
+/// What a device's node says it can do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Kinds {
+    /// Has any key that is not a mouse, pen or gamepad button.
+    pub(super) keyboard: bool,
+    pub(super) pointer: bool,
+}
+
+impl Kinds {
+    /// `None` when `fd` is not an input device.
+    pub(super) fn of(fd: RawFd) -> Option<Self> {
+        let mut keys = Bits::default();
+        if !read_bits(fd, event_bits(EV_KEY), &mut keys.0) {
+            return None;
+        }
+        Some(Self {
+            keyboard: keys
+                .codes()
+                .any(|code| code != 0 && !(BTN_MISC..KEY_OK).contains(&code)),
+            pointer: keys.has(BTN_LEFT) || moves(fd, REL_WHEEL),
+        })
+    }
+}
+
+fn moves(fd: RawFd, axis: u16) -> bool {
+    let mut relative = [0_u64; 1];
+    read_bits(fd, event_bits(EV_REL), &mut relative) && relative[0] >> axis & 1 == 1
 }
 
 enum Opened {
@@ -282,12 +363,8 @@ enum Opened {
 }
 
 impl Device {
-    fn open(path: &Path, id: u32, watched: Bits, batch: &mut Batch) -> Opened {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)
-        {
+    fn open(path: &Path, id: u32, watched: Bits, scope: Scope, batch: &mut Batch) -> Opened {
+        let file = match open_node(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 return Opened::Denied;
@@ -295,18 +372,10 @@ impl Device {
             Err(_) => return Opened::Other,
         };
         let fd = file.as_raw_fd();
-        let mut keys = Bits::default();
-        if !read_bits(fd, event_bits(EV_KEY), &mut keys.0) {
+        let Some(kinds) = Kinds::of(fd) else {
             return Opened::Other;
-        }
-        let mut relative = [0_u64; 1];
-        read_bits(fd, event_bits(EV_REL), &mut relative);
-        let moves = |code: u16| relative[0] >> code & 1 == 1;
-        let kinds = Kinds {
-            keyboard: (1..BTN_MISC).any(|code| keys.has(code)),
-            pointer: keys.has(BTN_LEFT) || moves(REL_WHEEL),
         };
-        if !kinds.keyboard && !kinds.pointer {
+        if !kinds.keyboard && !(kinds.pointer && scope.all_pointers) {
             return Opened::Other;
         }
         let clock = libc::CLOCK_MONOTONIC;
@@ -317,7 +386,8 @@ impl Device {
             decoder: Decoder {
                 id,
                 watched,
-                fine_wheel: (moves(REL_HWHEEL_HI_RES), moves(REL_WHEEL_HI_RES)),
+                fine_wheel: (moves(fd, REL_HWHEEL_HI_RES), moves(fd, REL_WHEEL_HI_RES)),
+                mouse: scope.mouse,
                 ..Decoder::default()
             },
             monotonic,
@@ -378,9 +448,19 @@ impl Device {
     }
 }
 
-/// Every keyboard and mouse, including those plugged in later.
+/// Opens a node for reading only, without waiting for input.
+pub(super) fn open_node(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Every keyboard and pointer, including those plugged in later.
 pub(super) struct Devices {
     directory: PathBuf,
+    scope: Scope,
+    pointers: Option<Pointers>,
     notices: Option<File>,
     open: HashMap<PathBuf, Device>,
     opened: u32,
@@ -390,13 +470,32 @@ pub(super) struct Devices {
 
 impl Devices {
     /// `keys` are the ones to follow while they are down, besides buttons.
+    /// Without `settings` libinput stays out of it.
     pub(super) fn open(
         directory: &Path,
+        settings: Option<InputSettings>,
         keys: impl Iterator<Item = u16>,
         batch: &mut Batch,
     ) -> Self {
+        let mouse = settings.as_ref().map(|settings| MouseSettings {
+            off: settings.mouse.off,
+            left_handed: settings.mouse.left_handed,
+            natural_scroll: settings.mouse.natural_scroll,
+        });
+        let pointers = settings.and_then(|settings| match Pointers::open(settings) {
+            Ok(pointers) => Some(pointers),
+            Err(error) => {
+                tracing::warn!("Reading mice without libinput: {error}");
+                None
+            }
+        });
         let mut devices = Self {
             directory: directory.to_owned(),
+            scope: Scope {
+                all_pointers: pointers.is_none(),
+                mouse: mouse.unwrap_or_default(),
+            },
+            pointers,
             // Before the listing, so a device added in between is not missed.
             notices: watch(directory).ok(),
             open: HashMap::new(),
@@ -434,22 +533,33 @@ impl Devices {
         true
     }
 
+    /// Follows niri's `toggle-touchpad`.
+    pub(super) fn set_touchpads(&mut self, on: bool) {
+        if let Some(pointers) = &mut self.pointers {
+            pointers.set_touchpads(on);
+        }
+    }
+
     /// What the recording goes without, ready to show.
     pub(super) fn warning(&self) -> Option<String> {
         let any = |kind: fn(&Kinds) -> bool| self.open.values().any(|device| kind(&device.kinds));
-        let missing = match (any(|kinds| kinds.keyboard), any(|kinds| kinds.pointer)) {
+        let keyboard = any(|kinds| kinds.keyboard);
+        let pointers = self.pointers.as_ref();
+        let pointer = pointers.is_some_and(Pointers::any) || any(|kinds| kinds.pointer);
+        let denied = self.denied || pointers.is_some_and(Pointers::denied);
+        let missing = match (keyboard, pointer) {
             (true, true) => return None,
             (false, false) => "clicks, shown keys or draw key",
             (false, true) => "shown keys or draw key",
             (true, false) => "clicks",
         };
-        if self.denied {
+        if denied {
             Some(format!(
                 "No permission to read {}, so this recording has no {missing}. \
                  Add your user to the \"input\" group and log in again.",
                 self.directory.display()
             ))
-        } else if any(|kinds| kinds.keyboard || kinds.pointer) {
+        } else if keyboard || pointer {
             // A laptop without a mouse is nothing to warn about.
             None
         } else {
@@ -466,7 +576,7 @@ impl Devices {
             return;
         }
         self.opened += 1;
-        match Device::open(&path, self.opened, self.watched, batch) {
+        match Device::open(&path, self.opened, self.watched, self.scope, batch) {
             Opened::Device(device) => {
                 self.open.insert(path, *device);
             }
@@ -504,7 +614,8 @@ impl Devices {
     fn collect(&mut self, stop: RawFd, timeout_ms: i32, batch: &mut Batch) -> Look {
         let paths: Vec<PathBuf> = self.open.keys().cloned().collect();
         let notices = self.notices.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-        let mut polled: Vec<libc::pollfd> = [stop, notices]
+        let pointers = self.pointers.as_ref().map_or(-1, Pointers::raw_fd);
+        let mut polled: Vec<libc::pollfd> = [stop, notices, pointers]
             .into_iter()
             .chain(paths.iter().map(|path| self.open[path].file.as_raw_fd()))
             .map(|fd| libc::pollfd {
@@ -530,7 +641,7 @@ impl Devices {
         if polled[0].revents != 0 {
             return Look::Stopped;
         }
-        for (path, polled) in paths.iter().zip(&polled[2..]) {
+        for (path, polled) in paths.iter().zip(&polled[3..]) {
             if polled.revents != 0
                 && let Some(device) = self.open.get_mut(path)
                 && !device.read(batch)
@@ -551,6 +662,14 @@ impl Devices {
                 added.retain(|input| !matches!(input, Input::Locks { .. }));
                 batch.inputs.append(&mut added);
             }
+        }
+        // After the keyboards, whose keys can silence a touchpad.
+        if polled[2].revents != 0
+            && let Some(pointers) = &mut self.pointers
+            && let Err(error) = pointers.read(batch)
+        {
+            tracing::warn!("libinput stopped, and clicks with it: {error}");
+            self.pointers = None;
         }
         if ready == 0 {
             Look::Nothing
@@ -692,7 +811,8 @@ mod tests {
                 Input::Button {
                     button, pressed, ..
                 } => format!("{button:?} {pressed}"),
-                Input::Wheel { dx, dy, .. } => format!("wheel {dx} {dy}"),
+                // Adding zero turns -0 into 0.
+                Input::Wheel { dx, dy, .. } => format!("wheel {} {}", dx + 0.0, dy + 0.0),
                 Input::Locks { .. } => "locks".into(),
             });
         });
@@ -722,6 +842,26 @@ mod tests {
                 "wheel 1 0"
             ]
         );
+    }
+
+    #[test]
+    fn a_mouse_that_can_type_still_follows_niris_mouse_settings() {
+        let events = [raw(EV_KEY, BTN_RIGHT, 1), raw(EV_REL, REL_WHEEL, -1)];
+        let run_with = |mouse| {
+            let mut decoder = Decoder { mouse, ..decoder() };
+            run(&mut decoder, &events, Bits::default())
+        };
+        let swapped = MouseSettings {
+            left_handed: true,
+            natural_scroll: true,
+            ..MouseSettings::default()
+        };
+        assert_eq!(run_with(swapped), ["Left true", "wheel 0 -1"]);
+        let off = MouseSettings {
+            off: true,
+            ..MouseSettings::default()
+        };
+        assert!(run_with(off).is_empty());
     }
 
     #[test]
@@ -821,6 +961,8 @@ mod tests {
     fn plugged(keyboards: Vec<Device>) -> Devices {
         let mut devices = Devices {
             directory: PathBuf::new(),
+            scope: Scope::default(),
+            pointers: None,
             notices: None,
             open: HashMap::new(),
             opened: 0,
@@ -919,7 +1061,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("event0"), b"not a device").unwrap();
         let mut batch = Batch::default();
-        let mut devices = Devices::open(directory.path(), std::iter::empty(), &mut batch);
+        let mut devices = Devices::open(directory.path(), None, std::iter::empty(), &mut batch);
         assert!(devices.warning().unwrap().contains("no clicks"));
         std::fs::write(directory.path().join("event1"), b"").unwrap();
         assert!(devices.wait(-1, Some(Duration::from_secs(5)), &mut batch));
@@ -937,7 +1079,12 @@ mod tests {
         if File::open(&node).is_ok() {
             return;
         }
-        let devices = Devices::open(directory.path(), std::iter::empty(), &mut Batch::default());
+        let devices = Devices::open(
+            directory.path(),
+            None,
+            std::iter::empty(),
+            &mut Batch::default(),
+        );
         assert!(devices.warning().unwrap().contains("\"input\" group"));
     }
 }
