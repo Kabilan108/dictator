@@ -1303,7 +1303,11 @@ fn live_session() {
     println!("ready");
     let feed = collector.feed();
     let (mut moves, mut items) = (0, 0);
+    let stop = std::env::var_os("CAPTURE_INPUT_STOP").map(PathBuf::from);
     for _ in 0..seconds * 20 {
+        if stop.as_ref().is_some_and(|stop| stop.exists()) {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
         for live in feed.drain() {
             match live {
@@ -1333,5 +1337,14 @@ fn live_session() {
     let expected = std::env::var("CAPTURE_INPUT_EXPECT").unwrap_or_default();
     let expected: Vec<&str> = expected.split_terminator('|').collect();
     println!("keys {} as expected {}", keys.len(), keys == expected);
+    let mut times = collected.events.iter().filter_map(|event| match event {
+        Event::Keys { t, .. } => Some(t),
+        _ => None,
+    });
+    println!(
+        "last key at {:?} of {}",
+        times.next_back(),
+        (monotonic_ns() - started) / MS
+    );
     println!("finished");
 }
