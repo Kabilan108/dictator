@@ -33,7 +33,7 @@ pub(super) struct Movie {
     /// Encoded but not in the file, so that a stop or pause that comes a little
     /// late can still take them back. The last waits for the next picture,
     /// which decides how long it is shown.
-    held: VecDeque<Packet>,
+    held: VecDeque<(Packet, Timing)>,
     /// Everything since the last key frame in the file, from which the last
     /// picture can be had again.
     group: VecDeque<Packet>,
@@ -42,10 +42,14 @@ pub(super) struct Movie {
     rest: Option<Frame>,
     /// When the pictures inside the encoder are to be shown, unless they were
     /// taken back.
-    encoding: VecDeque<Option<i64>>,
+    encoding: VecDeque<Option<Timing>>,
     /// The encoder's own clock, which only ever goes forward.
     encoder_pts: i64,
     last_pts: Option<i64>,
+    /// When the first picture was on screen.
+    first_own: Option<i64>,
+    /// The same for the last one in the file.
+    written_own: i64,
     /// Up to when pictures are in the file.
     written_pts: i64,
     audio: Vec<AudioTrack>,
@@ -53,6 +57,18 @@ pub(super) struct Movie {
     /// The encoder remembers every GPU picture it was given until it closes, so
     /// these go last.
     kept: Vec<Arc<GpuPicture>>,
+}
+
+/// When a picture is shown, and where it comes from. Times are on the movie's
+/// video clock.
+#[derive(Clone, Copy, Debug)]
+struct Timing {
+    pts: i64,
+    /// When it was on screen. It is shown at another time if it begins the
+    /// movie or came after a later one, and a repeat has its picture's.
+    own: i64,
+    /// Not from the screen, but shown to go on with the last one.
+    is_repeat: bool,
 }
 
 impl Movie {
@@ -89,6 +105,8 @@ impl Movie {
             encoding: VecDeque::new(),
             encoder_pts: 0,
             last_pts: None,
+            first_own: None,
+            written_own: 0,
             written_pts: 0,
             audio,
             pictures: 0,
@@ -110,38 +128,67 @@ impl Movie {
         self.video.on_gpu
     }
 
-    /// Shows `picture` from `at_ns` of capture time until the next one.
-    pub fn show(&mut self, picture: &Frame, at_ns: u64) -> Result<()> {
-        self.hold_last(at_ns)?;
-        self.show_at(picture, to_pts(at_ns))
+    /// Shows `picture`, which was on screen at `own_ns` of capture time, from
+    /// then until the next one. The first begins the movie.
+    pub fn show(&mut self, picture: &Frame, own_ns: u64) -> Result<()> {
+        let own = to_pts(own_ns);
+        // Repeats are made up as time goes by, so one can be ahead of a picture
+        // that took long to get here.
+        self.take_back_if(|timing| timing.is_repeat && timing.pts >= own);
+        let pts = if self.pictures == 0 { 0 } else { own };
+        self.hold_until(pts)?;
+        if self.pictures == 0 {
+            self.first_own = Some(own);
+        }
+        self.show_at(
+            picture,
+            Timing {
+                pts,
+                own,
+                is_repeat: false,
+            },
+        )
     }
 
-    fn show_at(&mut self, picture: &Frame, mut pts: i64) -> Result<()> {
+    /// Shows the last picture again from `at_ns`.
+    pub fn repeat(&mut self, picture: &Frame, own_ns: u64, at_ns: u64) -> Result<()> {
+        self.hold_until(to_pts(at_ns))?;
+        self.show_at(
+            picture,
+            Timing {
+                pts: to_pts(at_ns),
+                own: to_pts(own_ns),
+                is_repeat: true,
+            },
+        )
+    }
+
+    fn show_at(&mut self, picture: &Frame, mut timing: Timing) -> Result<()> {
         if let Some(last) = self.last_pts {
             // One right after a pause can map to the same moment, and after a
             // pause that came too late to take pictures back, to before them.
-            pts = pts.max(last + 1);
-            self.encoder_pts += pts - last;
+            timing.pts = timing.pts.max(last + 1);
+            self.encoder_pts += timing.pts - last;
         }
-        self.last_pts = Some(pts);
+        self.last_pts = Some(timing.pts);
         self.pictures += 1;
-        self.encoding.push_back(Some(pts));
+        self.encoding.push_back(Some(timing));
         self.video.encode(picture, self.encoder_pts)?;
         self.drain_video()
     }
 
     fn drain_video(&mut self) -> Result<()> {
         while let Some(mut packet) = self.video.receive()? {
-            let Some(pts) = self.encoding.pop_front().flatten() else {
+            let Some(timing) = self.encoding.pop_front().flatten() else {
                 continue;
             };
-            packet.set_pts(pts);
-            if let Some(last) = self.held.back_mut() {
-                last.set_duration(pts - last.pts());
+            packet.set_pts(timing.pts);
+            if let Some((last, _)) = self.held.back_mut() {
+                last.set_duration(timing.pts - last.pts());
             }
             self.rest = None;
             self.group.push_back(packet.share()?);
-            self.held.push_back(packet);
+            self.held.push_back((packet, timing));
         }
         Ok(())
     }
@@ -150,14 +197,18 @@ impl Movie {
     /// file.
     pub fn release(&mut self, before_ns: u64) -> Result<()> {
         let before = to_pts(before_ns);
-        while self.held.get(1).is_some_and(|next| next.pts() <= before) {
+        while self
+            .held
+            .get(1)
+            .is_some_and(|(next, _)| next.pts() <= before)
+        {
             self.write_next()?;
         }
         Ok(())
     }
 
     fn write_next(&mut self) -> Result<()> {
-        if let Some(packet) = self.held.pop_front() {
+        if let Some((packet, timing)) = self.held.pop_front() {
             if packet.is_key() {
                 while self
                     .group
@@ -167,6 +218,7 @@ impl Movie {
                     self.group.pop_front();
                 }
             }
+            self.written_own = timing.own;
             self.written_pts = packet.pts() + packet.duration();
             // Nothing can go before the end of what is in the file.
             self.last_pts = self.last_pts.max(Some(self.written_pts - 1));
@@ -175,41 +227,68 @@ impl Movie {
         Ok(())
     }
 
-    /// Drops the pictures from `end_ns` on that are not in the file yet.
-    /// Another picture can follow.
+    /// Drops the pictures that are shown or were on screen from `end_ns` on and
+    /// are not in the file yet. Another picture can follow.
     pub fn take_back(&mut self, end_ns: u64) {
         let end = to_pts(end_ns);
+        self.take_back_if(|timing| timing.pts >= end || timing.own >= end);
+    }
+
+    /// Drops the last pictures for as long as `goes` says so.
+    fn take_back_if(&mut self, goes: impl Fn(&Timing) -> bool) {
         let mut taken = 0;
-        for pts in &mut self.encoding {
-            taken += u64::from(pts.take_if(|pts| *pts >= end).is_some());
+        for timing in self.encoding.iter_mut().rev() {
+            if timing.as_ref().is_some_and(|timing| !goes(timing)) {
+                break;
+            }
+            taken += u64::from(timing.take().is_some());
         }
-        while self.held.back().is_some_and(|last| last.pts() >= end) {
-            self.held.pop_back();
-            self.group.pop_back();
-            taken += 1;
+        if self.encoding.iter().all(Option::is_none) {
+            while self.held.back().is_some_and(|(_, timing)| goes(timing)) {
+                self.held.pop_back();
+                self.group.pop_back();
+                taken += 1;
+            }
         }
-        if taken > 0 {
-            self.pictures -= taken;
-            // What comes next cannot build on a picture that is gone.
-            self.video.restart();
+        if taken == 0 {
+            return;
         }
+        self.pictures -= taken;
+        // What comes next cannot build on a picture that is gone.
+        self.video.restart();
         // The next picture follows the last one left; what is in the file
         // stays, and nothing can go before its end.
-        let left = self.encoding.iter().rev().find_map(|pts| *pts);
-        let left = left.or(self.held.back().map(Packet::pts));
-        self.last_pts = Some(left.unwrap_or(self.written_pts - 1));
+        let left = self.encoding.iter().rev().find_map(|timing| *timing);
+        let left = left.or(self.held.back().map(|(_, timing)| *timing));
+        self.last_pts = Some(left.map_or(self.written_pts - 1, |timing| timing.pts));
+    }
+
+    /// Has a picture that was on screen before `end_ns`.
+    pub fn has_any_before(&self, end_ns: u64) -> bool {
+        self.pictures > 0 && self.first_own.is_some_and(|own| own < to_pts(end_ns))
     }
 
     /// Goes on showing the last picture there is up to `end_ns`.
     pub fn hold_last(&mut self, end_ns: u64) -> Result<()> {
+        self.hold_until(to_pts(end_ns))
+    }
+
+    fn hold_until(&mut self, end: i64) -> Result<()> {
         // While the last picture is not in the file, its end is still open.
         let is_written = self.held.is_empty() && !self.group.is_empty();
-        if is_written && self.written_pts < to_pts(end_ns) {
+        if is_written && self.written_pts < end {
             let picture = match self.rest.take() {
                 Some(picture) => picture,
                 None => self.video.decode_last(self.group.iter())?,
             };
-            self.show_at(&picture, self.written_pts)?;
+            self.show_at(
+                &picture,
+                Timing {
+                    pts: self.written_pts,
+                    own: self.written_own,
+                    is_repeat: true,
+                },
+            )?;
         }
         Ok(())
     }
@@ -245,7 +324,7 @@ impl Movie {
     /// Writes the pictures from before `end_ns`, the last shown up to there.
     fn release_held(&mut self, end_ns: u64) -> Result<()> {
         self.take_back(end_ns);
-        if let Some(last) = self.held.back_mut() {
+        if let Some((last, _)) = self.held.back_mut() {
             last.set_duration((to_pts(end_ns) - last.pts()).max(1));
         }
         while !self.held.is_empty() {
