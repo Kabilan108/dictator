@@ -51,6 +51,7 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 struct Shared {
     queue: VecDeque<Live>,
+    news: bool,
     waker: Option<Waker>,
 }
 
@@ -65,7 +66,8 @@ impl LiveFeed {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Called from an input thread after every message; it must not block.
+    /// Called from an input thread after new messages, with no lock held. It
+    /// should be quick: input waits for it.
     pub fn set_waker(&self, waker: Waker) {
         self.lock().waker = Some(waker);
     }
@@ -75,22 +77,29 @@ impl LiveFeed {
     }
 
     /// Unread positions collapse into the newest, and so do unread versions of
-    /// one key item, without moving past a button or draw key message.
+    /// one key item, without moving past a button or draw key message. `wake`
+    /// has to follow once the caller holds no lock.
     pub(super) fn push(&self, live: Live) {
+        let mut shared = self.lock();
+        let replaces = match (shared.queue.back(), &live) {
+            (Some(Live::Pointer(_)), Live::Pointer(_)) => true,
+            (Some(Live::Keys(old)), Live::Keys(new)) => old.id == new.id,
+            _ => false,
+        };
+        if replaces {
+            shared.queue.pop_back();
+        } else if shared.queue.len() >= CAPACITY {
+            shared.queue.pop_front();
+        }
+        shared.queue.push_back(live);
+        shared.news = true;
+    }
+
+    pub(super) fn wake(&self) {
         let waker = {
             let mut shared = self.lock();
-            let replaces = match (shared.queue.back(), &live) {
-                (Some(Live::Pointer(_)), Live::Pointer(_)) => true,
-                (Some(Live::Keys(old)), Live::Keys(new)) => old.id == new.id,
-                _ => false,
-            };
-            if replaces {
-                shared.queue.pop_back();
-            } else if shared.queue.len() >= CAPACITY {
-                shared.queue.pop_front();
-            }
-            shared.queue.push_back(live);
-            shared.waker.clone()
+            let news = std::mem::take(&mut shared.news);
+            shared.waker.clone().filter(|_| news)
         };
         if let Some(waker) = waker {
             waker();

@@ -11,6 +11,7 @@ mod keys;
 mod live;
 mod niri;
 mod pointer;
+mod settings;
 mod space;
 
 pub use collector::{Collected, Collector, Options};

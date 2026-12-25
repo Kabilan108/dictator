@@ -116,6 +116,8 @@ pub(super) struct Layouts {
 pub(super) enum Change {
     Windows,
     Layouts,
+    /// niri took a new config.
+    Config,
     Nothing,
 }
 
@@ -376,6 +378,11 @@ impl Desktop {
             "KeyboardLayoutSwitched" => {
                 self.layouts.current_idx = take(&mut body, "idx")?;
                 return Some(Change::Layouts);
+            }
+            // After a failed load niri keeps what it had.
+            "ConfigLoaded" => {
+                let failed: bool = take(&mut body, "failed")?;
+                return (!failed).then_some(Change::Config);
             }
             _ => return None,
         }

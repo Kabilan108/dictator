@@ -1,5 +1,6 @@
 use serde_json::json;
 
+use super::super::keys::tests::confirmed;
 use super::super::niri::tests::{fake_niri, window};
 use super::*;
 use crate::capture::model::{Button, Rect, TargetMode};
@@ -43,18 +44,32 @@ impl Bench {
         let feed = core.feed.clone();
         let core = Arc::new(Mutex::new(core));
         Self {
-            reader: KeyReader::new(Arc::default(), Arc::clone(&core)),
+            reader: KeyReader {
+                tracker: confirmed("us", ""),
+                ..KeyReader::new(Arc::default(), Arc::clone(&core))
+            },
             core,
             feed,
         }
     }
 
     fn key(&mut self, code: u16, motion: Motion, ms: u64) {
-        self.reader.input(&Input::Key {
+        self.key_at(code, motion, ms * MS);
+    }
+
+    fn key_at(&mut self, code: u16, motion: Motion, at_ns: u64) {
+        self.send(Input::Key(KeyInput {
+            device: 1,
             code,
             motion,
-            at_ns: ms * MS,
-        });
+            at_ns,
+        }));
+    }
+
+    fn send(&mut self, input: Input) {
+        let mut batch = Batch::default();
+        batch.push(input);
+        self.reader.take(&mut batch);
     }
 
     fn tap(&mut self, code: u16, ms: u64) {
@@ -64,7 +79,7 @@ impl Bench {
 
     fn click(&mut self, ms: u64) {
         for (pressed, at) in [(true, ms), (false, ms + 5)] {
-            self.reader.input(&Input::Button {
+            self.send(Input::Button {
                 button: Button::Left,
                 pressed,
                 at_ns: at * MS,
@@ -94,24 +109,13 @@ fn key_texts(collected: &Collected) -> Vec<String> {
 fn a_password_typed_in_a_pause_is_never_kept() {
     let mut bench = Bench::new(KeyDisplay::All);
     bench.tap(C, 10);
-    bench.act(|core| {
-        core.paused = true;
-        core.settle_down();
-    });
+    bench.act(|core| core.pause(15 * MS));
     for code in 16..=25 {
         bench.tap(code, 20);
     }
-    bench.act(|core| core.paused = false);
+    bench.act(|core| core.resume(30 * MS));
     bench.tap(C, 40);
-    let live: Vec<String> = bench
-        .feed
-        .drain()
-        .into_iter()
-        .filter_map(|live| match live {
-            Live::Keys(item) => Some(item.text),
-            _ => None,
-        })
-        .collect();
+    let live = live_keys(&bench.feed);
     assert!(live.iter().all(|text| text == "c"), "{}", live.len());
     // The clock knows of no pause here: nothing was there to be dropped.
     assert_eq!(key_texts(&bench.finish(&CaptureClock::new(0))), ["c", "c"]);
@@ -137,7 +141,7 @@ fn the_draw_key_reports_once_each_way_in_every_mode() {
     let mut bench = Bench::new(KeyDisplay::Off);
     bench.key(RIGHT_CTRL, Motion::Press, 10);
     bench.key(RIGHT_CTRL, Motion::Repeat, 300);
-    bench.act(|core| core.drawing = true);
+    bench.act(|core| core.set_drawing(true, 400 * MS));
     bench.key(RIGHT_CTRL, Motion::Release, 900);
     bench.key(RIGHT_CTRL, Motion::Release, 901);
     let expected = [(true, 10), (false, 900)].map(|(pressed, ms)| Live::DrawKey {
@@ -153,14 +157,11 @@ fn drawing_is_not_a_drag_and_its_number_keys_are_not_shortcuts() {
     bench.act(|core| core.pointer_moved(Some((350, 250)), 0));
     bench.click(10);
     bench.key(RIGHT_CTRL, Motion::Press, 100);
-    bench.act(|core| {
-        core.drawing = true;
-        core.settle_down();
-    });
+    bench.act(|core| core.set_drawing(true, 350 * MS));
     bench.click(400);
     bench.tap(2, 450);
     bench.key(RIGHT_CTRL, Motion::Release, 500);
-    bench.act(|core| core.drawing = false);
+    bench.act(|core| core.set_drawing(false, 510 * MS));
     bench.tap(ENTER, 600);
     let collected = bench.finish(&CaptureClock::new(0));
     assert_eq!(
@@ -249,6 +250,163 @@ fn snapshots_hold_only_what_the_recorded_output_shows() {
     assert_eq!(seen, [(1, 0.0, 0.3)]);
 }
 
+fn collector(bench: &Bench) -> Collector {
+    Collector {
+        core: Arc::clone(&bench.core),
+        feed: bench.feed.clone(),
+        warnings: Vec::new(),
+        threads: Threads::default(),
+    }
+}
+
+fn live_keys(feed: &LiveFeed) -> Vec<String> {
+    let live = feed.drain().into_iter();
+    live.filter_map(|live| match live {
+        Live::Keys(item) => Some(item.text),
+        _ => None,
+    })
+    .collect()
+}
+
+#[test]
+fn a_key_from_a_pause_is_refused_even_when_read_after_it() {
+    let mut bench = Bench::new(KeyDisplay::All);
+    let collector = collector(&bench);
+    let before = monotonic_ns();
+    collector.pause();
+    let during = monotonic_ns();
+    collector.resume();
+    bench.key_at(C, Motion::Press, during);
+    assert!(live_keys(&bench.feed).is_empty());
+    bench.key_at(C, Motion::Press, before);
+    assert_eq!(live_keys(&bench.feed), ["c"]);
+}
+
+#[test]
+fn input_read_after_stop_is_refused() {
+    let mut bench = Bench::new(KeyDisplay::All);
+    bench.act(|core| {
+        core.pointer_moved(Some((200, 200)), 5 * MS);
+        core.ended_ns = Some(50 * MS);
+    });
+    bench.tap(C, 40);
+    bench.tap(C, 50);
+    bench.click(60);
+    bench.act(|core| core.pointer_moved(Some((400, 400)), 500 * MS));
+    let collected = bench.finish(&CaptureClock::new(0));
+    assert_eq!(key_texts(&collected), ["c"]);
+    assert_eq!((collected.events.len(), collected.cursor.len()), (1, 1));
+}
+
+fn focused_window(id: u64) -> Desktop {
+    let mut desktop = Desktop::default();
+    let mut window = window(id, 1, None, Some((0.0, 0.0)), (500, 500), 0.0);
+    window["is_focused"] = json!(true);
+    desktop.load_two_outputs(vec![window]);
+    desktop
+}
+
+#[test]
+fn what_happened_in_a_pause_that_never_ended_stays_out() {
+    let bench = Bench::new(KeyDisplay::Shortcuts);
+    let collector = collector(&bench);
+    let mut clock = CaptureClock::new(monotonic_ns());
+    clock.pause(monotonic_ns());
+    // Between the clock's pause and the collector's own.
+    bench.act(|core| core.windows_changed(&focused_window(6), monotonic_ns()));
+    collector.pause();
+    bench.act(|core| {
+        core.windows_changed(&focused_window(7), monotonic_ns());
+        core.pointer_moved(Some((200, 200)), monotonic_ns());
+    });
+    let collected = collector.stop(&clock);
+    assert_eq!(collected.windows.len(), 0);
+    assert_eq!(collected.events.len(), 0);
+    assert_eq!(collected.cursor.len(), 0);
+}
+
+#[test]
+fn resuming_takes_stock_of_the_windows_and_the_pointer() {
+    let bench = Bench::new(KeyDisplay::Shortcuts);
+    let mut clock = CaptureClock::new(0);
+    bench.act(|core| {
+        core.windows_changed(&focused_window(1), 10 * MS);
+        core.pause(100 * MS);
+        core.windows_changed(&focused_window(2), 200 * MS);
+        core.windows_changed(&focused_window(3), 300 * MS);
+        core.pointer_moved(Some((350, 250)), 400 * MS);
+        core.resume(500 * MS);
+    });
+    clock.pause(100 * MS);
+    clock.resume(500 * MS);
+    let collected = bench.finish(&clock);
+    let windows: Vec<_> = collected
+        .windows
+        .iter()
+        .map(|snapshot| (snapshot.t, snapshot.windows[0].id))
+        .collect();
+    assert_eq!(windows, [(10, 1), (100, 3)]);
+    let apps: Vec<_> = collected.events.iter().map(Event::time).collect();
+    assert_eq!(apps, [10, 100]);
+    assert_eq!(collected.cursor[0].t, 100);
+}
+
+#[test]
+fn a_pause_lets_go_of_the_draw_key_and_hears_nothing_of_it() {
+    let mut bench = Bench::new(KeyDisplay::Off);
+    bench.key(RIGHT_CTRL, Motion::Press, 10);
+    bench.act(|core| core.pause(20 * MS));
+    bench.key(RIGHT_CTRL, Motion::Release, 30);
+    bench.key(RIGHT_CTRL, Motion::Press, 40);
+    bench.act(|core| core.resume(50 * MS));
+    bench.key(RIGHT_CTRL, Motion::Release, 60);
+    let expected = [(true, 10), (false, 20)].map(|(pressed, ms)| Live::DrawKey {
+        pressed,
+        at_ns: ms * MS,
+    });
+    assert_eq!(bench.feed.drain(), expected);
+}
+
+#[test]
+fn the_waker_never_runs_under_the_core_lock() {
+    let mut bench = Bench::new(KeyDisplay::Shortcuts);
+    let core = Arc::clone(&bench.core);
+    let free = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&free);
+    bench.feed.set_waker(Arc::new(move || {
+        lock(&seen).push(core.try_lock().is_ok());
+    }));
+    bench.tap(ENTER, 10);
+    let free = lock(&free);
+    assert!(
+        !free.is_empty() && free.iter().all(|free| *free),
+        "{free:?}"
+    );
+}
+
+#[test]
+fn a_silent_compositor_delays_neither_start_nor_stop_for_long() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wayland");
+    let _silent = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let stream = UnixStream::connect(&path).unwrap();
+    let devices = directory.path().join("none");
+    let (done, is_done) = mpsc::channel();
+    std::thread::spawn(move || {
+        let places = Places {
+            niri: None,
+            wayland: Some(stream),
+            devices,
+            layout: Box::new(|| None),
+        };
+        let collector = Collector::start_in(Options::default(), places);
+        let warned = collector.warnings().iter().any(|w| w.contains("too long"));
+        collector.stop(&CaptureClock::new(0));
+        done.send(warned).unwrap();
+    });
+    assert_eq!(is_done.recv_timeout(Duration::from_secs(8)), Ok(true));
+}
+
 #[test]
 fn a_recording_without_input_devices_or_wayland_still_collects_windows() {
     let mut focused = window(1, 1, Some((1, 1)), Some((0.0, 0.0)), (350, 500), 0.0);
@@ -268,9 +426,10 @@ fn a_recording_without_input_devices_or_wayland_still_collects_windows() {
         niri: Some(socket),
         wayland: None,
         devices: directory.path().join("no-devices"),
+        layout: Box::new(|| None),
     };
     let collector = Collector::start_in(options, places);
-    assert_eq!(collector.warnings().len(), 2, "{:?}", collector.warnings());
+    assert_eq!(collector.warnings().len(), 3, "{:?}", collector.warnings());
     let collected = collector.stop(&CaptureClock::new(monotonic_ns()));
     assert_eq!(collected.windows.len(), 1);
     let windows = &collected.windows[0].windows;
@@ -282,8 +441,9 @@ fn a_recording_without_input_devices_or_wayland_still_collects_windows() {
     ));
 }
 
-/// Runs against the session it is started in, and prints what it saw. For a
-/// throwaway compositor only: it reads every keyboard and mouse.
+/// Runs against the session it is started in. For a throwaway compositor
+/// only: it reads every keyboard and mouse. It prints ids, geometry and
+/// counts; which keys it saw it only compares with what was expected.
 #[test]
 #[ignore = "needs a throwaway niri session with input devices"]
 fn live_session() {
@@ -293,7 +453,9 @@ fn live_session() {
         .unwrap_or(10);
     let desktop = Desktop::read().expect("a niri session");
     let output = desktop.focused_output().expect("a focused output").clone();
-    println!("desktop {:?}", desktop.windows());
+    for window in desktop.windows() {
+        println!("window {} {:?}", window.id, window.frame);
+    }
     let started = monotonic_ns();
     let collector = Collector::start(Options {
         target: Target {
@@ -312,22 +474,34 @@ fn live_session() {
     println!("warnings {:?}", collector.warnings());
     println!("ready");
     let feed = collector.feed();
-    let mut moves = 0;
+    let (mut moves, mut items) = (0, 0);
     for _ in 0..seconds * 20 {
         std::thread::sleep(Duration::from_millis(50));
         for live in feed.drain() {
             match live {
                 Live::Pointer(Some(_)) => moves += 1,
-                Live::Keys(item) => println!("live keys {:?}", item.label()),
+                Live::Keys(_) => items += 1,
                 other => println!("live {other:?}"),
             }
         }
     }
     let collected = collector.stop(&CaptureClock::new(started));
-    println!("live moves {moves}");
-    let json = |value| serde_json::to_string(&value).expect("plain data");
-    println!("events {}", json(json!(collected.events)));
-    println!("cursor {}", json(json!(collected.cursor)));
-    println!("windows {}", json(json!(collected.windows)));
+    println!("moves {moves} key items {items}");
+    println!("cursor samples {}", collected.cursor.len());
+    for snapshot in &collected.windows {
+        let ids: Vec<_> = snapshot.windows.iter().map(|w| (w.id, w.focused)).collect();
+        println!("windows at {} {ids:?}", snapshot.t);
+    }
+    for event in &collected.events {
+        match event {
+            Event::AppChange { t, .. } => println!("focus at {t}"),
+            Event::Keys { .. } => {}
+            pointer => println!("event {pointer:?}"),
+        }
+    }
+    let keys = key_texts(&collected);
+    let expected = std::env::var("CAPTURE_INPUT_EXPECT").unwrap_or_default();
+    let expected: Vec<&str> = expected.split_terminator('|').collect();
+    println!("keys {} as expected {}", keys.len(), keys == expected);
     println!("finished");
 }
