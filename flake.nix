@@ -90,7 +90,7 @@
           };
 
           guiArgs = coreArgs // {
-            cargoExtraArgs = "--locked --features gui";
+            cargoExtraArgs = "--locked --features gui,capture";
             buildInputs =
               coreArgs.buildInputs
               ++ (with pkgs; [
@@ -191,10 +191,20 @@
                   } \
                   --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
                 wrapProgram $out/bin/dictator-osd --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
+                # A suffix, so a session's own wl-copy or xdg-open is used first.
+                wrapProgram $out/bin/dictator-capture \
+                  --suffix PATH : ${
+                    lib.makeBinPath [
+                      pkgs.pulseaudio
+                      pkgs.wl-clipboard
+                      pkgs.xdg-utils
+                    ]
+                  } \
+                  --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
               '';
 
               meta = meta // {
-                description = "Dictator desktop application";
+                description = "Dictator desktop application, overlay and screen capture";
                 mainProgram = "dictator-gui";
               };
             }

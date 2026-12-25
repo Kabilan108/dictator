@@ -1,1 +1,267 @@
-//! The capture process: state machine, socket and jobs.
+//! The capture process: what is being recorded, who may ask for what, and
+//! what happens to the result.
+//!
+//! - [`machine`]: every phase and command, with no I/O
+//! - [`ports`]: what the other capture parts must provide
+//! - `engine`: the thread that carries out the machine's decisions
+//! - [`ui`]: the channel to the overlay and picker on the main thread
+//! - `socket`, [`client`], [`cli`]: how everyone else talks to it
+//! - [`journal`]: what survives a crash
+//! - [`jobs`]: exports and the publish and meeting commands
+
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+use self::engine::{Engine, Msg};
+use self::journal::Journals;
+use self::machine::Run;
+use self::ports::Parts;
+use self::socket::{Bound, Hub};
+use super::config::Sources;
+use super::model::Stroke;
+use super::protocol::{Command, default_socket_path};
+use crate::ipc::unix_socket::ensure_private_socket_parent;
+
+pub mod cli;
+pub mod client;
+pub mod desktop;
+mod engine;
+pub mod jobs;
+pub mod journal;
+pub mod machine;
+pub mod naming;
+pub mod ports;
+mod socket;
+pub mod ui;
+
+#[cfg(test)]
+mod fakes;
+#[cfg(test)]
+mod tests;
+
+/// Where the service keeps and finds things.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub socket: PathBuf,
+    pub sources: Sources,
+    /// Holds a folder for every recording whose result is not safe yet.
+    pub journals: PathBuf,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            socket: default_socket_path(),
+            sources: Sources::default(),
+            journals: crate::utils::STATE_DIR.join("capture"),
+        }
+    }
+}
+
+/// How the overlay, the input collector and the main thread reach the
+/// service. Cheap to clone; every call returns at once.
+#[derive(Clone)]
+pub struct ServiceHandle {
+    engine: Sender<Msg>,
+    /// The recording it was made for, so one that ended cannot disturb the
+    /// next.
+    run: Run,
+}
+
+impl ServiceHandle {
+    fn for_run(engine: Sender<Msg>, run: Run) -> Self {
+        Self { engine, run }
+    }
+
+    /// A command as from the socket. A refusal is only logged; the state
+    /// says what can be asked for.
+    pub fn send(&self, command: Command) {
+        let answer = Box::new(|result: Result<(), String>| {
+            if let Err(refusal) = result {
+                warn!("a capture command was refused: {refusal}");
+            }
+        });
+        let _ = self.engine.send(Msg::Command(command, answer));
+    }
+
+    /// The draw key or the overlay turned the pen on or off.
+    pub fn set_drawing(&self, on: bool) {
+        let _ = self.engine.send(Msg::Drawing(self.run, on));
+    }
+
+    /// Every stroke of the recording so far, sent whenever one is finished,
+    /// undone or cleared. Only read if the overlay does not live to answer
+    /// `finish`, and saved in case the process does not either.
+    pub fn strokes(&self, strokes: Vec<Stroke>) {
+        let _ = self.engine.send(Msg::Strokes(self.run, strokes));
+    }
+
+    /// Finishes the movie under way and ends the service.
+    pub fn shut_down(&self) {
+        let _ = self.engine.send(Msg::ShutDown);
+    }
+}
+
+/// A running service. It works on its own threads, so the caller's thread is
+/// free for the UI.
+pub struct Service {
+    handle: ServiceHandle,
+    engine: Option<JoinHandle<()>>,
+    server: Option<tokio::task::JoinHandle<()>>,
+    closing: CancellationToken,
+    runtime: Option<tokio::runtime::Runtime>,
+    // Dropped in this order: the socket goes before the next service may
+    // start.
+    _socket: Bound,
+    _lock: File,
+}
+
+impl Service {
+    /// Starts serving. Fails when another service already does. `on_exit`
+    /// runs when the service has finished its work, whoever ended it.
+    pub fn start(
+        parts: Parts,
+        options: Options,
+        on_exit: impl FnOnce() + Send + 'static,
+    ) -> Result<Self> {
+        if options.socket == default_socket_path() {
+            ensure_private_socket_parent(&options.socket)?;
+        }
+        let lock = only_instance(&options.socket)?;
+        let mut socket = Bound::new(&options.socket)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("capture-socket")
+            .enable_all()
+            .build()
+            .context("failed to start the capture runtime")?;
+
+        let (tx, rx) = channel();
+        let hub = Arc::new(Hub::default());
+        let engine = Engine::new(
+            parts,
+            options.sources,
+            Journals::new(options.journals),
+            tx.clone(),
+            Box::new({
+                let hub = Arc::clone(&hub);
+                move |state| hub.publish(state)
+            }),
+        );
+        let closing = CancellationToken::new();
+        let server = {
+            let _runtime = runtime.enter();
+            let listener = socket.listen()?;
+            runtime.spawn(socket::serve(listener, hub, tx.clone(), closing.clone()))
+        };
+        let engine = std::thread::Builder::new()
+            .name("capture-engine".to_string())
+            .spawn(move || {
+                // The UI must leave its main loop even if this thread fails.
+                let ended = catch_unwind(AssertUnwindSafe(|| engine.run(&rx)));
+                on_exit();
+                if let Err(panic) = ended {
+                    resume_unwind(panic);
+                }
+            })
+            .context("failed to start the capture engine")?;
+        Ok(Self {
+            handle: ServiceHandle::for_run(tx, 0),
+            engine: Some(engine),
+            server: Some(server),
+            closing,
+            runtime: Some(runtime),
+            _socket: socket,
+            _lock: lock,
+        })
+    }
+
+    pub fn handle(&self) -> ServiceHandle {
+        self.handle.clone()
+    }
+
+    /// Shuts down on SIGTERM and SIGINT, which is how systemd and a terminal
+    /// end it.
+    pub fn stop_on_signals(&self) -> Result<()> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let runtime = self
+            .runtime
+            .as_ref()
+            .context("the capture service has ended")?;
+        let _runtime = runtime.enter();
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let handle = self.handle();
+        runtime.spawn(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            handle.shut_down();
+        });
+        Ok(())
+    }
+
+    /// Waits for the service to end, which something else must ask for.
+    pub fn wait(mut self) -> Result<()> {
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<()> {
+        let ended = self.engine.take().map(JoinHandle::join);
+        self.closing.cancel();
+        if let Some(runtime) = self.runtime.take() {
+            if let Some(server) = self.server.take() {
+                let _ = runtime.block_on(server);
+            }
+            runtime.shutdown_timeout(Duration::from_millis(200));
+        }
+        match ended {
+            Some(Err(_)) => Err(anyhow!("the capture engine failed")),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if self.engine.is_some() {
+            self.handle.shut_down();
+            let _ = self.join();
+        }
+    }
+}
+
+/// Held for as long as the service runs, so there is one recorder per
+/// session however many processes try. The kernel releases it after a crash.
+fn only_instance(socket: &Path) -> Result<File> {
+    let path = socket.with_extension("lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    // SAFETY: `file` is an open descriptor for the length of the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(file);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        bail!("another dictator-capture is already running");
+    }
+    Err(error).with_context(|| format!("failed to lock {}", path.display()))
+}
