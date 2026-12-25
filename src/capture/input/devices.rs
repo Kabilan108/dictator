@@ -267,7 +267,7 @@ impl Device {
                 Err(error) => break error.kind() == io::ErrorKind::WouldBlock,
             };
             let fd = self.file.as_raw_fd();
-            for bytes in buffer[..length].chunks_exact(SIZE) {
+            for bytes in buffer[..length].as_chunks::<SIZE>().0 {
                 // SAFETY: `bytes` holds one whole input_event, a plain C
                 // struct for which every bit pattern is valid.
                 let raw = unsafe { bytes.as_ptr().cast::<libc::input_event>().read_unaligned() };
@@ -427,8 +427,7 @@ impl Devices {
             let mut rest = &buffer[..length];
             while rest.len() >= size_of::<libc::inotify_event>() {
                 // SAFETY: the kernel writes whole inotify_event records.
-                let event =
-                    unsafe { rest.as_ptr().cast::<libc::inotify_event>().read_unaligned() };
+                let event = unsafe { rest.as_ptr().cast::<libc::inotify_event>().read_unaligned() };
                 let (record, tail) =
                     rest.split_at(size_of::<libc::inotify_event>() + event.len as usize);
                 let name = &record[size_of::<libc::inotify_event>()..];

@@ -123,7 +123,8 @@ fn shortcuts_hide_typing_on_every_layout_and_level() {
         board.tracker.set_locks(true, true);
         board.assert_typing_is_hidden();
         board.tracker.set_locks(false, false);
-        if layouts != "us" && layouts != "us,ru" && layouts != "ru" {
+        let right_alt_is_alt = ["us", "ru", "us,ru", "jp"].contains(&layouts);
+        if !right_alt_is_alt {
             board.send(altgr, Press);
             board.assert_typing_is_hidden();
             board.send(SHIFT, Press);

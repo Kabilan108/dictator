@@ -1,6 +1,6 @@
 //! Decides what a key press may show.
 //!
-//! This is the only place that sees which key was pressed. A press the mode
+//! This is the only place that gives a key code a meaning. A press the mode
 //! does not show returns `None` before any text is made from it. Nothing here
 //! logs, and the types that hold a key have no `Debug`.
 //!
