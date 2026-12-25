@@ -13,8 +13,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::ServiceHandle;
-use super::ports::{Overlay, OverlaySetup, PickRequest, Picker};
-use crate::capture::model::{Stroke, Target};
+use super::ports::{Overlay, OverlaySetup, PickRequest, Picked, Picker};
+use crate::capture::model::Stroke;
 use crate::capture::protocol::State;
 
 const SHOW_LIMIT: Duration = Duration::from_secs(5);
@@ -39,7 +39,7 @@ pub enum UiRequest {
     /// backs out.
     Pick {
         request: PickRequest,
-        reply: Reply<Result<Option<Target>, String>>,
+        reply: Reply<Result<Option<Picked>, String>>,
     },
     /// Close the picker; its answer is no longer wanted.
     StopPicking,
@@ -51,7 +51,7 @@ pub enum UiRequest {
         reply: Reply<Result<(), String>>,
     },
     State(Box<State>),
-    /// Turn the pen on or off. Repeats what the UI reported itself, too.
+    /// Turn the pen on or off. Never an echo of what the UI reported.
     Draw(bool),
     Pause {
         at_ns: u64,
@@ -131,7 +131,7 @@ impl Picker for UiPort {
         &self,
         request: &PickRequest,
         cancel: &CancellationToken,
-    ) -> Result<Option<Target>, String> {
+    ) -> Result<Option<Picked>, String> {
         let (reply, answer) = channel();
         self.ask(UiRequest::Pick {
             request: request.clone(),

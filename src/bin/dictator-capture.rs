@@ -1,9 +1,9 @@
 //! The screen capture process and its command line.
 
-use std::ffi::OsString;
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
+use dictator::capture::agent::cli::AgentCommand;
 use dictator::capture::service::cli;
 
 fn main() -> ExitCode {
@@ -17,9 +17,7 @@ fn serve() -> Result<()> {
     bail!("this build has no screen recorder yet")
 }
 
-/// Hands `list`, `show`, `inspect`, `zoom`, `frames`, `skill` and `mcp` to
-/// `capture::agent::cli`.
-fn read_captures(_arguments: &[OsString]) -> ExitCode {
-    eprintln!("this build cannot read captures yet");
-    ExitCode::FAILURE
+/// Runs `capture::agent::cli::run` with the recorder's movie reader.
+fn read_captures(_command: &AgentCommand) -> Result<()> {
+    bail!("this build cannot read movies yet")
 }

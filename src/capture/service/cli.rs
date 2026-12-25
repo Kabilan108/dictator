@@ -10,36 +10,23 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use super::client::Client;
+use crate::capture::agent::cli::AgentCommand;
 use crate::capture::protocol::{
     Command, ExportFormat, JobKind, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest,
     State, TargetKind, default_socket_path,
 };
 
 pub const UNIT: &str = "dictator-capture.service";
-/// Read finished captures and need no service, so they go to
-/// `capture::agent::cli` before anything here is parsed.
-pub const READER_COMMANDS: [&str; 7] =
-    ["list", "show", "inspect", "zoom", "frames", "skill", "mcp"];
 const START_LIMIT: Duration = Duration::from_secs(10);
-
-const READER_HELP: &str = "\
-Reading captures (no service needed):
-  list       list captures
-  show       print a capture's summary
-  inspect    print a capture's details [--marks] [--json]
-  zoom       render the moments around a time or a mark [--at|--mark]
-  frames     extract frames [--from --to]
-  skill      print the skill that teaches an agent to read captures
-  mcp        serve captures to an agent over stdio
-
-`dictator capture …` runs this program with the same arguments.";
 
 /// record the screen, and annotate it for a coding agent
 ///
 /// the service ('dictator-capture serve') records; every other command
-/// controls it. 'start' starts the service first when it is installed.
+/// controls it, or reads finished captures, which needs no service. 'start'
+/// starts the service first when it is installed. 'dictator capture …' runs
+/// this program with the same arguments.
 #[derive(Parser)]
-#[command(name = "dictator-capture", version, after_help = READER_HELP)]
+#[command(name = "dictator-capture", version)]
 struct Cli {
     /// log level (DEBUG, INFO, WARN, ERROR)
     #[arg(long, global = true, default_value = "INFO")]
@@ -101,6 +88,8 @@ enum Commands {
         #[arg(long)]
         follow: bool,
     },
+    #[command(flatten)]
+    Read(AgentCommand),
 }
 
 #[derive(Args)]
@@ -195,27 +184,20 @@ impl StartArgs {
     }
 }
 
-/// Runs the program. `serve` runs the service until it is told to stop;
-/// `reader` is `capture::agent::cli`, given its command and arguments.
+/// Runs the program. `serve` runs the service until it is told to stop, and
+/// `read` runs a command on finished captures.
 pub fn run(
     arguments: Vec<OsString>,
     serve: impl FnOnce() -> Result<()>,
-    reader: impl FnOnce(&[OsString]) -> ExitCode,
+    read: impl FnOnce(&AgentCommand) -> Result<()>,
 ) -> ExitCode {
-    let given = arguments.get(1..).unwrap_or_default();
-    if given
-        .first()
-        .and_then(|command| command.to_str())
-        .is_some_and(|command| READER_COMMANDS.contains(&command))
-    {
-        return reader(given);
-    }
     let cli = Cli::parse_from(arguments);
     let result = match cli.command {
         Commands::Serve => {
             crate::utils::setup_logger(&cli.log_level);
             serve()
         }
+        Commands::Read(command) => read(&command),
         command => {
             let service = Remote {
                 socket: cli.socket.unwrap_or_else(default_socket_path),
@@ -296,7 +278,7 @@ impl Remote {
 
 fn control(service: &Remote, command: Commands, out: &mut dyn Write) -> Result<()> {
     let command = match command {
-        Commands::Serve => bail!("the service is not controlled through itself"),
+        Commands::Serve | Commands::Read(_) => bail!("this command needs no service"),
         Commands::Status { json, follow } => return status(service, json, follow, out),
         Commands::Start(start) => {
             return service
