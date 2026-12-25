@@ -28,8 +28,6 @@ use super::settings::{InputSettings, Section};
 
 /// What libinput and niri count one wheel notch as, in a finger's distance.
 const FINGER_NOTCH: f64 = 15.0;
-/// How long after a key libinput still ignores a touchpad with `dwt`.
-const TYPING_NS: u64 = 500_000_000;
 
 /// Decides which nodes libinput may open.
 struct Gate {
@@ -72,14 +70,13 @@ pub(super) struct Pointers {
 
 impl Pointers {
     /// Fails where udev is missing, as in a container.
-    pub(super) fn open(settings: InputSettings) -> io::Result<Self> {
+    pub(super) fn open(settings: InputSettings, seat: &str) -> io::Result<Self> {
         let denied = Rc::new(Cell::new(false));
         let mut libinput = Libinput::new_with_udev(Gate {
             denied: Rc::clone(&denied),
         });
-        let seat = std::env::var("XDG_SEAT").unwrap_or_else(|_| "seat0".into());
         libinput
-            .udev_assign_seat(&seat)
+            .udev_assign_seat(seat)
             .map_err(|()| io::Error::other("libinput found no udev seat"))?;
         let mut pointers = Self {
             libinput,
@@ -115,8 +112,7 @@ impl Pointers {
         }
     }
 
-    /// Hands over what happened. With `dwt` libinput ignores a touchpad while
-    /// someone types; as it hears no keys here, the batch says when that was.
+    /// Hands over what happened.
     pub(super) fn read(&mut self, batch: &mut Batch) -> io::Result<()> {
         self.libinput.dispatch()?;
         for event in self.libinput.by_ref() {
@@ -133,18 +129,8 @@ impl Pointers {
                     self.devices.retain(|known| *known != device);
                 }
                 Event::Pointer(event) => {
-                    let at_ns = event.time_usec() * 1_000;
-                    let typing = self.settings.touchpad.dwt
-                        && batch
-                            .typed_ns()
-                            .is_some_and(|typed| (typed..typed + TYPING_NS).contains(&at_ns))
-                        && is_touchpad(&event.device());
-                    if let Some(input) = translate(&event, at_ns) {
-                        let ends = matches!(input, Input::Button { pressed: false, .. });
-                        if !typing || ends {
-                            batch.push(input);
-                        }
-                    }
+                    let touchpad = is_touchpad(&event.device());
+                    batch.inputs.extend(translate(&event, touchpad));
                 }
                 _ => {}
             }
@@ -154,32 +140,45 @@ impl Pointers {
 }
 
 /// `PointerEvent::Axis` repeats the scroll events in an older form.
-fn translate(event: &PointerEvent, at_ns: u64) -> Option<Input> {
+fn translate(event: &PointerEvent, touchpad: bool) -> Option<Input> {
+    let at_ns = event.time_usec() * 1_000;
+    let scrolled = |dx: f64, dy: f64| {
+        // The empty event that ends a finger's scroll says nothing.
+        (dx != 0.0 || dy != 0.0).then_some(Input::Wheel {
+            dx,
+            dy,
+            touchpad,
+            at_ns,
+        })
+    };
     match event {
         PointerEvent::Button(event) => Some(Input::Button {
             button: button(event.button().try_into().ok()?)?,
             pressed: event.button_state() == ButtonState::Pressed,
+            touchpad,
             at_ns,
         }),
-        PointerEvent::ScrollWheel(event) => scrolled(at_ns, |axis| {
-            let turned = event.has_axis(axis).then(|| event.scroll_value_v120(axis));
-            turned.unwrap_or(0.0) / NOTCH
-        }),
-        PointerEvent::ScrollFinger(event) => scrolled(at_ns, |axis| distance(event, axis)),
-        PointerEvent::ScrollContinuous(event) => scrolled(at_ns, |axis| distance(event, axis)),
+        PointerEvent::ScrollWheel(event) => {
+            let turned = |axis| match event.has_axis(axis) {
+                true => event.scroll_value_v120(axis) / NOTCH,
+                false => 0.0,
+            };
+            scrolled(turned(Axis::Horizontal), turned(Axis::Vertical))
+        }
+        PointerEvent::ScrollFinger(event) => {
+            scrolled(moved(event, Axis::Horizontal), moved(event, Axis::Vertical))
+        }
+        PointerEvent::ScrollContinuous(event) => {
+            scrolled(moved(event, Axis::Horizontal), moved(event, Axis::Vertical))
+        }
         _ => None,
     }
 }
 
-fn distance(event: &impl PointerScrollEvent, axis: Axis) -> f64 {
+/// How far a finger went along `axis`, in notches.
+fn moved(event: &impl PointerScrollEvent, axis: Axis) -> f64 {
     let moved = event.has_axis(axis).then(|| event.scroll_value(axis));
     moved.unwrap_or(0.0) / FINGER_NOTCH
-}
-
-/// `None` for the empty event that ends a finger's scroll.
-fn scrolled(at_ns: u64, notches: impl Fn(Axis) -> f64) -> Option<Input> {
-    let (dx, dy) = (notches(Axis::Horizontal), notches(Axis::Vertical));
-    (dx != 0.0 || dy != 0.0).then_some(Input::Wheel { dx, dy, at_ns })
 }
 
 /// How niri tells touchpads apart.

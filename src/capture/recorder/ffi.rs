@@ -471,12 +471,36 @@ impl Drop for Graph {
 pub(super) struct Output {
     context: *mut ff::AVFormatContext,
     time_bases: Vec<ff::AVRational>,
+    /// For a file in fragments, where each ended.
+    marks: Vec<Mark>,
+    written: Written,
+    ended: bool,
     /// What `context` writes to; boxed because FFmpeg holds its address.
     sink: Box<Sink>,
 }
 
 // SAFETY: used from one thread at a time through `&mut self`.
 unsafe impl Send for Output {}
+
+/// The end of a fragment, up to which the file is whole.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Mark {
+    pub length: u64,
+    /// Every stream has all it had up to this time.
+    pub all_ns: u64,
+    /// No stream has anything from after this time.
+    pub none_after_ns: u64,
+    pub pictures: u64,
+}
+
+/// What a file in fragments was given so far.
+#[derive(Clone, Debug, Default)]
+struct Written {
+    /// Up to when, for each stream.
+    all_ns: Vec<u64>,
+    none_after_ns: u64,
+    pictures: u64,
+}
 
 /// A muxer's view of a [`DiskFile`]: it seeks back to fill in sizes.
 struct Sink {
@@ -537,6 +561,9 @@ impl Output {
         let mut output = Self {
             context: ptr::null_mut(),
             time_bases: Vec::new(),
+            marks: Vec::new(),
+            written: Written::default(),
+            ended: false,
             sink: Box::new(Sink {
                 file: Some(DiskFile::new(file)?),
                 at: 0,
@@ -643,7 +670,12 @@ impl Output {
         // SAFETY: the context has its streams and I/O.
         options.with("start the movie", |dict| unsafe {
             ff::avformat_write_header(self.context, dict)
-        })
+        })?;
+        // SAFETY: the I/O context is ours.
+        unsafe { ff::avio_flush((*self.context).pb) };
+        // That much is no movie yet, so nothing to fall back on.
+        self.sink.marked = self.sink.length;
+        Ok(())
     }
 
     /// Writes a packet in order with those of the other streams, which may have
@@ -662,32 +694,70 @@ impl Output {
     /// Writes a packet to a fragmented file whatever the other streams are at.
     /// A fragment that this completes goes to the file at once.
     pub fn write_now(&mut self, stream: usize, packet: &Packet) -> Result<()> {
+        // A packet that ends a fragment is the first of the next one.
+        let before = self.written.clone();
+        let to_ns = |pts| rescale(pts, self.time_bases[stream], NS_TIME_BASE).max(0) as u64;
+        let end = packet.pts() + packet.duration();
+        self.written.all_ns.resize(self.time_bases.len(), 0);
+        self.written.all_ns[stream] = to_ns(end);
+        // Sound is spread over two packets, so one tells of the next stretch.
+        let tells_until = if self.is_video(stream) {
+            self.written.pictures += 1;
+            end
+        } else {
+            end + packet.duration()
+        };
+        self.written.none_after_ns = self.written.none_after_ns.max(to_ns(tells_until));
         self.address(stream, packet);
-        self.write_through(packet.0)
+        self.write_through(packet.0, &before)
+    }
+
+    fn is_video(&self, stream: usize) -> bool {
+        // SAFETY: `stream` came from `add_stream`.
+        unsafe {
+            let stream = *(*self.context).streams.add(stream);
+            (*(*stream).codecpar).codec_type == ff::AVMediaType::AVMEDIA_TYPE_VIDEO
+        }
     }
 
     /// Ends the current fragment here. Every stream must have had a packet.
     pub fn end_fragment(&mut self) -> Result<()> {
-        self.write_through(ptr::null_mut())
+        let written = self.written.clone();
+        self.write_through(ptr::null_mut(), &written)
     }
 
-    fn write_through(&mut self, packet: *mut ff::AVPacket) -> Result<()> {
+    /// Hands a packet to the muxer. If that puts a fragment in the file, it
+    /// holds what was `written`.
+    fn write_through(&mut self, packet: *mut ff::AVPacket, written: &Written) -> Result<()> {
+        if self.ended {
+            bail!("the movie has ended");
+        }
         // SAFETY: the header is written, and the packet null or valid.
-        let written = unsafe {
-            let written = ff::av_write_frame(self.context, packet);
+        let result = unsafe {
+            let result = ff::av_write_frame(self.context, packet);
             // Fragments are put together in memory, so the file only ever gets
             // whole ones.
             ff::avio_flush((*self.context).pb);
-            written.min((*(*self.context).pb).error)
+            result.min((*(*self.context).pb).error)
         };
-        check(written, "write the movie")?;
+        check(result, "write the movie")?;
         if self.sink.length != self.sink.marked {
             self.sink.marked = self.sink.length;
             if let Some(file) = &self.sink.file {
                 file.mark(self.sink.length);
             }
+            self.marks.push(Mark {
+                length: self.sink.length,
+                all_ns: written.all_ns.iter().copied().min().unwrap_or(0),
+                none_after_ns: written.none_after_ns,
+                pictures: written.pictures,
+            });
         }
         Ok(())
+    }
+
+    pub fn marks(&self) -> &[Mark] {
+        &self.marks
     }
 
     fn address(&self, stream: usize, packet: &Packet) {
@@ -701,6 +771,7 @@ impl Output {
 
     /// Completes the file and waits until it is on its way to the disk.
     pub fn finish(&mut self) -> Result<()> {
+        self.ended = true;
         // SAFETY: the header is written and the I/O context ours.
         let (trailer, written) = unsafe {
             let trailer = ff::av_write_trailer(self.context);

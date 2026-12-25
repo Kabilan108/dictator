@@ -287,9 +287,47 @@ fn pin_style(p: Paint, number: u32) -> TextStyle {
     style
 }
 
+/// Room for a pin's ring and shadow at the recorded area's edge.
+const PIN_ROOM: f32 = PIN / 2.0 + 2.0;
+
+/// Where a pin's disc goes for the spot `at`: up and to the left, its edge on
+/// the spot, because the pointer's arrow covers what is below and to the
+/// right. Near the top or left edge it goes to the other side of the spot, and
+/// in that corner beside it, where the arrow is narrowest.
+pub(super) fn pin_centre([x, y]: [f32; 2], area: [f32; 2]) -> [f32; 2] {
+    let slant = PIN / 2.0 * std::f32::consts::FRAC_1_SQRT_2;
+    let (left, up) = (x - slant, y - slant);
+    let centre = match (left >= PIN_ROOM, up >= PIN_ROOM) {
+        (true, true) => [left, up],
+        (false, true) => [x + slant, up],
+        (true, false) => [left, y + slant],
+        (false, false) => [x + PIN / 2.0, y],
+    };
+    // An area smaller than a pin has no room to choose.
+    let inside = |at: f32, size: f32| at.min(size - PIN_ROOM).max(PIN_ROOM);
+    [inside(centre[0], area[0]), inside(centre[1], area[1])]
+}
+
+/// How large a pin is drawn `landed` of the way into landing: no larger than
+/// the recorded area has room for around `centre`.
+fn landing_scale(landed: f32, centre: [f32; 2], area: [f32; 2]) -> f32 {
+    let room = (0..2)
+        .map(|axis| centre[axis].min(area[axis] - centre[axis]))
+        .fold(f32::INFINITY, f32::min);
+    let largest = (room / (PIN / 2.0)).max(1.0);
+    (1.0 + 0.28 * (1.0 - landed).powi(3)).min(largest)
+}
+
 /// A numbered disc centred on `at`, dropped `since` seconds ago or, with
 /// none, still following the pointer.
-pub(super) fn pin(p: Paint, at: [f32; 2], number: u32, color: InkColor, since: Option<f64>) -> El {
+pub(super) fn pin(
+    p: Paint,
+    at: [f32; 2],
+    number: u32,
+    color: InkColor,
+    since: Option<f64>,
+    area: [f32; 2],
+) -> El {
     let ring = match color {
         InkColor::White => Color::BLACK.alpha(0.55),
         _ => Color::WHITE,
@@ -317,14 +355,21 @@ pub(super) fn pin(p: Paint, at: [f32; 2], number: u32, color: InkColor, since: O
                 .color(on_ink(color)),
         );
     if since.is_some() && landed < 1.0 {
-        disc.scale(1.0 + 0.28 * (1.0 - landed).powi(3))
+        disc.scale(landing_scale(landed, at, area))
     } else {
         disc
     }
 }
 
 /// One stroke, in local points.
-pub(super) fn view(p: Paint, drawn: &Drawn, opacity: f32, now: f64, scale: f32) -> Option<El> {
+pub(super) fn view(
+    p: Paint,
+    drawn: &Drawn,
+    opacity: f32,
+    now: f64,
+    scale: f32,
+    area: [f32; 2],
+) -> Option<El> {
     let color = ink_color(drawn.color);
     let mark = match drawn.tool {
         Tool::Pen => drawn.ink.as_ref()?.view(scale)?,
@@ -332,10 +377,11 @@ pub(super) fn view(p: Paint, drawn: &Drawn, opacity: f32, now: f64, scale: f32) 
         Tool::Rectangle => rectangle(drawn.from, drawn.to, color),
         Tool::Pin => pin(
             p,
-            drawn.to,
+            pin_centre(drawn.to, area),
             drawn.pin.unwrap_or_default(),
             drawn.color,
             drawn.ended.map(|at| now - at),
+            area,
         ),
     };
     let waiting = drawn.tool == Tool::Pin && drawn.ended.is_none();
@@ -402,6 +448,77 @@ mod tests {
                 })
                 .fold(f32::NEG_INFINITY, f32::max);
             assert!(reach.abs() < 0.01, "{to:?} ends {reach} off");
+        }
+    }
+
+    const AREA: [f32; 2] = [800.0, 500.0];
+
+    fn from_spot(spot: [f32; 2]) -> [f32; 2] {
+        let centre = pin_centre(spot, AREA);
+        [centre[0] - spot[0], centre[1] - spot[1]]
+    }
+
+    #[test]
+    fn a_pins_edge_touches_its_spot_and_leaves_the_number_to_the_pointer() {
+        for spot in [[400.0, 250.0], [780.0, 480.0], [30.0, 30.0]] {
+            let [dx, dy] = from_spot(spot);
+            assert!(dx < 0.0 && dy < 0.0, "up and to the left of {spot:?}");
+            assert!((dx.hypot(dy) - PIN / 2.0).abs() < 0.01, "{spot:?}");
+        }
+        assert!(from_spot([5.0, 250.0])[0] > 0.0, "at the left edge");
+        assert!(from_spot([400.0, 5.0])[1] > 0.0, "at the top edge");
+    }
+
+    #[test]
+    fn a_landing_pin_stays_inside_the_recording() {
+        let mut largest = 1.0_f32;
+        for spot in [
+            [0.0, 0.0],
+            [799.0, 499.0],
+            [400.0, 3.0],
+            [2.0, 250.0],
+            [400.0, 250.0],
+        ] {
+            let centre = pin_centre(spot, AREA);
+            for step in 0..=20 {
+                let scale = landing_scale(step as f32 / 20.0, centre, AREA);
+                largest = largest.max(scale);
+                for axis in 0..2 {
+                    let reach = PIN / 2.0 * scale;
+                    assert!(centre[axis] >= reach, "{spot:?} at {scale}");
+                    assert!(centre[axis] + reach <= AREA[axis], "{spot:?} at {scale}");
+                }
+            }
+            assert_eq!(landing_scale(1.0, centre, AREA), 1.0);
+        }
+        assert!(largest > 1.25, "with room it still lands with a bounce");
+    }
+
+    /// The analysis covers this much around a pin's point.
+    const PIN_REACH: f32 = 44.0;
+
+    #[test]
+    fn a_pin_is_whole_wherever_it_is_dropped() {
+        let shadow = 6.5;
+        for step in 0..=60 {
+            for across in 0..=60 {
+                let along = |k: i32, size: f32| (k as f32 * 0.9).min(size);
+                for spot in [
+                    [along(step, AREA[0]), along(across, AREA[1])],
+                    [AREA[0] - along(step, AREA[0]), along(across, AREA[1])],
+                    [along(step, AREA[0]), AREA[1] - along(across, AREA[1])],
+                ] {
+                    let centre = pin_centre(spot, AREA);
+                    for axis in 0..2 {
+                        let room = PIN / 2.0 + 1.9;
+                        assert!(centre[axis] >= room, "{spot:?}");
+                        assert!(centre[axis] <= AREA[axis] - room, "{spot:?}");
+                    }
+                    let [dx, dy] = from_spot(spot);
+                    let reach = dx.hypot(dy) + PIN / 2.0 + shadow;
+                    assert!(reach <= PIN_REACH, "{reach} from {spot:?}");
+                }
+            }
         }
     }
 

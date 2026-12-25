@@ -11,7 +11,7 @@
 //! are stacked or that one is fullscreen; `Desktop::visible` works those out.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,9 +22,13 @@ use serde_json::{Value, json};
 
 use crate::capture::model::Rect;
 
+use super::socket::{self, Deadline};
 use super::space::clip;
 
+/// How long a question asked outside a recording may take.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Far more than any number of windows needs.
+const LINE_LIMIT: usize = 8 << 20;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Output {
@@ -116,7 +120,7 @@ pub(super) struct Layouts {
 pub(super) enum Change {
     Windows,
     Layouts,
-    /// niri took a new config.
+    /// niri read its config again.
     Config,
     /// The touchpad was switched on or off.
     Touchpad(bool),
@@ -144,7 +148,7 @@ impl Desktop {
     }
 
     fn read_from(socket: &Path) -> io::Result<Self> {
-        let mut client = Client::connect(socket)?;
+        let mut client = Client::connect(socket, Deadline::after(REPLY_TIMEOUT))?;
         let mut desktop = Self {
             outputs: client.outputs()?,
             ..Self::default()
@@ -381,11 +385,7 @@ impl Desktop {
                 self.layouts.current_idx = take(&mut body, "idx")?;
                 return Some(Change::Layouts);
             }
-            // After a failed load niri keeps what it had.
-            "ConfigLoaded" => {
-                let failed: bool = take(&mut body, "failed")?;
-                return (!failed).then_some(Change::Config);
-            }
+            "ConfigLoaded" => return Some(Change::Config),
             "TouchpadToggled" => return Some(Change::Touchpad(take(&mut body, "on")?)),
             _ => return None,
         }
@@ -405,26 +405,24 @@ pub(super) fn socket_path() -> io::Result<PathBuf> {
 
 struct Client {
     stream: BufReader<UnixStream>,
+    deadline: Deadline,
 }
 
 impl Client {
-    fn connect(socket: &Path) -> io::Result<Self> {
-        let stream = UnixStream::connect(socket)?;
-        stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    fn connect(path: &Path, deadline: Deadline) -> io::Result<Self> {
+        let stream = socket::connect(path, deadline)?;
         stream.set_write_timeout(Some(REPLY_TIMEOUT))?;
         Ok(Self {
             stream: BufReader::new(stream),
+            deadline,
         })
     }
 
     fn send(&mut self, request: &str) -> io::Result<Value> {
         let line = format!("{}\n", json!(request));
         self.stream.get_mut().write_all(line.as_bytes())?;
-        let mut reply = String::new();
-        if self.stream.read_line(&mut reply)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        let mut reply: Value = serde_json::from_str(&reply).map_err(|_| unexpected(request))?;
+        let reply = socket::read_line(&mut self.stream, LINE_LIMIT, Some(self.deadline))?;
+        let mut reply: Value = serde_json::from_slice(&reply).map_err(|_| unexpected(request))?;
         match reply.get_mut("Ok") {
             Some(response) => Ok(response.take()),
             None => Err(unexpected(request)),
@@ -475,13 +473,14 @@ fn unexpected(request: &str) -> io::Error {
 pub(super) struct Follower {
     stream: BufReader<UnixStream>,
     desktop: Desktop,
+    config_is_current: bool,
 }
 
 impl Follower {
     /// Returns once the current windows are known.
-    pub(super) fn connect(socket: &Path) -> io::Result<Self> {
-        let outputs = Client::connect(socket)?.outputs()?;
-        let mut client = Client::connect(socket)?;
+    pub(super) fn connect(path: &Path, deadline: Deadline) -> io::Result<Self> {
+        let outputs = Client::connect(path, deadline)?.outputs()?;
+        let mut client = Client::connect(path, deadline)?;
         client.send("EventStream")?;
         let mut follower = Self {
             stream: client.stream,
@@ -489,19 +488,40 @@ impl Follower {
                 outputs,
                 ..Desktop::default()
             },
+            config_is_current: false,
         };
         let mut wanted = vec![
             "WorkspacesChanged",
             "WindowsChanged",
             "KeyboardLayoutsChanged",
+            "ConfigLoaded",
         ];
         while !wanted.is_empty() {
-            let event = follower.read()?;
+            let event = match follower.read(Some(deadline)) {
+                Ok(event) => event,
+                // A niri that does not tell about its config is not to be
+                // trusted about it, and everything else is here.
+                Err(_) if wanted == ["ConfigLoaded"] => break,
+                Err(error) => return Err(error),
+            };
+            if let Some(loaded) = event.get("ConfigLoaded") {
+                follower.config_is_current = loaded["failed"] == false;
+            }
             wanted.retain(|name| event.get(name).is_none());
             follower.desktop.apply(event);
         }
         follower.stream.get_ref().set_read_timeout(None)?;
         Ok(follower)
+    }
+
+    /// Whether niri runs with the config file as it was at `connect`. A later
+    /// change of it is a `Change::Config`.
+    pub(super) fn config_is_current(&self) -> bool {
+        self.config_is_current
+    }
+
+    pub(super) fn pid(&self) -> Option<i32> {
+        socket::peer_pid(self.stream.get_ref())
     }
 
     pub(super) fn desktop(&self) -> &Desktop {
@@ -514,16 +534,13 @@ impl Follower {
     }
 
     pub(super) fn next(&mut self) -> io::Result<Change> {
-        let event = self.read()?;
+        let event = self.read(None)?;
         Ok(self.desktop.apply(event))
     }
 
-    fn read(&mut self) -> io::Result<Value> {
-        let mut line = String::new();
-        if self.stream.read_line(&mut line)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        serde_json::from_str(&line).map_err(|_| unexpected("EventStream"))
+    fn read(&mut self, deadline: Option<Deadline>) -> io::Result<Value> {
+        let line = socket::read_line(&mut self.stream, LINE_LIMIT, deadline)?;
+        serde_json::from_slice(&line).map_err(|_| unexpected("EventStream"))
     }
 }
 

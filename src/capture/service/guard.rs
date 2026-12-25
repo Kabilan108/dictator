@@ -7,7 +7,6 @@
 //! stay paused.
 
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -18,6 +17,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{Connection, MatchRule, MessageStream};
 
 use super::engine::Msg;
+use super::gate::Door;
 
 const LOGIN: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";
@@ -41,19 +41,19 @@ pub enum Guard {
 }
 
 /// Reports until `closing` fires, connecting again whenever the bus is lost.
-pub(super) async fn watch(guard: Guard, engine: Sender<Msg>, closing: CancellationToken) {
+pub(super) async fn watch(guard: Guard, door: Door, closing: CancellationToken) {
     if guard == Guard::Off {
-        let _ = engine.send(Msg::Guarded(Ok(())));
+        door.send(Msg::Guarded(Ok(())));
         return;
     }
     let follow = async {
         loop {
-            let ended = match follow(&guard, &engine).await {
+            let ended = match follow(&guard, &door).await {
                 Ok(()) => "logind went away".to_string(),
                 Err(error) => format!("{error:#}"),
             };
             warn!("cannot tell when the session locks: {ended}");
-            let _ = engine.send(Msg::Guarded(Err(ended)));
+            door.send(Msg::Guarded(Err(ended)));
             tokio::time::sleep(RETRY).await;
         }
     };
@@ -70,7 +70,7 @@ async fn within<T>(what: &str, answer: impl Future<Output = zbus::Result<T>>) ->
         .with_context(|| format!("failed {what}"))
 }
 
-async fn follow(guard: &Guard, engine: &Sender<Msg>) -> Result<()> {
+async fn follow(guard: &Guard, door: &Door) -> Result<()> {
     let connecting = async {
         match guard {
             Guard::Bus(address) => {
@@ -88,28 +88,34 @@ async fn follow(guard: &Guard, engine: &Sender<Msg>) -> Result<()> {
     let mut sleep = signals(&bus, MANAGER_PATH, MANAGER, "PrepareForSleep").await?;
     let mut lock = signals(&bus, &session, SESSION, "Lock").await?;
     let mut changes = signals(&bus, &session, PROPERTIES, "PropertiesChanged").await?;
-    let tell = |msg| {
-        let _ = engine.send(msg);
-    };
-    tell(Msg::Locked(locked(&bus, &session).await?));
-    tell(Msg::Asleep(false));
-    tell(Msg::Guarded(Ok(())));
+    door.locked(locked(&bus, &session).await?);
+    door.asleep(false);
+    door.send(Msg::Guarded(Ok(())));
     debug!("watching the session for locking and sleep");
     loop {
         tokio::select! {
             Some(message) = sleep.next() => match message?.body().deserialize::<bool>() {
-                Ok(asleep) => tell(Msg::Asleep(asleep)),
+                Ok(asleep) => door.asleep(asleep),
                 Err(error) => warn!(%error, "ignoring malformed PrepareForSleep signal"),
             },
             Some(message) = lock.next() => {
                 message?;
-                tell(Msg::LockRequested);
+                door.lock_requested();
             }
-            Some(message) = changes.next() => {
-                if concerns_lock(&message?) {
-                    tell(Msg::Locked(locked(&bus, &session).await?));
+            Some(message) = changes.next() => match lock_change(&message?) {
+                LockChange::None => {}
+                // What it said counts, not what holds by the time it is read:
+                // a quick unlock must not hide the lock.
+                LockChange::Now(locked) => door.locked(locked),
+                LockChange::Unsaid => {
+                    // Taken as locked until logind says otherwise, and left at
+                    // that if it cannot.
+                    door.locked(true);
+                    if !locked(&bus, &session).await? {
+                        door.locked(false);
+                    }
                 }
-            }
+            },
             else => return Ok(()),
         }
     }
@@ -173,13 +179,73 @@ async fn signals(
     .await
 }
 
-/// A message that cannot be read counts, since asking again costs little.
-fn concerns_lock(message: &zbus::Message) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum LockChange {
+    None,
+    Now(bool),
+    /// It changed, or may have, without a word on what to.
+    Unsaid,
+}
+
+fn lock_change(message: &zbus::Message) -> LockChange {
     let body = message.body();
-    match body.deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>() {
-        Ok((_, changed, invalidated)) => {
-            changed.contains_key(LOCKED) || invalidated.iter().any(|name| name == LOCKED)
+    let Ok((_, changed, invalidated)) =
+        body.deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+    else {
+        return LockChange::Unsaid;
+    };
+    match changed.get(LOCKED) {
+        Some(value) => bool::try_from(value).map_or(LockChange::Unsaid, LockChange::Now),
+        None if invalidated.iter().any(|name| name == LOCKED) => LockChange::Unsaid,
+        None => LockChange::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zbus::zvariant::Value;
+
+    use super::*;
+
+    #[test]
+    fn a_change_is_read_from_the_message_itself() {
+        let message = |changed: &[(&str, Value<'_>)], invalidated: &[&str]| {
+            let changed: HashMap<&str, &Value<'_>> =
+                changed.iter().map(|(name, value)| (*name, value)).collect();
+            zbus::Message::signal("/s", PROPERTIES, "PropertiesChanged")
+                .unwrap()
+                .build(&(SESSION, changed, invalidated))
+                .unwrap()
+        };
+        for (changed, invalidated, expected) in [
+            (
+                vec![(LOCKED, Value::from(true))],
+                vec![],
+                LockChange::Now(true),
+            ),
+            (
+                vec![(LOCKED, Value::from(false))],
+                vec![],
+                LockChange::Now(false),
+            ),
+            (
+                vec![(LOCKED, Value::from("odd"))],
+                vec![],
+                LockChange::Unsaid,
+            ),
+            (vec![], vec![LOCKED], LockChange::Unsaid),
+            (
+                vec![("IdleHint", Value::from(true))],
+                vec!["Active"],
+                LockChange::None,
+            ),
+        ] {
+            assert_eq!(lock_change(&message(&changed, &invalidated)), expected);
         }
-        Err(_) => true,
+        let odd = zbus::Message::signal("/s", PROPERTIES, "PropertiesChanged")
+            .unwrap()
+            .build(&"nonsense")
+            .unwrap();
+        assert_eq!(lock_change(&odd), LockChange::Unsaid);
     }
 }

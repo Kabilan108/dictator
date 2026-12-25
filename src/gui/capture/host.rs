@@ -61,7 +61,16 @@ pub fn serve(options: Options) -> Result<()> {
         exporter: Arc::new(MovieExporter),
         desktop: Arc::new(SessionDesktop),
     };
-    let service = Service::start(parts, options, move || port.quit())?;
+    let service = Service::start(parts, options, move |ended| {
+        if let Err(stuck) = ended {
+            eprintln!("{stuck}");
+            // The UI may be what hangs, so nothing is left to it. An
+            // unsuccessful end makes systemd start the service again.
+            // SAFETY: ends the process at once; nothing after it runs.
+            unsafe { libc::_exit(1) }
+        }
+        port.quit();
+    })?;
     service.stop_on_signals()?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -175,7 +184,7 @@ impl Bridge {
 
     fn request(&mut self, request: UiRequest) {
         match request {
-            UiRequest::Pick { id, request, reply } => self.pick(id, &request, reply),
+            UiRequest::Pick { request, reply } => self.pick(&request, reply),
             UiRequest::StopPicking { id } => {
                 // It may have been answered, and another one opened since.
                 if self.picking.take_if(|picking| picking.id == id).is_some() {
@@ -187,21 +196,24 @@ impl Bridge {
                 service,
                 reply,
             } => {
-                self.overlay.show(Setup {
-                    target: setup.target,
-                    output: setup.output,
-                    clock: setup.clock,
-                    keys: setup.keys,
-                    can_draw: setup.can_draw,
-                });
                 setup.feed.set_waker(waker(&self.wake));
                 self.shown = Some(Shown {
                     service,
                     feed: setup.feed,
                     strokes: BTreeMap::new(),
                 });
-                reply.send(Ok(()));
+                self.overlay.show(
+                    Setup {
+                        target: setup.target,
+                        output: setup.output,
+                        clock: setup.clock,
+                        keys: setup.keys,
+                        can_draw: setup.can_draw,
+                    },
+                    move |opened| reply.send(opened),
+                );
             }
+            UiRequest::Clear { reply } => self.overlay.clear(move || reply.send(())),
             UiRequest::State(state) => self.overlay.send(overlay::Input::State(state)),
             UiRequest::Draw(on) => self.overlay.send(overlay::Input::Draw(Some(on))),
             UiRequest::Pause { at_ns } => self.overlay.send(overlay::Input::Pause { at_ns }),
@@ -218,7 +230,7 @@ impl Bridge {
         }
     }
 
-    fn pick(&mut self, id: u64, request: &PickRequest, reply: PickReply) {
+    fn pick(&mut self, request: &PickRequest, reply: PickReply) {
         let desktop = match Desktop::read() {
             Ok(desktop) => desktop,
             Err(error) => {
@@ -249,7 +261,7 @@ impl Bridge {
             focused_output,
         });
         self.picking = Some(Picking {
-            id,
+            id: request.id,
             choice,
             reply,
             outputs: desktop

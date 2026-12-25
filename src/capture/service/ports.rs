@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::ServiceHandle;
 use super::naming::AudioTrack;
 use crate::capture::clock::CaptureClock;
-use crate::capture::input::LiveFeed;
+use crate::capture::input::{Cutoff, LiveFeed};
 use crate::capture::model::{CursorSample, Event, Rect, Session, Stroke, Target, WindowSnapshot};
 use crate::capture::protocol::{ExportFormat, KeyDisplay, Preset, Progress, State, TargetKind};
 use crate::utils::Config;
@@ -34,6 +34,8 @@ pub struct Parts {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickRequest {
+    /// Counts up with every start, so that a late request is known for one.
+    pub id: u64,
     pub kind: TargetKind,
     /// The output to pick on, or the focused one.
     pub output: Option<String>,
@@ -85,9 +87,14 @@ pub struct Movie {
     pub duration_ms: u64,
     /// Whether [`RecordingSpec::narration`] was written and has sound.
     pub narrated: bool,
-    /// Something was left out, such as a microphone that went away.
+    /// It plays, but there was no room to finish it. [`Recorder::recover`]
+    /// does so later.
     #[serde(default)]
-    pub warning: Option<String>,
+    pub unfinished: bool,
+    /// What was left out, such as a microphone that went away, and why it
+    /// ended before it was asked to.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Called at most once, when a recording ends without being asked to.
@@ -127,7 +134,8 @@ pub trait Recording: Send {
     /// Finishes the movie. Also called after [`OnDeath`], to keep what there
     /// is. A recording that was paused all along is an error and leaves no
     /// files.
-    fn stop(self: Box<Self>) -> Result<Movie, String>;
+    /// Nothing from after `at_ns` belongs in it, which may be a while ago.
+    fn stop(self: Box<Self>, at_ns: u64) -> Result<Movie, String>;
     /// Stops and deletes the movie and the narration.
     fn discard(self: Box<Self>);
 }
@@ -149,24 +157,29 @@ pub struct Collected {
 }
 
 pub trait Input: Send + Sync {
+    /// Starts paused: nothing is kept or shown before the first `resume`.
     fn start(&self, setup: InputSetup) -> Result<Box<dyn Collecting>, String>;
 }
 
-/// Paused before everything else and resumed after it, so no key falls into
-/// a pause.
+/// The collector's calls come from one thread, in order. Only its [`Cutoff`]
+/// is used from others.
 pub trait Collecting: Send {
     /// What the overlay shows as it happens.
     fn feed(&self) -> LiveFeed;
     /// What this recording goes without.
     fn warnings(&self) -> Vec<String>;
-    fn pause(&self);
-    fn resume(&self);
+    /// Closes the input at once, from any thread and without waiting. Every
+    /// close is followed by [`Collecting::pause_at`] with its time.
+    fn cutoff(&self) -> Cutoff;
+    /// As of `at_ns`, a moment ago; what came after it is taken back.
+    fn pause_at(&self, at_ns: u64);
+    /// False when a later close has yet to be followed by its pause, so
+    /// nothing is read still.
+    fn resume(&self) -> bool;
     fn set_drawing(&self, on: bool);
-    /// Everything so far, saved now and then so a crash does not lose it.
-    /// `None` when the collector only knows at the end.
-    fn so_far(&self, _clock: &CaptureClock) -> Option<Collected> {
-        None
-    }
+    /// Everything so far but the last moments, saved now and then so a crash
+    /// does not lose it.
+    fn so_far(&self, clock: &CaptureClock) -> Collected;
     fn stop(self: Box<Self>, clock: &CaptureClock) -> Collected;
 }
 
@@ -184,14 +197,19 @@ pub struct OverlaySetup {
     pub feed: LiveFeed,
 }
 
-/// The on-screen parts during a recording. No call may wait on the user, and
-/// only `show` and `finish` may wait on the UI.
+/// The on-screen parts during a recording. All calls come from one thread, in
+/// order, which nothing else waits for. None may wait on the user.
 pub trait Overlay: Send + Sync {
-    /// Opens the overlay. Report finished strokes through
+    /// Takes what the last recording left on screen away, such as "Saved",
+    /// and waits until it is gone. Called before the next one's first picture.
+    fn clear(&self);
+    /// Opens the overlay and waits until it is on screen. After an error it
+    /// must not appear later. Report finished strokes through
     /// [`ServiceHandle::strokes`] and the capsule's buttons through
     /// [`ServiceHandle::send`].
     fn show(&self, setup: OverlaySetup, service: ServiceHandle) -> Result<(), String>;
-    /// The same state every client gets, for the capsule.
+    /// The same state every client gets, for the capsule. An ending is shown
+    /// even if the overlay never opened.
     fn state(&self, state: &State);
     /// Turns the pen on or off because a client asked, or because a pause
     /// puts it down. Never repeats what the overlay reported itself: `true`

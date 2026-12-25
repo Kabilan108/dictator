@@ -12,6 +12,7 @@ use super::bundle::{self, Library, Narrator};
 use super::model::Frame;
 use super::protocol::{ExportFormat, Progress};
 use super::recorder::{self, Event, Options, Outputs};
+use super::service::machine::ended_early_because;
 use super::service::ports::{
     Exporter, Movie, OnDeath, Pipeline, PipelineInput, PipelineOutput, Recorder, Recording,
     RecordingSpec, Unrecovered,
@@ -55,6 +56,7 @@ struct ScreenRecording {
     movie: PathBuf,
     narration: Option<PathBuf>,
     warnings: Arc<Mutex<Vec<String>>>,
+    watcher: std::thread::JoinHandle<()>,
 }
 
 /// Waits for the first picture. `Err` when there will be none.
@@ -115,7 +117,7 @@ impl Recorder for ScreenRecorder {
             }
         };
         let warnings = Arc::new(Mutex::new(early));
-        std::thread::Builder::new()
+        let watcher = std::thread::Builder::new()
             .name("capture-events".into())
             .spawn({
                 let warnings = Arc::clone(&warnings);
@@ -128,6 +130,7 @@ impl Recorder for ScreenRecorder {
             movie: spec.movie.clone(),
             narration: spec.narration.clone(),
             warnings,
+            watcher,
         }))
     }
 
@@ -150,7 +153,8 @@ fn recovered(movie: &Path, narration: Option<&Path>) -> Result<Movie, String> {
     Ok(Movie {
         duration_ms: info.duration_ms,
         narrated,
-        warning: None,
+        unfinished: info.unfinished,
+        warnings: Vec::new(),
     })
 }
 
@@ -203,25 +207,37 @@ impl Recording for ScreenRecording {
         }
     }
 
-    fn stop(self: Box<Self>) -> Result<Movie, String> {
-        let warnings = |extra: Option<String>| {
-            let mut all = self
-                .warnings
+    fn stop(self: Box<Self>, at_ns: u64) -> Result<Movie, String> {
+        let Self {
+            recorder,
+            movie,
+            narration,
+            warnings,
+            watcher,
+            ..
+        } = *self;
+        let stopped = recorder.stop(at_ns);
+        // It ends with the recorder. Until then the last warnings may be on
+        // their way.
+        if watcher.join().is_err() {
+            tracing::warn!("the recorder's warnings could not be read");
+        }
+        let all_warnings = |ended_early: Option<&String>| {
+            let mut all = warnings
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            all.extend(extra);
-            (!all.is_empty()).then(|| all.join(" "))
+            all.extend(ended_early.map(|why| ended_early_because(why)));
+            all
         };
-        let done = match self.recorder.stop() {
+        let done = match stopped {
             Ok(done) => done,
             Err(error) => {
                 // What was written before it failed is often still a movie.
                 let why = sentence(error);
-                let saved =
-                    recovered(&self.movie, self.narration.as_deref()).map_err(|_| why.clone())?;
+                let saved = recovered(&movie, narration.as_deref()).map_err(|_| why.clone())?;
                 return Ok(Movie {
-                    warning: warnings(Some(format!("The recording was cut short: {why}"))),
+                    warnings: all_warnings(Some(&why)),
                     ..saved
                 });
             }
@@ -238,7 +254,8 @@ impl Recording for ScreenRecording {
         Ok(Movie {
             duration_ms: done.duration_ms,
             narrated: done.narration.is_some(),
-            warning: warnings(None),
+            unfinished: recorder::probe(&done.movie).is_ok_and(|info| info.unfinished),
+            warnings: all_warnings(done.ended_early.as_ref()),
         })
     }
 

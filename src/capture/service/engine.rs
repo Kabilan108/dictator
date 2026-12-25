@@ -7,26 +7,30 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use super::gate::{Arrival, Door, Input, Reel, Tape, pause_tape};
 use super::jobs::{self, Failure};
 use super::journal::{Content, Entry, Journals, Reached};
+use super::lane::{Calls, Lane};
 use super::machine::{
-    After, Effect, Info, JobContext, JobId, JobOutput, Machine, Now, Recovered, Run, sentences,
+    After, Effect, Info, JobContext, JobId, JobOutput, Machine, Now, Recovered, Run, UNFINISHED,
+    sentences,
 };
 use super::naming;
 use super::ports::{
-    Collected, Collecting, InputSetup, Movie, OverlaySetup, Parts, Picked, PipelineInput,
-    PipelineOutput, Recording, RecordingSpec,
+    Collected, InputSetup, Movie, Overlay, OverlaySetup, Parts, Picked, PipelineInput,
+    PipelineOutput, Recorder, Recording, RecordingSpec, Unrecovered,
 };
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::config::{Sources, Stamp};
-use crate::capture::model::{Session, Stroke};
+use crate::capture::input::LiveFeed;
+use crate::capture::model::{Event, Session, Stroke};
 use crate::capture::protocol::{
     CaptureResult, Command, ExportFormat, JobKind, Phase, Preset, Progress, State,
 };
@@ -39,12 +43,24 @@ const CHECKPOINT: Duration = if cfg!(test) {
 };
 /// How often the settings, and a finished recording's file, are checked.
 const REVIEW: Duration = Duration::from_secs(2);
+/// How long a service that is ending still waits for the overlay and the input.
+const CLOSING_PATIENCE: Duration = Duration::from_secs(3);
+const CLOSING_POLL: Duration = Duration::from_millis(50);
+/// A disk this slow is still taken to be working.
+const SLOW_DISK_BYTES_PER_SECOND: u64 = 20_000_000;
+/// How long the overlay waits to hear about the clipboard.
+const COPY_PATIENCE: Duration = Duration::from_secs(2);
+/// How long a new recording waits for the last one's overlay to go.
+const CLEAR_LIMIT: Duration = Duration::from_secs(3);
 const MAX_RECOVERIES: u32 = 2;
 
 /// How long work that nothing can interrupt may take.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Finishing a movie, which copies all of it at worst.
+    /// One call to the overlay, the input or the recorder. They have shorter
+    /// limits of their own, so this is reached only by one that hangs.
+    pub part: Duration,
+    /// Finishing a small movie. Larger ones get more.
     pub stop: Duration,
     /// Without any progress on a bundle.
     pub analysis: Duration,
@@ -55,7 +71,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            stop: Duration::from_secs(5 * 60),
+            part: Duration::from_secs(20),
+            stop: Duration::from_secs(30),
             analysis: Duration::from_secs(10 * 60),
             shut_down: Duration::from_secs(45),
         }
@@ -63,8 +80,16 @@ impl Default for Limits {
 }
 
 pub(super) type Answer = Box<dyn FnOnce(Result<(), String>) + Send>;
-type Finish = Result<(Movie, PathBuf, u64), NotFinished>;
-type Stopped = (Collected, Finish);
+pub(super) type Finish = Result<(Movie, PathBuf, u64), NotFinished>;
+pub(super) struct Stopped {
+    /// Capture time at the moment the stop arrived.
+    end_ms: u64,
+    /// `None` when the overlay did not say.
+    strokes: Option<Vec<Stroke>>,
+    /// `None` when the collector did not say, and `Some(None)` without one.
+    collected: Option<Option<Collected>>,
+    movie: Finish,
+}
 
 pub(super) enum NotFinished {
     /// It was paused from its first picture to its last.
@@ -79,19 +104,25 @@ impl From<String> for NotFinished {
 }
 
 pub(super) enum Msg {
-    Command(Command, Answer),
+    /// From the overlay of a recording, or for whatever is going on.
+    Command(Option<Run>, Command, Arrival, Answer),
     /// Whether the overlay has the pointer and keyboard, and whether the pen
     /// is on.
     Drawing(Run, bool, bool),
     Strokes(Run, Vec<Stroke>),
     Picked(Run, Result<Option<Picked>, String>),
     Started(Run, Result<Box<dyn Recording>, String>),
-    Died(Run, String),
-    Locked(bool),
-    Asleep(bool),
-    LockRequested,
-    /// Everything that happened while the overlay opened has been handled.
-    Settled(Run),
+    /// When it ended, and why.
+    Died(Run, u64, String),
+    Locked(bool, Arrival),
+    Asleep(bool, Arrival),
+    LockRequested(Arrival),
+    /// The input and the overlay are there, or what is missing.
+    Shown(Run, Shown),
+    /// What the collector saw so far.
+    Heard(Run, Collected),
+    /// Whether it was for the recording on show, how it went, and who asked.
+    Copied(Run, bool, Result<(), String>, Option<Answer>),
     /// Whether locking is noticed at all, or why not.
     Guarded(Result<(), String>),
     Stopped(Run, Result<Stopped, String>),
@@ -109,10 +140,27 @@ pub(super) enum Msg {
     ShutDown,
 }
 
+pub(super) struct Shown {
+    warnings: Vec<String>,
+    /// Whether there is a collector.
+    listens: bool,
+    overlay: Result<(), String>,
+}
+
+/// How the engine is connected to everything else.
+pub(super) struct Wiring {
+    pub tx: Sender<Msg>,
+    pub door: Door,
+    pub input: Input,
+    pub reel: Reel,
+    pub calls: Calls,
+}
+
 pub(super) struct Recovery {
     recovered: Recovered,
     /// Still needed when the meeting command has yet to run.
     entry: Option<Entry>,
+    unpolished: Option<Entry>,
     finished: Finished,
 }
 
@@ -124,10 +172,12 @@ struct Finished {
 }
 
 struct Active {
-    recording: Box<dyn Recording>,
-    input: Option<Box<dyn Collecting>>,
-    /// The overlay is up and every lock before that was heard of.
+    recorder: Lane<Tape>,
+    /// The overlay is up, and every lock before that was heard of.
     settled: bool,
+    listens: bool,
+    /// Fires when the recording is over, for an overlay still opening.
+    over: CancellationToken,
     strokes: Vec<Stroke>,
     checkpoint: Instant,
 }
@@ -136,17 +186,27 @@ pub(super) struct Engine {
     pub parts: Parts,
     pub sources: Sources,
     pub journals: Journals,
-    pub tx: Sender<Msg>,
+    tx: Sender<Msg>,
+    door: Door,
+    input: Input,
+    reel: Reel,
+    calls: Calls,
+    screen: Lane<Scene>,
+    /// The state the overlay has.
+    on_screen: Option<State>,
+    /// Until when the overlay waits to hear that the text was copied, before
+    /// it says that the recording is done.
+    awaits_copy: Option<Instant>,
     pub publish: Box<dyn Fn(&State) + Send>,
     limits: Limits,
-    /// When finishing or analysing last got anywhere.
-    moved: Instant,
     machine: Machine,
     last: Option<State>,
     active: Option<Active>,
     entry: Option<Entry>,
     /// The recording on show, while it is done.
     finished: Option<Finished>,
+    /// Its journal, when only the movie is left to finish.
+    unpolished: Option<Entry>,
     /// Journals of starts cancelled before their recorder answered.
     cancelled: Vec<(Run, Entry)>,
     /// Cancelled with the picking, starting or analysing under way.
@@ -167,7 +227,7 @@ impl Engine {
         parts: Parts,
         sources: Sources,
         journals: Journals,
-        tx: Sender<Msg>,
+        wiring: Wiring,
         publish: Box<dyn Fn(&State) + Send>,
         limits: Limits,
     ) -> Self {
@@ -177,18 +237,29 @@ impl Engine {
             warn!("{problem}");
         }
         Self {
+            screen: Lane::new(
+                "capture-screen-parts",
+                Scene::new(Arc::clone(&parts.overlay)),
+                &wiring.calls,
+            ),
             parts,
             sources,
             journals,
-            tx,
+            tx: wiring.tx,
+            door: wiring.door,
+            input: wiring.input,
+            reel: wiring.reel,
+            calls: wiring.calls,
+            on_screen: None,
+            awaits_copy: None,
             publish,
             limits,
-            moved: Instant::now(),
             machine: Machine::new(loaded.settings),
             last: None,
             active: None,
             entry: None,
             finished: None,
+            unpolished: None,
             cancelled: Vec::new(),
             interrupt: CancellationToken::new(),
             closing: CancellationToken::new(),
@@ -205,24 +276,28 @@ impl Engine {
     pub fn run(mut self, rx: &Receiver<Msg>) -> Result<(), String> {
         self.announce();
         self.recover();
+        let mut look = Instant::now();
         loop {
-            let msg = match rx.recv_timeout(self.wait()) {
+            let msg = match rx.recv_timeout(look.saturating_duration_since(Instant::now())) {
+                Ok(Msg::ShutDown) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(msg) => Some(msg),
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(stuck) = self.stuck() {
-                        warn!("{stuck}");
-                        self.shut_down(rx);
-                        return Err(stuck);
-                    }
-                    self.tick();
-                    self.announce();
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => None,
+                Err(RecvTimeoutError::Timeout) => None,
             };
-            match msg {
-                Some(Msg::ShutDown) | None => break,
-                Some(msg) => self.handle(msg),
+            if let Some(msg) = msg {
+                self.handle(msg);
+            }
+            // Whether or not anything came: a busy channel must not put this
+            // off.
+            if Instant::now() >= look {
+                if let Some(stuck) = self.calls.overdue() {
+                    warn!("{stuck}");
+                    self.shut_down(rx);
+                    return Err(stuck);
+                }
+                self.look_around();
+                look = Instant::now() + self.wait();
+            } else {
+                look = look.min(Instant::now() + self.wait());
             }
             self.announce();
         }
@@ -230,48 +305,37 @@ impl Engine {
         Ok(())
     }
 
-    fn stuck(&self) -> Option<String> {
-        if self.machine.phase() != Phase::Processing {
-            return None;
-        }
-        let (what, limit) = match self.machine.pending() {
-            Some(_) => ("Finishing the recording", self.limits.stop),
-            None => ("Building the bundle", self.limits.analysis),
-        };
-        (self.moved.elapsed() > limit).then(|| {
-            format!(
-                "{what} got stuck for {} seconds, so the service starts again",
-                limit.as_secs()
-            )
-        })
-    }
-
-    fn now() -> Now {
-        Now {
-            monotonic_ns: monotonic_ns(),
-            local: Local::now(),
-        }
-    }
-
     /// Sends the state when something changed or another second went by.
     fn announce(&mut self) {
         let state = self.machine.state(monotonic_ns());
-        let news = self.last.as_ref().is_none_or(|last| {
-            last.elapsed_ms / 1000 != state.elapsed_ms / 1000
-                || State {
-                    elapsed_ms: last.elapsed_ms,
-                    ..state.clone()
-                } != *last
-        });
-        if news {
-            self.parts.overlay.state(&state);
+        if is_news(self.last.as_ref(), &state) {
             (self.publish)(&state);
-            self.last = Some(state);
+            self.last = Some(state.clone());
         }
+        // The overlay shows an ending once and for all, so it hears of this
+        // one when it is known whether the text was copied.
+        let waits = state.phase == Phase::Done
+            && self.awaits_copy.is_some_and(|until| Instant::now() < until);
+        if !waits {
+            self.awaits_copy = None;
+            if is_news(self.on_screen.as_ref(), &state) {
+                self.on_screen = Some(state.clone());
+                self.on_the_screen("Updating the overlay", move |scene| {
+                    scene.overlay.state(&state);
+                });
+            }
+        }
+    }
+
+    fn on_the_screen(&self, what: &'static str, task: impl FnOnce(&mut Scene) + Send + 'static) {
+        self.screen.call(what, self.limits.part, task);
     }
 
     /// Until something has to happen without a message.
     fn wait(&self) -> Duration {
+        if let Some(until) = self.awaits_copy {
+            return until.saturating_duration_since(Instant::now()).min(REVIEW);
+        }
         if self.machine.phase() != Phase::Recording {
             return REVIEW;
         }
@@ -279,7 +343,7 @@ impl Engine {
         Duration::from_millis(1000 - elapsed % 1000)
     }
 
-    fn tick(&mut self) {
+    fn look_around(&mut self) {
         let stamp = self.sources.stamp();
         if stamp != self.settings_stamp {
             self.settings_stamp = stamp;
@@ -301,34 +365,85 @@ impl Engine {
         }
         active.checkpoint = Instant::now();
         entry.journal.strokes.clone_from(&active.strokes);
-        if let (Some(input), Some(clock)) = (&active.input, self.machine.clock())
-            && let Some(collected) = input.so_far(clock)
-        {
-            entry.journal.collected = Some(collected);
-        }
         entry.save_or_warn();
+        let Some(clock) = self.machine.clock().cloned() else {
+            return;
+        };
+        let (run, tx) = (self.machine.run(), self.tx.clone());
+        self.input
+            .ears
+            .call("Saving the input", self.limits.part, move |ears| {
+                if let Some(collector) = ears.collector() {
+                    let _ = tx.send(Msg::Heard(run, collector.so_far(&clock)));
+                }
+            });
     }
 
-    fn handle(&mut self, msg: Msg) {
+    fn handle(&mut self, mut msg: Msg) {
+        // Kept until the gate is set for what the request led to.
+        let hold = match &mut msg {
+            Msg::Command(_, _, arrival, _)
+            | Msg::Locked(_, arrival)
+            | Msg::Asleep(_, arrival)
+            | Msg::LockRequested(arrival) => arrival.hold.take(),
+            _ => None,
+        };
+        self.answer(msg);
+        self.input.set_wanted(self.reads_input());
+        drop(hold);
+    }
+
+    /// Whether the recording runs in a session that is known to be unlocked,
+    /// with everything in place.
+    fn reads_input(&self) -> bool {
+        self.machine.phase() == Phase::Recording
+            && self.guard_answered
+            && self.active.as_ref().is_some_and(|active| active.settled)
+    }
+
+    fn answer(&mut self, msg: Msg) {
         let effects = match msg {
-            Msg::Command(command, answer) => {
+            Msg::Command(run, command, arrival, answer) => {
+                if run.is_some_and(|run| run != self.machine.run()) {
+                    answer(Err("That recording is over".to_string()));
+                    return;
+                }
                 if matches!(command, Command::Start(_)) {
                     let loaded = self.sources.load();
                     self.machine.configure(loaded.settings);
                 }
-                let result = self
-                    .machine
-                    .command(command, Self::now())
-                    .and_then(|effects| self.perform(effects));
+                let asks_for_copy = command == Command::Copy;
+                let now = Now {
+                    monotonic_ns: arrival.at_ns,
+                    local: Local::now(),
+                };
+                let effects = match self.machine.command(command, now) {
+                    // Whether it worked is known only once it is done.
+                    Ok(effects) if asks_for_copy => {
+                        for effect in effects {
+                            if let Effect::Copy { text, current } = effect {
+                                self.copy(text, current, Some(answer));
+                                return;
+                            }
+                        }
+                        return;
+                    }
+                    effects => effects,
+                };
+                let result = effects.and_then(|effects| self.perform(effects));
                 // Clients see what a command did before they see its reply.
                 self.announce();
                 answer(result);
                 return;
             }
             Msg::Drawing(run, active, pen) if run == self.machine.run() => {
-                if let Some(input) = self.active.as_ref().and_then(|now| now.input.as_ref()) {
-                    input.set_drawing(active);
-                }
+                self.input
+                    .ears
+                    .call("Telling the input of ink", self.limits.part, move |ears| {
+                        if let Some(collector) = ears.collector() {
+                            collector.set_drawing(active);
+                        }
+                    });
                 self.machine.set_drawing(pen);
                 Vec::new()
             }
@@ -347,35 +462,44 @@ impl Engine {
                 self.workers -= 1;
                 self.started(run, started)
             }
-            Msg::Died(run, reason) => {
+            Msg::Died(run, at_ns, reason) => {
                 if self.machine.awaits_start(run) {
                     self.early_death = Some((run, reason));
                     Vec::new()
                 } else {
-                    self.machine.died(run, reason, monotonic_ns())
+                    self.machine.died(run, reason, at_ns)
                 }
             }
-            Msg::Locked(locked) => self.machine.set_locked(locked, monotonic_ns()),
-            Msg::Asleep(asleep) => self.machine.set_asleep(asleep, monotonic_ns()),
-            Msg::LockRequested => self.machine.hold(monotonic_ns()),
-            Msg::Settled(run) => {
-                if run == self.machine.run()
-                    && let Some(active) = &mut self.active
-                {
-                    active.settled = true;
-                    self.read_input();
+            Msg::Locked(locked, arrival) => self.machine.set_locked(locked, arrival.at_ns),
+            Msg::Asleep(asleep, arrival) => self.machine.set_asleep(asleep, arrival.at_ns),
+            Msg::LockRequested(arrival) => self.machine.hold(arrival.at_ns),
+            Msg::Shown(run, shown) if run == self.machine.run() => self.shown(shown),
+            Msg::Heard(run, collected) if run == self.machine.run() && self.active.is_some() => {
+                if let Some(entry) = &mut self.entry {
+                    entry.journal.collected = Some(collected);
+                    entry.save_or_warn();
+                }
+                Vec::new()
+            }
+            Msg::Shown(..) | Msg::Heard(..) => Vec::new(),
+            Msg::Copied(run, current, copied, answer) => {
+                self.workers -= 1;
+                if current && run == self.machine.run() {
+                    self.awaits_copy = None;
+                    self.machine.copied(copied.clone());
+                } else if let Err(error) = &copied {
+                    warn!("the clipboard was not set: {error}");
+                }
+                if let Some(answer) = answer {
+                    self.announce();
+                    answer(copied);
                 }
                 Vec::new()
             }
             Msg::Guarded(guarded) => {
                 self.unguarded = guarded.err();
                 self.guard_answered = true;
-                self.read_input();
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.input.is_some())
-                {
+                if self.active.as_ref().is_some_and(|active| active.listens) {
                     self.warn_unguarded();
                 }
                 Vec::new()
@@ -392,7 +516,6 @@ impl Engine {
                 }
             }
             Msg::Progress(run, progress) => {
-                self.moved = Instant::now();
                 self.machine.progress(run, progress);
                 Vec::new()
             }
@@ -415,6 +538,7 @@ impl Engine {
                 }
                 self.entry = recovery.entry;
                 self.finished = Some(recovery.finished);
+                self.unpolished = recovery.unpolished;
                 self.machine.recovered(recovery.recovered)
             }
             Msg::Recovered(Ok(None)) => Vec::new(),
@@ -444,19 +568,6 @@ impl Engine {
         self.finished = finished;
     }
 
-    /// Lets the collector read, if the recording runs in a session that is
-    /// known to be unlocked. It is paused until then.
-    fn read_input(&self) {
-        if self.machine.phase() == Phase::Recording
-            && self.guard_answered
-            && let Some(active) = &self.active
-            && active.settled
-            && let Some(input) = &active.input
-        {
-            input.resume();
-        }
-    }
-
     /// Returns the first failure, for the command that asked.
     fn perform(&mut self, effects: Vec<Effect>) -> Result<(), String> {
         let mut result = Ok(());
@@ -470,10 +581,21 @@ impl Engine {
         result
     }
 
+    fn copy(&mut self, text: String, current: bool, answer: Option<Answer>) {
+        let run = self.machine.run();
+        let desktop = Arc::clone(&self.parts.desktop);
+        self.work(
+            "capture-copy",
+            move || desktop.copy(&text),
+            move |copied| Msg::Copied(run, current, copied, answer),
+        );
+    }
+
     fn carry_out(&mut self, effect: Effect) -> Result<Vec<Effect>, String> {
         let run = self.machine.run();
         match effect {
             Effect::Pick(request) => {
+                self.unpolished = None;
                 self.interrupt = CancellationToken::new();
                 let (picker, cancel) = (Arc::clone(&self.parts.picker), self.interrupt.clone());
                 self.work(
@@ -493,26 +615,36 @@ impl Engine {
                 }
             }
             Effect::Record(picked) => return Ok(self.record(run, picked)),
-            Effect::ShowRecording { start_ns } => return Ok(self.show(run, start_ns)),
+            Effect::ShowRecording { start_ns } => self.show(run, start_ns),
             Effect::Pause { at_ns } => {
-                if let Some(active) = &mut self.active {
-                    if let Some(input) = &active.input {
-                        input.pause();
-                    }
-                    active.recording.pause(at_ns);
+                self.input.set_wanted(false);
+                if let Some(active) = &self.active {
+                    pause_tape(&active.recorder, at_ns, self.limits.part);
                 }
-                self.parts.overlay.pause(at_ns);
+                self.on_the_screen("Pausing the overlay", move |scene| {
+                    scene.overlay.pause(at_ns);
+                });
             }
             Effect::Resume { at_ns } => {
-                if let Some(active) = &mut self.active {
-                    active.recording.resume(at_ns);
+                if let Some(active) = &self.active {
+                    let limit = self.limits.part;
+                    active
+                        .recorder
+                        .call("Resuming the recorder", limit, move |tape| {
+                            if let Some(recording) = tape {
+                                recording.resume(at_ns);
+                            }
+                        });
                 }
-                self.parts.overlay.resume(at_ns);
-                self.read_input();
+                self.on_the_screen("Resuming the overlay", move |scene| {
+                    scene.overlay.resume(at_ns);
+                });
             }
             // The overlay reports what it makes of this, and only then does
             // the collector hear of it.
-            Effect::Draw(on) => self.parts.overlay.draw(on),
+            Effect::Draw(on) => {
+                self.on_the_screen("Changing the pen", move |scene| scene.overlay.draw(on));
+            }
             Effect::Finish {
                 after,
                 at_ns,
@@ -528,11 +660,7 @@ impl Engine {
                     })?;
                 }
             }
-            Effect::Settle => {
-                if let Some(entry) = self.entry.take() {
-                    entry.remove();
-                }
-            }
+            Effect::Settle => self.settle(),
             Effect::Job {
                 id,
                 kind,
@@ -540,11 +668,11 @@ impl Engine {
                 context,
             } => self.job(id, kind, format, context),
             Effect::Copy { text, current } => {
-                let copied = self.parts.desktop.copy(&text);
-                if current {
-                    self.machine.copied(copied.clone());
+                let ending = self.on_screen.as_ref().map(|state| state.phase) != Some(Phase::Done);
+                if current && ending {
+                    self.awaits_copy = Some(Instant::now() + COPY_PATIENCE);
                 }
-                copied?;
+                self.copy(text, current, None);
             }
             Effect::Rename { from, title } => {
                 let renamed = naming::rename_unique(&from, &title)
@@ -552,8 +680,8 @@ impl Engine {
                 if let Some(finished) = &mut self.finished {
                     finished.spec.movie.clone_from(&renamed);
                 }
-                if let Some(entry) = &mut self.entry {
-                    entry.journal.spec.movie.clone_from(&renamed);
+                if let Some(entry) = self.entry.as_mut().or(self.unpolished.as_mut()) {
+                    entry.journal.moved_to(renamed.clone());
                     entry.save_or_warn();
                 }
                 self.machine.renamed(renamed);
@@ -592,9 +720,7 @@ impl Engine {
         let spawned = std::thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
-                let result = catch_unwind(AssertUnwindSafe(work))
-                    .unwrap_or_else(|_| Err("An internal error stopped this step".to_string()));
-                answer(result);
+                answer(attempt(work));
             });
         if let Err(error) = spawned {
             on_failure(Err(format!("No thread could be started: {error}")));
@@ -617,14 +743,23 @@ impl Engine {
         };
         self.machine.set_title(spec.title.clone());
         let (recorder, cancel) = (Arc::clone(&self.parts.recorder), self.interrupt.clone());
-        let tx = self.tx.clone();
+        let door = self.door.clone();
+        let (cleared, clear) = channel();
+        self.on_the_screen("Clearing the overlay", move |scene| {
+            scene.clear();
+            let _ = cleared.send(());
+        });
+        // The recorder gives up by itself well before that.
+        let (calls, limit) = (self.calls.clone(), self.limits.part * 4);
         self.work(
             "capture-start",
             move || {
+                let _running = calls.begin("Starting the recorder", limit);
+                await_clear(&clear, &cancel)?;
                 recorder.start(
                     &spec,
                     Box::new(move |reason| {
-                        let _ = tx.send(Msg::Died(run, reason));
+                        door.died(run, reason);
                     }),
                     &cancel,
                 )
@@ -687,10 +822,13 @@ impl Engine {
         let start = started.map(|recording| {
             let start_ns = recording.start_ns();
             self.began(start_ns);
+            let recorder = Lane::new("capture-recorder", Some(recording), &self.calls);
+            self.reel.load(run, recorder.clone());
             self.active = Some(Active {
-                recording,
-                input: None,
+                recorder,
                 settled: false,
+                listens: false,
+                over: CancellationToken::new(),
                 strokes: Vec::new(),
                 checkpoint: Instant::now(),
             });
@@ -706,9 +844,8 @@ impl Engine {
     }
 
     fn began(&mut self, start_ns: u64) {
-        let now = Self::now();
-        let ago_ms = now.monotonic_ns.saturating_sub(start_ns) / 1_000_000;
-        let now_ms = u64::try_from(now.local.timestamp_millis()).unwrap_or_default();
+        let ago_ms = monotonic_ns().saturating_sub(start_ns) / 1_000_000;
+        let now_ms = u64::try_from(Local::now().timestamp_millis()).unwrap_or_default();
         let began = now_ms.saturating_sub(ago_ms);
         self.machine.set_began(began);
         if let Some(entry) = &mut self.entry {
@@ -730,79 +867,120 @@ impl Engine {
                 if let Err(error) = entry.mark_discarded() {
                     warn!("{}", not_deleted(error));
                 }
-                self.discard_recording(recording, None, Some(entry));
+                self.discard_recording(
+                    &Lane::new("capture-recorder", Some(recording), &self.calls),
+                    Some(entry),
+                );
             }
-            (Ok(recording), None) => self.discard_recording(recording, None, None),
+            (Ok(recording), None) => self.discard_recording(
+                &Lane::new("capture-recorder", Some(recording), &self.calls),
+                None,
+            ),
             (Err(_), Some(entry)) => entry.remove(),
             (Err(_), None) => {}
         }
     }
 
-    fn show(&mut self, run: Run, start_ns: u64) -> Vec<Effect> {
-        // Before anything that waits for the screen: pictures are held in
-        // memory until then. A lock during the start has paused it by now.
-        if let Some(active) = &mut self.active {
-            active.recording.begin();
-        }
-        let Some(spec) = self.entry.as_ref().map(|entry| entry.journal.spec.clone()) else {
-            return Vec::new();
+    /// Has the stage start the input and open the overlay. Both can take
+    /// seconds; [`Msg::Shown`] says how it went.
+    fn show(&mut self, run: Run, start_ns: u64) {
+        let (Some(active), Some(entry)) = (&mut self.active, &self.entry) else {
+            return;
         };
+        // Pictures are held in memory until then. A lock during the start has
+        // paused it by now.
+        active
+            .recorder
+            .call("Beginning the recording", self.limits.part, |tape| {
+                if let Some(recording) = tape {
+                    recording.begin();
+                }
+            });
+        let over = active.over.clone();
+        let spec = entry.journal.spec.clone();
         let clock = self
             .machine
             .clock()
             .cloned()
             .unwrap_or_else(|| CaptureClock::new(start_ns));
-        // A meeting shows no keys and has no drawing, so nothing is read.
-        let input = (spec.preset != Preset::Meeting).then(|| {
-            self.parts.input.start(InputSetup {
-                target: spec.target.clone(),
-                keys: spec.keys,
-                draw_key: self.machine.settings().draw_key.clone(),
-            })
-        });
-        let input = match input {
-            Some(Ok(input)) => {
-                input.pause();
-                for warning in input.warnings() {
-                    self.machine.warn(warning);
+        let can_draw = self.machine.can_draw();
+        let draw_key = self.machine.settings().draw_key.clone();
+        let service = super::ServiceHandle::for_run(self.door.clone(), run);
+        let (tx, screen, limit) = (self.tx.clone(), self.screen.clone(), self.limits.part);
+        let (input, gate) = (Arc::clone(&self.parts.input), Arc::clone(&self.input.gate));
+        self.input
+            .ears
+            .call("Starting the input", limit, move |ears| {
+                let mut warnings = Vec::new();
+                let mut feed = LiveFeed::default();
+                // A meeting shows no keys and has no drawing, so nothing is
+                // read.
+                if spec.preset != Preset::Meeting && !over.is_cancelled() {
+                    let setup = InputSetup {
+                        target: spec.target.clone(),
+                        keys: spec.keys,
+                        draw_key,
+                    };
+                    match attempt(|| input.start(setup)) {
+                        Ok(collector) => {
+                            feed = collector.feed();
+                            warnings = collector.warnings();
+                            ears.put_on(collector, &gate);
+                        }
+                        Err(error) => {
+                            warnings.push(format!("Clicks and keys were not recorded: {error}"));
+                        }
+                    }
                 }
-                self.warn_unguarded();
-                Some(input)
-            }
-            Some(Err(error)) => {
-                self.machine
-                    .warn(format!("Clicks and keys were not recorded: {error}"));
-                None
-            }
-            None => None,
+                let listens = ears.collector().is_some();
+                let setup = OverlaySetup {
+                    clock,
+                    preset: spec.preset,
+                    target: spec.target,
+                    output: spec.output,
+                    keys: spec.keys,
+                    can_draw,
+                    feed,
+                };
+                screen.call("Opening the overlay", limit, move |scene| {
+                    let overlay = if over.is_cancelled() {
+                        Ok(())
+                    } else {
+                        attempt(|| scene.show(setup, service))
+                    };
+                    let shown = Shown {
+                        warnings,
+                        listens,
+                        overlay,
+                    };
+                    let _ = tx.send(Msg::Shown(run, shown));
+                });
+            });
+    }
+
+    fn shown(&mut self, shown: Shown) -> Vec<Effect> {
+        for warning in shown.warnings {
+            self.machine.warn(warning);
+        }
+        // Stopped before it was up.
+        let Some(active) = &mut self.active else {
+            return Vec::new();
         };
-        let shown = self.parts.overlay.show(
-            OverlaySetup {
-                clock,
-                preset: spec.preset,
-                target: spec.target,
-                output: spec.output,
-                keys: spec.keys,
-                can_draw: self.machine.can_draw(),
-                feed: input.as_ref().map(|input| input.feed()).unwrap_or_default(),
-            },
-            super::ServiceHandle::for_run(self.tx.clone(), run),
-        );
-        if let Some(active) = &mut self.active {
-            active.input = input;
+        active.settled = true;
+        active.listens = shown.listens;
+        if shown.listens {
+            self.warn_unguarded();
         }
-        // Goes behind everything that arrived while the overlay opened, such
-        // as the session locking.
-        let _ = self.tx.send(Msg::Settled(run));
-        if let Err(error) = shown {
-            if spec.preset == Preset::Annotate {
-                return self
-                    .machine
-                    .abort(format!("The drawing overlay could not be opened: {error}"));
-            }
-            self.machine
-                .warn(format!("The overlay could not be opened: {error}"));
+        let Err(error) = shown.overlay else {
+            return Vec::new();
+        };
+        if self.machine.info().preset == Preset::Annotate {
+            return self
+                .machine
+                .abort(format!("The drawing overlay could not be opened: {error}"));
         }
+        self.machine
+            .warn(format!("The overlay could not be opened: {error}"));
         Vec::new()
     }
 
@@ -815,8 +993,7 @@ impl Engine {
     }
 
     fn finish(&mut self, run: Run, after: After, at_ns: u64, clock: CaptureClock) {
-        self.moved = Instant::now();
-        let (Some(mut active), Some(entry)) = (self.active.take(), &mut self.entry) else {
+        let (Some(active), Some(entry)) = (self.active.take(), &self.entry) else {
             self.work(
                 "capture-stop",
                 || Err("Nothing was recorded".to_string()),
@@ -824,58 +1001,79 @@ impl Engine {
             );
             return;
         };
-        // Nothing after the command belongs in the movie, least of all the
-        // overlay going away. Pausing twice changes nothing.
-        if let Some(input) = &active.input {
-            input.pause();
-        }
-        active.recording.pause(at_ns);
-        let strokes = self.parts.overlay.finish().unwrap_or(active.strokes);
-        entry.journal.after = after;
-        entry.journal.strokes = strokes;
-        entry.save_or_warn();
+        self.input.set_wanted(false);
+        self.reel.unload();
+        active.over.cancel();
+        let end_ms = clock.elapsed_ms(at_ns);
         let spec = entry.journal.spec.clone();
+        let limit = stop_limit(&spec, self.limits.stop);
         let recorder = Arc::clone(&self.parts.recorder);
-        let (recording, input) = (active.recording, active.input);
+        let (movie_out, movie) = channel();
+        active
+            .recorder
+            .call("Finishing the recording", limit, move |tape| {
+                let finished = match tape.take() {
+                    Some(recording) => attempt(|| recording.stop(at_ns)),
+                    None => Err("Nothing was recorded".to_string()),
+                };
+                let movie = finished
+                    .or_else(|error| salvage(recorder.as_ref(), &spec, error))
+                    .and_then(|movie| located(&spec, movie));
+                let _ = movie_out.send(movie.map_err(|error| {
+                    if end_ms == 0 && !spec.movie.exists() {
+                        NotFinished::Empty
+                    } else {
+                        NotFinished::Failed(error)
+                    }
+                }));
+            });
+        let (ink_out, ink) = channel();
+        self.on_the_screen("Closing the overlay", move |scene| {
+            scene.overlay.pause(at_ns);
+            let _ = ink_out.send(scene.finish());
+        });
+        let (events_out, events) = channel();
+        let gate = Arc::clone(&self.input.gate);
+        self.input
+            .ears
+            .call("Stopping the input", self.limits.part, move |ears| {
+                let collected = ears.take_off(&gate).map(|collector| collector.stop(&clock));
+                let _ = events_out.send(collected);
+            });
+        let closing = self.closing.clone();
         self.work(
             "capture-stop",
             move || {
-                let collected = input.map(|input| input.stop(&clock)).unwrap_or_default();
-                let finished = catch_unwind(AssertUnwindSafe(|| recording.stop()))
-                    .unwrap_or_else(|_| Err("The recorder failed".to_string()));
-                let movie = finished.or_else(|error| {
-                    if !std::fs::metadata(&spec.movie).is_ok_and(|file| file.len() > 0) {
-                        return Err(error);
-                    }
-                    warn!("repairing a recording that did not finish: {error}");
-                    recorder.recover(&spec).map_err(|_| {
-                        sentences(&[
-                            error,
-                            format!(
-                                "What was recorded is in {}, and the next start of the service \
-                                 tries to repair it",
-                                spec.movie.display()
-                            ),
-                        ])
-                    })
-                });
-                let movie = movie.and_then(|movie| located(&spec, movie));
-                let empty = clock.elapsed_ms(at_ns) == 0 && !spec.movie.exists();
-                Ok((
-                    collected,
-                    movie.map_err(|error| match empty {
-                        true => NotFinished::Empty,
-                        false => NotFinished::Failed(error),
-                    }),
-                ))
+                let movie = movie
+                    .recv()
+                    .unwrap_or_else(|_| Err("The recorder failed".to_string().into()));
+                // A lost part leaves nothing here, and what the journal has of
+                // it is kept.
+                Ok(Stopped {
+                    end_ms,
+                    strokes: wait_for(&ink, &closing).flatten(),
+                    collected: wait_for(&events, &closing),
+                    movie,
+                })
             },
             move |stopped| Msg::Stopped(run, stopped),
         );
+        // Last, because a busy disk must not hold up any of that.
+        if let Some(entry) = &mut self.entry {
+            entry.journal.after = after;
+            entry.journal.strokes = active.strokes;
+            entry.save_or_warn();
+        }
     }
 
     /// Puts a finished movie on record before anything else is tried.
     fn keep(&mut self, stopped: Result<Stopped, String>) -> Finish {
-        let (collected, movie) = match stopped {
+        let Stopped {
+            end_ms,
+            strokes,
+            collected,
+            movie,
+        } = match stopped {
             Ok(stopped) => stopped,
             Err(error) => {
                 self.leave_for_later();
@@ -885,17 +1083,34 @@ impl Engine {
         if movie.is_err() {
             self.leave_for_later();
         }
-        if let (Some(entry), Ok((movie, ..))) = (&mut self.entry, &movie) {
+        let mut movie = movie?;
+        if let Some(entry) = &mut self.entry {
+            // Part of the movie's warnings, so that a restart before the bundle
+            // is built does not forget them.
+            if strokes.is_none() {
+                let lost = "The overlay did not answer, so the last ink may be missing";
+                movie.0.warnings.push(lost.to_string());
+            }
+            if collected.is_none() {
+                let lost = "The input did not answer, so clicks and keys may be missing";
+                movie.0.warnings.push(lost.to_string());
+            }
+            if let Some(strokes) = strokes {
+                entry.journal.strokes = strokes;
+            }
+            if let Some(collected) = collected {
+                entry.journal.collected = Some(collected.unwrap_or_default());
+            }
+            entry.journal.end_ms = Some(end_ms);
             entry.journal.reached = Reached::Finished;
-            entry.journal.movie = Some(movie.clone());
-            entry.journal.collected = Some(collected);
+            entry.journal.movie = Some(movie.0.clone());
             entry.save_or_warn();
             self.finished = Some(Finished {
                 spec: entry.journal.spec.clone(),
-                movie: movie.clone(),
+                movie: movie.0.clone(),
             });
         }
-        movie
+        Ok(movie)
     }
 
     /// Keeps the journal of a movie that could not be finished, if there is
@@ -911,41 +1126,53 @@ impl Engine {
     /// Marks the recording as gone and leaves deleting it to a worker. Fails
     /// when a crash before that could bring it back.
     fn discard(&mut self) -> Result<(), String> {
-        // Closed here rather than on the worker, so a new recording's overlay
-        // cannot be the one that gets closed.
-        self.parts.overlay.finish();
+        self.input.set_wanted(false);
+        self.reel.unload();
+        if let Some(active) = &self.active {
+            active.over.cancel();
+        }
+        self.on_the_screen("Closing the overlay", |scene| {
+            scene.finish();
+        });
+        let gate = Arc::clone(&self.input.gate);
+        self.input
+            .ears
+            .call("Stopping the input", self.limits.part, move |ears| {
+                drop(ears.take_off(&gate));
+            });
         let mut entry = self.entry.take();
         let marked = entry.as_mut().map_or(Ok(()), Entry::mark_discarded);
         if let Some(active) = self.active.take() {
-            self.discard_recording(active.recording, active.input, entry);
+            self.discard_recording(&active.recorder, entry);
         } else if let Some(entry) = entry {
             entry.remove();
         }
         marked.map_err(not_deleted)
     }
 
-    fn discard_recording(
-        &mut self,
-        recording: Box<dyn Recording>,
-        input: Option<Box<dyn Collecting>>,
-        entry: Option<Entry>,
-    ) {
-        self.work(
-            "capture-discard",
-            move || {
-                drop(input);
-                recording.discard();
-                if let Some(entry) = entry {
+    fn discard_recording(&mut self, recorder: &Lane<Tape>, entry: Option<Entry>) {
+        self.workers += 1;
+        let tx = self.tx.clone();
+        recorder.call(
+            "Deleting the recording",
+            self.limits.part * 4,
+            move |tape| {
+                let deleted = attempt(|| {
+                    if let Some(recording) = tape.take() {
+                        recording.discard();
+                    }
+                    Ok(())
+                });
+                // A journal that stays has the movie deleted at the next start.
+                if let (Ok(()), Some(entry)) = (deleted, entry) {
                     entry.remove();
                 }
-                Ok(())
+                let _ = tx.send(Msg::Discarded);
             },
-            |_| Msg::Discarded,
         );
     }
 
     fn analyse(&mut self, run: Run) -> Vec<Effect> {
-        self.moved = Instant::now();
         let provider = self.sources.narration();
         let Some(entry) = &mut self.entry else {
             return self
@@ -962,10 +1189,14 @@ impl Engine {
         self.interrupt = CancellationToken::new();
         let (pipeline, cancel) = (Arc::clone(&self.parts.pipeline), self.interrupt.clone());
         let tx = self.tx.clone();
+        let running = self
+            .calls
+            .begin("Building the bundle", self.limits.analysis);
         self.work(
             "capture-analyse",
             move || {
                 let progress = move |progress| {
+                    running.moved();
                     let _ = tx.send(Msg::Progress(run, progress));
                 };
                 pipeline.run(input, &progress, &cancel)
@@ -1030,7 +1261,7 @@ impl Engine {
 
     /// On an error the journal stays where it was, for another try.
     fn record_hand_off(&mut self, context: &JobContext) -> Result<Entry, String> {
-        let mut entry = match self.entry.take() {
+        let mut entry = match self.entry.take().or_else(|| self.unpolished.take()) {
             Some(entry) => entry,
             None => {
                 let finished = self
@@ -1046,7 +1277,7 @@ impl Engine {
             }
         };
         let before = entry.journal.reached;
-        entry.journal.spec.movie.clone_from(&context.recording);
+        entry.journal.moved_to(context.recording.clone());
         entry.journal.reached = Reached::HandingOff;
         if let Err(error) = entry.save() {
             entry.journal.reached = before;
@@ -1063,8 +1294,20 @@ impl Engine {
         recording: PathBuf,
         finished: Result<JobOutput, Failure>,
     ) -> Vec<Effect> {
-        if let Some(entry) = entry {
-            entry.remove();
+        if let Some(mut entry) = entry {
+            // A movie that is still to be finished is finished where it is now.
+            if let Ok(JobOutput {
+                recording: Some(moved),
+                ..
+            }) = &finished
+            {
+                entry.journal.moved_to(moved.clone());
+            }
+            let shown = matches!(&self.finished, Some(finished) if finished.spec.id == entry.journal.spec.id);
+            let left = entry.retire();
+            if shown {
+                self.unpolished = left;
+            }
         }
         if let Err(Failure { message, .. }) = &finished {
             warn!(recording = %recording.display(), "a capture job failed: {message}");
@@ -1131,7 +1374,7 @@ impl Engine {
                 break;
             };
             match msg {
-                Msg::Command(_, answer) => {
+                Msg::Command(_, _, _, answer) => {
                     answer(Err("The capture service is shutting down".to_string()));
                 }
                 Msg::Started(run, started) => {
@@ -1161,6 +1404,12 @@ impl Engine {
                         warn!("{error}");
                     }
                 }
+                Msg::Copied(_, _, copied, answer) => {
+                    self.workers -= 1;
+                    if let Some(answer) = answer {
+                        answer(copied);
+                    }
+                }
                 Msg::Picked(..) | Msg::Discarded | Msg::RecoveryEnded => {
                     self.workers -= 1;
                 }
@@ -1170,10 +1419,11 @@ impl Engine {
                 | Msg::Drawing(..)
                 | Msg::Strokes(..)
                 | Msg::Died(..)
-                | Msg::Locked(_)
-                | Msg::Asleep(_)
-                | Msg::LockRequested
-                | Msg::Settled(_)
+                | Msg::Locked(..)
+                | Msg::Asleep(..)
+                | Msg::LockRequested(_)
+                | Msg::Shown(..)
+                | Msg::Heard(..)
                 | Msg::Guarded(_)
                 | Msg::Progress(..)
                 | Msg::ShutDown => {}
@@ -1183,10 +1433,10 @@ impl Engine {
             let nothing_left = match entry.journal.reached {
                 Reached::Recording => entry.journal.content() == Content::None,
                 Reached::Finished => entry.journal.after == After::Keep,
-                Reached::HandingOff | Reached::Discarded => false,
+                Reached::HandingOff | Reached::Unpolished | Reached::Discarded => false,
             };
             if nothing_left {
-                entry.remove();
+                entry.retire();
             } else {
                 entry.journal.clean = true;
                 entry.save_or_warn();
@@ -1196,9 +1446,117 @@ impl Engine {
 
     fn settle(&mut self) {
         if let Some(entry) = self.entry.take() {
-            entry.remove();
+            self.unpolished = entry.retire();
         }
     }
+}
+
+/// Waits until the last recording's overlay is off the screen, so it is not in
+/// the first picture. One that is stuck does not stop a new recording.
+fn await_clear(clear: &Receiver<()>, cancel: &CancellationToken) -> Result<(), String> {
+    let deadline = Instant::now() + CLEAR_LIMIT;
+    while !cancel.is_cancelled() {
+        match clear.recv_timeout(Duration::from_millis(20)) {
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(RecvTimeoutError::Timeout) => {
+                warn!("recording without waiting for the last overlay to go");
+                return Ok(());
+            }
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+    Err("the recording was cancelled".to_string())
+}
+
+fn is_news(last: Option<&State>, state: &State) -> bool {
+    last.is_none_or(|last| {
+        last.elapsed_ms / 1000 != state.elapsed_ms / 1000
+            || State {
+                elapsed_ms: last.elapsed_ms,
+                ..state.clone()
+            } != *last
+    })
+}
+
+/// Taking out what came after a stop that was handled late copies the whole
+/// movie, and repairing it if that failed copies it again. Being ended during
+/// either is safe: the movie stays, and recovery finishes it.
+fn stop_limit(spec: &RecordingSpec, at_least: Duration) -> Duration {
+    let bytes = std::fs::metadata(&spec.movie).map_or(0, |file| file.len());
+    at_least + Duration::from_secs(2 * bytes / SLOW_DISK_BYTES_PER_SECOND)
+}
+
+fn salvage(recorder: &dyn Recorder, spec: &RecordingSpec, error: String) -> Result<Movie, String> {
+    if !std::fs::metadata(&spec.movie).is_ok_and(|file| file.len() > 0) {
+        return Err(error);
+    }
+    warn!("repairing a recording that did not finish: {error}");
+    recorder.recover(spec).map_err(|_| {
+        sentences(&[
+            error,
+            format!(
+                "What was recorded is in {}, and the next start of the service tries to repair it",
+                spec.movie.display()
+            ),
+        ])
+    })
+}
+
+/// Waits for a part that has a deadline of its own on its lane. When the
+/// service ends, which a missed deadline causes too, it waits only a little.
+fn wait_for<T>(answer: &Receiver<T>, closing: &CancellationToken) -> Option<T> {
+    let mut patience = CLOSING_PATIENCE;
+    loop {
+        match answer.recv_timeout(CLOSING_POLL) {
+            Ok(answer) => return Some(answer),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) if closing.is_cancelled() => {
+                patience = patience.checked_sub(CLOSING_POLL)?;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// What is on screen, as the thread that waits for it knows it.
+struct Scene {
+    overlay: Arc<dyn Overlay>,
+    shown: bool,
+}
+
+impl Scene {
+    fn new(overlay: Arc<dyn Overlay>) -> Self {
+        Self {
+            overlay,
+            shown: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.shown = false;
+        self.overlay.clear();
+    }
+
+    fn show(&mut self, setup: OverlaySetup, service: super::ServiceHandle) -> Result<(), String> {
+        self.shown = true;
+        self.overlay.show(setup, service)
+    }
+
+    /// Closes the overlay. `None` when it cannot say what was drawn. One that
+    /// never opened still remembers the last recording, so it is not asked.
+    fn finish(&mut self) -> Option<Vec<Stroke>> {
+        if std::mem::take(&mut self.shown) {
+            self.overlay.finish()
+        } else {
+            Some(Vec::new())
+        }
+    }
+}
+
+/// Runs a part's code; a panic in it is an error like any other.
+fn attempt<T>(step: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(step))
+        .unwrap_or_else(|_| Err("An internal error stopped this step".to_string()))
 }
 
 fn not_noted(error: &anyhow::Error) -> String {
@@ -1227,22 +1585,34 @@ fn pipeline_input(
         None => {
             let bundle = pipeline.allocate(entry.journal.spec.created_at_ms)?;
             entry.journal.bundle = Some(bundle.clone());
-            entry.save_or_warn();
+            if let Err(error) = entry.save() {
+                // After a crash nobody would know of it, and build another.
+                entry.journal.bundle = None;
+                pipeline.clear_unfinished(&bundle);
+                return Err(format!("its folder could not be noted: {error:#}"));
+            }
             bundle
         }
     };
     let journal = &entry.journal;
     let spec = &journal.spec;
     let movie = journal.movie.clone();
-    let collected = journal.collected.clone().unwrap_or_default();
+    let duration_ms = movie.as_ref().map_or(0, |movie| movie.duration_ms);
+    let mut strokes = journal.strokes.clone();
+    let mut collected = journal.collected.clone().unwrap_or_default();
+    cut_off(
+        &mut strokes,
+        &mut collected,
+        journal.end_ms.unwrap_or(duration_ms),
+    );
     Ok(PipelineInput {
         bundle,
         session: Session {
             created_at_ms: spec.created_at_ms,
-            duration_ms: movie.as_ref().map_or(0, |movie| movie.duration_ms),
+            duration_ms,
             title: spec.title.clone(),
             target: spec.target.clone(),
-            strokes: journal.strokes.clone(),
+            strokes,
             events: collected.events,
             cursor: collected.cursor,
             windows: collected.windows,
@@ -1254,6 +1624,24 @@ fn pipeline_input(
             .filter(|_| movie.is_some_and(|movie| movie.narrated)),
         provider,
     })
+}
+
+/// Leaves out what is from after the end of the recording. A part that heard of
+/// the stop late may have gone on for a while.
+fn cut_off(strokes: &mut Vec<Stroke>, collected: &mut Collected, end_ms: u64) {
+    strokes.retain_mut(|stroke| {
+        stroke.points.retain(|point| point.t <= end_ms);
+        stroke.t1 = stroke.t1.min(end_ms);
+        stroke.t0 <= end_ms && !stroke.points.is_empty()
+    });
+    collected.events.retain_mut(|event| {
+        if let Event::Drag { t1, .. } | Event::Keys { t1, .. } = event {
+            *t1 = (*t1).min(end_ms);
+        }
+        event.time() <= end_ms
+    });
+    collected.cursor.retain(|sample| sample.t <= end_ms);
+    collected.windows.retain(|snapshot| snapshot.t <= end_ms);
 }
 
 fn missing_transcript(input: &PipelineInput) -> Option<String> {
@@ -1272,6 +1660,10 @@ fn recover(
     cancel: &CancellationToken,
 ) -> Result<Option<Recovery>, String> {
     let spec = entry.journal.spec.clone();
+    if entry.journal.reached == Reached::Unpolished {
+        polish(parts, entry);
+        return Ok(None);
+    }
     match entry.journal.content() {
         Content::Some => {}
         // A finished hand-off may well have moved it.
@@ -1302,22 +1694,16 @@ fn recover(
     if entry.journal.attempts >= MAX_RECOVERIES {
         return lost(entry, "Recovering it crashed the capture service");
     }
-    entry.journal.attempts += 1;
-    entry.save_or_warn();
-
     let cut_short = entry.journal.reached == Reached::Recording;
     if entry.journal.movie.is_none() {
-        match catch_unwind(AssertUnwindSafe(|| parts.recorder.recover(&spec))) {
-            Ok(Ok(movie)) => {
+        match repair(parts.recorder.as_ref(), &mut entry) {
+            Ok(movie) => {
                 entry.journal.movie = Some(movie);
                 entry.journal.reached = Reached::Finished;
                 entry.save_or_warn();
             }
-            Ok(Err(error)) if error.useless => return lost(entry, &error.message),
-            Ok(Err(error)) => {
-                // It ended well, so it does not count towards the crashes.
-                entry.journal.attempts -= 1;
-                entry.save_or_warn();
+            Err(error) if error.useless => return lost(entry, &error.message),
+            Err(error) => {
                 return Err(sentences(&[
                     format!("The recording {} could not be recovered yet", spec.title),
                     error.message,
@@ -1327,13 +1713,13 @@ fn recover(
                     ),
                 ]));
             }
-            Err(_) => return lost(entry, "The recorder failed"),
         }
     }
     let movie = entry.journal.movie.clone().unwrap_or(Movie {
         duration_ms: 0,
         narrated: false,
-        warning: None,
+        unfinished: false,
+        warnings: Vec::new(),
     });
 
     let mut warnings = vec![if entry.journal.clean {
@@ -1341,7 +1727,10 @@ fn recover(
     } else {
         "Recovered after the capture service stopped unexpectedly".to_string()
     }];
-    warnings.extend(movie.warning.clone());
+    warnings.extend(movie.warnings.clone());
+    if movie.unfinished {
+        warnings.push(UNFINISHED.to_string());
+    }
     if cut_short && entry.journal.after == After::Bundle {
         warnings.push(
             if entry.journal.collected.is_some() {
@@ -1359,6 +1748,8 @@ fn recover(
     }
     let mut bundle = None;
     let mut clipboard = None;
+    entry.journal.attempts += 1;
+    entry.save_or_warn();
     if entry.journal.after == After::Bundle {
         let done = entry
             .journal
@@ -1434,13 +1825,59 @@ fn recover(
         return Ok(Some(Recovery {
             recovered,
             entry: Some(entry),
+            unpolished: None,
             finished,
         }));
     }
-    entry.remove();
+    let entry = entry.retire();
     Ok(Some(Recovery {
         recovered,
         entry: None,
+        unpolished: entry,
         finished,
     }))
+}
+
+/// Finishes a movie that had no room before. The recording was shown, bundled
+/// and handed over long ago, so nobody is told.
+fn polish(parts: &Parts, mut entry: Entry) {
+    let spec = entry.journal.spec.clone();
+    match entry.journal.content() {
+        Content::Some if entry.journal.attempts < MAX_RECOVERIES => {}
+        Content::Unreachable => return,
+        // It is gone, or finishing it crashes. It plays as it is.
+        _ => return entry.remove(),
+    }
+    match repair(parts.recorder.as_ref(), &mut entry) {
+        Ok(movie) => {
+            entry.journal.movie = Some(movie);
+            if entry.retire().is_none() {
+                info!(recording = %spec.movie.display(), "finished a movie that had no room");
+            }
+        }
+        Err(error) if error.useless => {
+            warn!(recording = %spec.movie.display(), "a movie cannot be finished: {}", error.message);
+            entry.remove();
+        }
+        Err(error) => {
+            warn!(recording = %spec.movie.display(), "a movie is still unfinished: {}", error.message);
+        }
+    }
+}
+
+/// Has the recorder repair the movie. A crash or a panic in it counts towards
+/// [`MAX_RECOVERIES`]; an error it reports itself does not.
+fn repair(recorder: &dyn Recorder, entry: &mut Entry) -> Result<Movie, Unrecovered> {
+    entry.journal.attempts += 1;
+    entry.save_or_warn();
+    let spec = entry.journal.spec.clone();
+    let Ok(repaired) = catch_unwind(AssertUnwindSafe(|| recorder.recover(&spec))) else {
+        return Err(Unrecovered {
+            message: "The recorder failed".to_string(),
+            useless: false,
+        });
+    };
+    entry.journal.attempts -= 1;
+    entry.save_or_warn();
+    repaired
 }

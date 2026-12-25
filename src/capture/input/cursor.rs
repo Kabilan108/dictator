@@ -1,18 +1,17 @@
-//! The pointer's position and the session's keymap, over Wayland.
+//! The pointer's position, over Wayland.
 //!
 //! A cursor capture session reports where the pointer is without a surface,
-//! a grab or a captured frame. Binding the seat's keyboard only yields its
-//! keymap: without a focused surface no key ever arrives here.
+//! a grab or a captured frame.
 
 use std::fs::File;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::FileExt;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
@@ -23,57 +22,51 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
 };
 
-use super::keys::RepeatRate;
+use super::socket::{self, Deadline};
 
-/// Real keymaps are around 60 KiB.
-const KEYMAP_LIMIT: u32 = 4 << 20;
-
-pub(super) enum Seen {
-    /// Pixels of the output as displayed; `None` when the pointer left it or
-    /// was hidden.
-    Pointer(Option<(i32, i32)>),
-    Keymap(String),
-    Repeat(RepeatRate),
-}
-
-pub(super) type OnSeen = Box<dyn FnMut(Seen) + Send>;
+/// Hears pixels of the output as displayed, or `None` when the pointer left
+/// it or was hidden.
+pub(super) type OnMoved = Box<dyn FnMut(Option<(i32, i32)>) + Send>;
 
 struct Session {
     output_name: String,
     output: Option<wl_output::WlOutput>,
     pointer: Option<wl_pointer::WlPointer>,
-    keyboard: Option<wl_keyboard::WlKeyboard>,
-    on_seen: OnSeen,
+    on_moved: OnMoved,
 }
 
-/// Connects to the session's compositor. The caller keeps a clone of the
-/// socket: shutting that down is what ends a wait for a compositor that does
-/// not answer.
-pub(super) fn connect() -> std::io::Result<UnixStream> {
-    let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
-    let display = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY").ok_or_else(missing)?);
+/// The session's compositor.
+pub(super) fn display_path() -> Option<PathBuf> {
+    let display = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY")?);
     if display.is_absolute() {
-        return UnixStream::connect(display);
+        return Some(display);
     }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(missing)?;
-    UnixStream::connect(PathBuf::from(runtime).join(display))
+    Some(PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(display))
 }
 
-/// Runs until `stop` is readable or the compositor goes away. `ready` hears
+/// The caller keeps a clone of the socket: shutting that down is what ends a
+/// start that a compositor does not answer.
+pub(super) fn connect(path: &Path, deadline: Deadline) -> io::Result<(Connection, UnixStream)> {
+    let stream = socket::connect(path, deadline)?;
+    let clone = stream.try_clone()?;
+    let connection = Connection::from_socket(stream).map_err(io::Error::other)?;
+    Ok((connection, clone))
+}
+
+/// Runs until `stop` is sent or the compositor goes away. `ready` hears
 /// once whether the pointer can be followed.
 pub(super) fn run(
     connection: &Connection,
     output_name: String,
-    stop: RawFd,
+    stop: &Signal,
     ready: &Sender<Result<(), String>>,
-    on_seen: OnSeen,
+    on_moved: OnMoved,
 ) {
     let session = Session {
         output_name,
         output: None,
         pointer: None,
-        keyboard: None,
-        on_seen,
+        on_moved,
     };
     let (mut queue, mut session, problem) = match open(connection, session) {
         Ok(opened) => opened,
@@ -84,7 +77,7 @@ pub(super) fn run(
     };
     let _ = ready.send(problem.map_or(Ok(()), Err));
     while turn(&mut queue, &mut session, stop) {}
-    (session.on_seen)(Seen::Pointer(None));
+    (session.on_moved)(None);
 }
 
 type Opened = (EventQueue<Session>, Session, Option<String>);
@@ -102,7 +95,7 @@ fn open(connection: &Connection, mut session: Session) -> Result<Opened, String>
         }
     });
     let _: Option<wl_seat::WlSeat> = globals.bind(&handle, 4..=7, ()).ok();
-    // Names and capabilities, then the keymap of the keyboard bound on them.
+    // Names and capabilities come with the first answers.
     queue
         .roundtrip(&mut session)
         .map_err(|e| gone(e.to_string()))?;
@@ -145,14 +138,15 @@ fn follow(
     Ok(())
 }
 
-fn turn(queue: &mut EventQueue<Session>, session: &mut Session, stop: RawFd) -> bool {
+/// Waits for news and hands it out; false to stop.
+fn turn(queue: &mut EventQueue<Session>, session: &mut Session, stop: &Signal) -> bool {
     if queue.dispatch_pending(session).is_err() || queue.flush().is_err() {
         return false;
     }
     let Some(guard) = queue.prepare_read() else {
         return true;
     };
-    let mut polled = [stop, guard.connection_fd().as_raw_fd()].map(|fd| libc::pollfd {
+    let mut polled = [stop.raw(), guard.connection_fd().as_raw_fd()].map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
@@ -160,23 +154,9 @@ fn turn(queue: &mut EventQueue<Session>, session: &mut Session, stop: RawFd) -> 
     // SAFETY: `polled` is a valid array of two entries.
     let ready = unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) };
     if ready < 0 {
-        return std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
+        return io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
     }
-    if polled[0].revents != 0 {
-        return false;
-    }
-    guard.read().is_ok()
-}
-
-fn read_keymap(fd: OwnedFd, size: u32) -> Option<String> {
-    if size > KEYMAP_LIMIT {
-        return None;
-    }
-    let mut bytes = vec![0; size as usize];
-    File::from(fd).read_exact_at(&mut bytes, 0).ok()?;
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    bytes.truncate(end);
-    String::from_utf8(bytes).ok()
+    polled[0].revents == 0 && guard.read().is_ok()
 }
 
 impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for Session {
@@ -190,8 +170,8 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for Session {
     ) {
         use ext_image_copy_capture_cursor_session_v1::Event;
         match event {
-            Event::Position { x, y } => (session.on_seen)(Seen::Pointer(Some((x, y)))),
-            Event::Leave => (session.on_seen)(Seen::Pointer(None)),
+            Event::Position { x, y } => (session.on_moved)(Some((x, y))),
+            Event::Leave => (session.on_moved)(None),
             _ => {}
         }
     }
@@ -232,39 +212,6 @@ impl Dispatch<wl_seat::WlSeat, ()> for Session {
         if capabilities.contains(wl_seat::Capability::Pointer) && session.pointer.is_none() {
             session.pointer = Some(seat.get_pointer(handle, ()));
         }
-        if capabilities.contains(wl_seat::Capability::Keyboard) && session.keyboard.is_none() {
-            session.keyboard = Some(seat.get_keyboard(handle, ()));
-        }
-    }
-}
-
-impl Dispatch<wl_keyboard::WlKeyboard, ()> for Session {
-    fn event(
-        session: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
-        event: wl_keyboard::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_keyboard::Event::Keymap {
-                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
-                fd,
-                size,
-            } => {
-                if let Some(keymap) = read_keymap(fd, size) {
-                    (session.on_seen)(Seen::Keymap(keymap));
-                }
-            }
-            wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                (session.on_seen)(Seen::Repeat(RepeatRate {
-                    delay_ms: delay.max(0) as u32,
-                    per_second: rate.max(0) as u32,
-                }));
-            }
-            _ => {}
-        }
     }
 }
 
@@ -285,27 +232,38 @@ delegate_noop!(Session: ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(Session: ExtImageCaptureSourceV1);
 delegate_noop!(Session: ExtImageCopyCaptureManagerV1);
 
-/// An eventfd that ends the input threads.
-pub(super) struct StopSignal(File);
+/// An eventfd: a call to threads that wait in `poll`. Without one, when the
+/// system has no descriptors left, it stays silent.
+pub(super) struct Signal(Option<File>);
 
-impl StopSignal {
-    pub(super) fn new() -> std::io::Result<Self> {
-        use std::os::fd::FromRawFd;
+impl Signal {
+    pub(super) fn new() -> Self {
         // SAFETY: a plain system call; the descriptor is owned from here on.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `fd` was just opened and nothing else owns it.
-        Ok(Self(unsafe { File::from_raw_fd(fd) }))
+        let file = unsafe {
+            let fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
+            (fd >= 0).then(|| File::from_raw_fd(fd))
+        };
+        Self(file)
+    }
+
+    pub(super) fn works(&self) -> bool {
+        self.0.is_some()
     }
 
     pub(super) fn raw(&self) -> RawFd {
-        self.0.as_fd().as_raw_fd()
+        self.0.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
 
     pub(super) fn send(&self) {
-        use std::io::Write;
-        let _ = (&self.0).write_all(&1_u64.to_ne_bytes());
+        if let Some(mut file) = self.0.as_ref() {
+            let _ = file.write_all(&1_u64.to_ne_bytes());
+        }
+    }
+
+    /// Makes it silent again.
+    pub(super) fn clear(&self) {
+        if let Some(mut file) = self.0.as_ref() {
+            let _ = file.read_exact(&mut [0; 8]);
+        }
     }
 }

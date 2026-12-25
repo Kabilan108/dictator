@@ -117,8 +117,11 @@ events, saved every 15 seconds.
 - A recording that was cancelled stays cancelled, and so does a bundle.
 - A movie on a drive that is not there keeps its folder, and is recovered at the
   next start with the drive.
-- Finishing a movie that takes 5 minutes, or a bundle without progress for 10,
-  ends the process with an error. systemd starts it again, and it recovers.
+- The overlay, the input and the recorder each have a queue and a deadline for
+  every call: 20 seconds; 30 seconds and more for a large movie to be finished;
+  and 10 minutes for a bundle without progress. A call that passes its deadline
+  hangs for good, so the process ends with status 1. systemd starts it again
+  (`Restart=on-failure`), and it recovers.
 - A movie that cannot be repaired yet, because the disk is full for example, is
   tried again at every start.
 - A movie with nothing to save in it, or whose recovery crashes twice, is given up. The movie stays, and the
@@ -152,8 +155,10 @@ The Rune app must:
 1. Call `inbox.set_waker(waker)` from `AppSpec::setup`.
 2. In `poll`, handle `inbox.next()` until it returns `None`.
 3. Answer every request that has a `reply`: `Pick` when the user chose or backed
-   out (with the target and the whole output's global rectangle), `Show` when the overlay is up (within 5 seconds), `Finish` at once with
-   every stroke (within 2 seconds). Dropping a reply counts as a failure.
+   out (with the target and the whole output's global rectangle), `Clear` when the
+   last recording's overlay is off the screen (within 2 seconds), `Show` when the
+   overlay is up (within 5 seconds), `Finish` at once with every stroke (within 4
+   seconds). Dropping a reply counts as a failure.
 4. Close the picker on `StopPicking` and leave the main loop on `Quit`.
 5. Between `Show` and `Finish`, use the `ServiceHandle` it was given:
    `send(command)` for the capsule's buttons, `set_drawing(active, pen)` when

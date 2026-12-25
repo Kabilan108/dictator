@@ -2,6 +2,7 @@
 //! input from the service and the input slice, the overlay's own pointer and
 //! keyboard while drawing, and time.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rune::{
@@ -21,6 +22,7 @@ use super::drawing::Drawing;
 use super::geometry::Area;
 use super::keys::{Fit, Keys};
 use super::marks;
+use super::opening::{Opened, Opening};
 use super::spring::MAX_STEP;
 use super::{Input, Link, Output, Setup};
 
@@ -37,6 +39,7 @@ pub(super) type Reply = std::sync::mpsc::Sender<Vec<Stroke>>;
 pub(super) enum Surface {
     TakeKeys,
     ReleaseKeys,
+    Show,
     Hide,
 }
 
@@ -49,6 +52,7 @@ pub(super) enum Backdrop {
 }
 
 struct Session {
+    setup: Setup,
     area: Area,
     clock: CaptureClock,
     keys_shown: KeyDisplay,
@@ -70,6 +74,10 @@ pub(super) struct Step {
     pub(super) wake: Option<Duration>,
 }
 
+/// The strokes in the data, where any thread can read them: a UI that hangs
+/// cannot be asked for them.
+pub(super) type Ledger = Arc<Mutex<Vec<(u64, Stroke)>>>;
+
 /// A recording that is over, once the last input has come through.
 #[derive(Default)]
 struct Finishing {
@@ -80,6 +88,11 @@ struct Finishing {
 #[derive(Default)]
 pub struct Stage {
     pub(super) link: Option<Link>,
+    opening: Opening,
+    /// The recording whose overlay never opened. How it ended can still be
+    /// shown, on a surface of its own.
+    unseen: Option<Setup>,
+    pub(super) ledger: Ledger,
     session: Option<Session>,
     drawing: Drawing,
     pub(super) board: Board,
@@ -184,14 +197,10 @@ impl Stage {
         }
     }
 
-    /// Starts a recording's overlay from nothing.
-    pub(super) fn open(&mut self, setup: &Setup) {
-        let area = Area::new(&setup.target, setup.output);
-        let reading = Reading {
-            can_draw: setup.can_draw,
-            typing: setup.keys == KeyDisplay::All,
-            ..Reading::default()
-        };
+    /// Starts a recording's overlay from nothing. Returns the number that
+    /// [`Self::presented`] and [`Self::unopened`] know this show by.
+    pub(super) fn open(&mut self, setup: &Setup, opened: Opened) -> u64 {
+        let show = self.opening.begin(opened);
         if self.finishing.is_some() {
             self.finish((self.now * NS) as u64);
         }
@@ -202,24 +211,15 @@ impl Stage {
                 pen: false,
             });
         }
+        // What an earlier show still asked of the surface is not for this one.
+        self.surface
+            .retain(|request| !matches!(request, Surface::Show | Surface::Hide));
+        self.ledger().clear();
         *self = Self {
-            session: Some(Session {
-                area,
-                clock: setup.clock.clone(),
-                keys_shown: setup.keys,
-                can_draw: setup.can_draw,
-                capsule: Capsule::new(&area, &reading),
-                // The session may have locked while the recording started.
-                phase: if setup.clock.is_paused() {
-                    Phase::Paused
-                } else {
-                    Phase::Recording
-                },
-                finished: false,
-                progress: None,
-                ending: None,
-            }),
+            session: Some(Session::new(setup)),
+            ledger: Arc::clone(&self.ledger),
             link: self.link.take(),
+            opening: std::mem::take(&mut self.opening),
             dark: self.dark,
             backdrop: self.backdrop,
             out: std::mem::take(&mut self.out),
@@ -227,16 +227,94 @@ impl Stage {
             now: self.now,
             ..Self::default()
         };
+        show
+    }
+
+    pub(super) fn waits_for(&self, show: u64) -> bool {
+        self.opening.waits_for(show)
+    }
+
+    /// The surface has shown this show's first frame.
+    pub(super) fn presented(&mut self, show: u64) {
+        if self.opening.waits_for(show) {
+            self.opening.end(Ok(()));
+        }
+    }
+
+    /// This show will not come to anything, so nothing of it stays to appear
+    /// later. Says whether it was still waited for.
+    pub(super) fn unopened(&mut self, show: u64, why: String, now_ns: u64) -> bool {
+        if !self.opening.waits_for(show) {
+            return false;
+        }
+        self.disarm(now_ns);
+        self.end_opening(why);
+        self.finish(now_ns);
+        true
+    }
+
+    /// If the overlay is not up yet, it will not come up any more.
+    fn end_opening(&mut self, why: String) {
+        if !self.opening.pending() {
+            return;
+        }
+        self.unseen = self.session.take().map(|session| session.setup);
+        self.surface.push(Surface::Hide);
+        self.opening.end(Err(why));
+    }
+
+    /// Nothing more of a recording whose overlay never opened is to be shown.
+    pub(super) fn forget(&mut self) {
+        self.unseen = None;
+    }
+
+    /// Leaves nothing to draw.
+    pub(super) fn clear(&mut self, now_ns: u64) {
+        self.finish(now_ns);
+        self.forget();
+        self.session = None;
+        self.surface.retain(|request| *request != Surface::Show);
+        self.surface.push(Surface::Hide);
+    }
+
+    /// Shows how a recording ended whose overlay never opened. Nobody waits to
+    /// hear whether this comes up.
+    fn show_ending(&mut self, state: &State, now_ns: u64) {
+        match state.phase {
+            Phase::Processing | Phase::Done | Phase::Error => {
+                let Some(setup) = self.unseen.take() else {
+                    return;
+                };
+                let mut session = Session::new(&setup);
+                session.finished = true;
+                self.session = Some(session);
+                self.surface.push(Surface::Show);
+                self.state(state, now_ns);
+            }
+            Phase::Idle | Phase::Selecting => self.forget(),
+            Phase::Recording | Phase::Paused => {}
+        }
+    }
+
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Vec<(u64, Stroke)>> {
+        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Applies one input and says whether the picture may have changed.
     pub(super) fn input(&mut self, input: Input, now_ns: u64) -> bool {
+        let now = seconds(now_ns);
+        if let Input::State(state) = &input {
+            self.state(state, now_ns);
+            return true;
+        }
         let Some(session) = &mut self.session else {
+            if matches!(input, Input::Hide) {
+                self.forget();
+            }
             return false;
         };
-        let now = seconds(now_ns);
         match input {
-            Input::State(state) => self.state(&state, now_ns),
+            Input::State(_) => {}
             Input::Pause { at_ns } => {
                 session.clock.pause(at_ns);
                 self.disarm(at_ns);
@@ -281,6 +359,7 @@ impl Stage {
             }
             Input::Hide => {
                 self.finish(now_ns);
+                self.forget();
                 if let Some(session) = &mut self.session {
                     session.capsule.leave();
                 }
@@ -290,8 +369,11 @@ impl Stage {
     }
 
     fn state(&mut self, state: &State, now_ns: u64) {
+        if self.opening.pending() && !matches!(state.phase, Phase::Recording | Phase::Paused) {
+            self.finish(now_ns);
+        }
         let Some(session) = &mut self.session else {
-            return;
+            return self.show_ending(state, now_ns);
         };
         if session.ending.is_some() {
             return;
@@ -335,7 +417,8 @@ impl Stage {
         }
     }
 
-    /// Ends drawing for good and gives back every stroke that still counts.
+    /// Ends drawing for good and gives back every stroke that still counts. An
+    /// overlay that is not up yet does not come up.
     pub(super) fn finish(&mut self, now_ns: u64) -> Vec<Stroke> {
         self.disarm(now_ns);
         if let Some(session) = &mut self.session
@@ -354,6 +437,7 @@ impl Stage {
             // The caller may have stopped waiting.
             let _ = reply.send(strokes.clone());
         }
+        self.end_opening("The recording ended before its overlay opened".to_owned());
         strokes
     }
 
@@ -361,7 +445,8 @@ impl Stage {
     /// can overtake the pointer's last moves and the button's release.
     pub(super) fn finish_settled(&mut self, reply: Reply, now_ns: u64) {
         self.finishing.get_or_insert_default().replies.push(reply);
-        if self.session.as_ref().is_none_or(|session| session.finished) {
+        // An overlay that is not up yet has had no input either.
+        if self.opening.pending() || self.session.as_ref().is_none_or(|session| session.finished) {
             self.finish(now_ns);
         }
     }
@@ -573,6 +658,11 @@ impl Stage {
     }
 
     fn tell(&mut self, change: Option<Change>) {
+        match &change {
+            Some(Change::Added(id, stroke)) => self.ledger().push((*id, stroke.clone())),
+            Some(Change::Removed(ids)) => self.ledger().retain(|(id, _)| !ids.contains(id)),
+            None => {}
+        }
         self.out.extend(change.map(|change| match change {
             Change::Added(id, stroke) => Output::Stroke { id, stroke },
             Change::Removed(ids) => Output::Removed(ids),
@@ -704,12 +794,15 @@ impl Stage {
     /// the pins on screen, so it never blurs the number just dropped.
     fn waiting_pin(&self, reading: &Reading) -> Option<[f32; 2]> {
         let at = self.pen_at?;
+        let area = self.session.as_ref()?.area.size;
+        let centre = marks::pin_centre(at, area);
         let wanted = reading.pen && reading.tool == Tool::Pin && self.board.live().is_none();
         let clear = self
             .board
             .visible(self.now)
             .filter(|(drawn, _)| drawn.tool == Tool::Pin)
-            .all(|(pin, _)| (pin.to[0] - at[0]).hypot(pin.to[1] - at[1]) > marks::PIN);
+            .map(|(pin, _)| marks::pin_centre(pin.to, area))
+            .all(|pin| (pin[0] - centre[0]).hypot(pin[1] - centre[1]) > marks::PIN);
         (wanted && clear).then_some(at)
     }
 
@@ -728,6 +821,32 @@ impl Stage {
 }
 
 impl Session {
+    fn new(setup: &Setup) -> Self {
+        let area = Area::new(&setup.target, setup.output);
+        let reading = Reading {
+            can_draw: setup.can_draw,
+            typing: setup.keys == KeyDisplay::All,
+            ..Reading::default()
+        };
+        Self {
+            setup: setup.clone(),
+            area,
+            clock: setup.clock.clone(),
+            keys_shown: setup.keys,
+            can_draw: setup.can_draw,
+            capsule: Capsule::new(&area, &reading),
+            // The session may have locked while the recording started.
+            phase: if setup.clock.is_paused() {
+                Phase::Paused
+            } else {
+                Phase::Recording
+            },
+            finished: false,
+            progress: None,
+            ending: None,
+        }
+    }
+
     fn paused(&self) -> bool {
         self.phase == Phase::Paused || self.clock.is_paused()
     }
@@ -815,17 +934,34 @@ fn recorded(stage: &Stage, session: &Session, p: Paint, reading: &Reading) -> El
     let strokes = stage
         .board
         .visible(now)
-        .filter_map(|(drawn, opacity)| marks::view(p, drawn, opacity, now, scale));
+        .filter_map(|(drawn, opacity)| marks::view(p, drawn, opacity, now, scale, area.size));
     let waiting = stage.waiting_pin(reading).map(|at| {
-        marks::pin(p, at, stage.board.next_pin(), reading.color, None)
-            .key("waiting")
-            .opacity(marks::PIN_WAITING)
-            .a11y_hidden()
+        let centre = marks::pin_centre(at, area.size);
+        marks::pin(
+            p,
+            centre,
+            stage.board.next_pin(),
+            reading.color,
+            None,
+            area.size,
+        )
+        .key("waiting")
+        .opacity(marks::PIN_WAITING)
+        .a11y_hidden()
+    });
+    let marks: Vec<El> = strokes.chain(waiting).collect();
+    // What crosses the edge would be drawn over the desktop and cut off in the
+    // movie, so it ends at the edge on both.
+    let marks = (!marks.is_empty()).then(|| {
+        el().key("marks")
+            .pin(Some(0.0), Some(0.0), None, None)
+            .size(area.size[0], area.size[1])
+            .clip_corners([0.0; 4])
+            .children(marks)
     });
     let lift = lift(session);
     surface
-        .children(strokes)
-        .children(waiting)
+        .children(marks)
         .children(stage.clicks.view(now))
         .children(stage.keys.view(p, session.fit(), lift))
 }
@@ -937,6 +1073,7 @@ pub(super) fn on_key(stage: &mut Stage, event: &KeyEvent, tx: &mut Tx) -> bool {
 mod tests {
     use rune::{Env, Mods, PhysicalInput, Runtime};
 
+    use super::super::CaptureOverlay;
     use super::super::drawing::DRAW_HOLD_NS;
     use super::super::keys::KeyLabel;
     use super::*;
@@ -951,9 +1088,14 @@ mod tests {
     /// A recording of `frame` on a monitor away from the origin at 150 %.
     fn recording(frame: [f64; 4]) -> Stage {
         let mut stage = Stage::new(Some(true));
-        stage.open(&setup(frame));
+        let show = stage.open(&setup(frame), unheard());
+        stage.presented(show);
         rest(&mut stage, 0, 1_000);
         stage
+    }
+
+    fn unheard() -> Opened {
+        Opened::new(|_| {})
     }
 
     fn setup([x, y, width, height]: [f64; 4]) -> Setup {
@@ -1525,7 +1667,7 @@ mod tests {
     fn a_recording_that_replaces_a_drawing_one_reports_drawing_off() {
         let mut stage = recording(REGION);
         stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
-        stage.open(&setup(REGION));
+        stage.open(&setup(REGION), unheard());
         let off = Output::Drawing {
             active: false,
             pen: false,
@@ -1672,7 +1814,7 @@ mod tests {
         let mut setup = setup(REGION);
         setup.clock.pause(START + 500 * MS);
         let mut stage = Stage::new(Some(true));
-        stage.open(&setup);
+        stage.open(&setup, unheard());
         rest(&mut stage, 1_000, 2_000);
         let reading = stage.reading(START + 2_000 * MS);
         assert!(reading.paused);
@@ -1689,5 +1831,397 @@ mod tests {
         stage.input(Input::Draw(Some(true)), at_ns);
         assert!(stage.drawing.active(at_ns));
         assert!(!stage.reading(at_ns).paused);
+    }
+
+    /// Runs `act` a second into a recording and what follows for another, at
+    /// 240 Hz. Returns the most frames in a row that a step called changed and
+    /// that drew the same.
+    fn idle_run(frame: [f64; 4], act: impl FnOnce(&mut Stage, u64)) -> usize {
+        const TICK: u64 = 1_000_000_000 / 240;
+        let env = Env::new(true, 1.25);
+        let mut stage = Stage::new(Some(true));
+        let show = stage.open(&setup(frame), unheard());
+        stage.presented(show);
+        let mut runtime = Runtime::new(stage, view, (1280.0, 720.0), env);
+        let mut act = Some(act);
+        let (mut run, mut most) = (0, 0);
+        let mut drawn = String::new();
+        for tick in 0..480 {
+            let now = START + tick * TICK;
+            if tick == 240
+                && let Some(act) = act.take()
+            {
+                act(&mut runtime.state, now);
+            }
+            if !runtime.state.step(now).changed {
+                run = 0;
+                continue;
+            }
+            runtime.update(|_, _| {});
+            runtime.frame(0.0);
+            let picture = format!("{:?}", runtime.instances());
+            run = if picture == drawn { run + 1 } else { 0 };
+            most = most.max(run);
+            drawn = picture;
+        }
+        most
+    }
+
+    /// Rune warns at 30. Some are fine: near its end a motion can stay within
+    /// one pixel for a twelfth of a second.
+    const FEW: usize = 20;
+
+    #[test]
+    fn nothing_asks_for_frames_that_look_the_same() {
+        let global = (3000.0, 400.0);
+        type Act = Box<dyn FnOnce(&mut Stage, u64)>;
+        let click = |button: Button| -> Act {
+            Box::new(move |stage, now| {
+                for pressed in [true, false] {
+                    let input = Input::Button {
+                        button,
+                        pressed,
+                        at: global,
+                    };
+                    stage.input(input, now);
+                }
+            })
+        };
+        let cases: Vec<(&str, [f64; 4], Act)> = vec![
+            ("opening", REGION, Box::new(|_, _| {})),
+            ("opening tucked", WHOLE, Box::new(|_, _| {})),
+            ("left click", REGION, click(Button::Left)),
+            ("right click", REGION, click(Button::Right)),
+            ("hover", WHOLE, Box::new(|stage, _| stage.hover(true))),
+            (
+                "tools",
+                REGION,
+                Box::new(|stage, now| {
+                    stage.input(Input::Draw(Some(true)), now);
+                }),
+            ),
+            (
+                "keys",
+                REGION,
+                Box::new(|stage, now| {
+                    for id in 1..=2 {
+                        let label = KeyLabel {
+                            id,
+                            text: "Ctrl+K".into(),
+                            count: 1,
+                        };
+                        stage.input(Input::Key(label), now);
+                    }
+                }),
+            ),
+            (
+                "ink",
+                REGION,
+                Box::new(|stage, now| {
+                    stage.input(Input::Draw(Some(true)), now);
+                    stage.press([10.0, 10.0], now);
+                    stage.pointer([200.0, 90.0], now + MS);
+                    stage.release([300.0, 90.0], now + 2 * MS);
+                }),
+            ),
+        ];
+        let runs: Vec<_> = cases
+            .into_iter()
+            .map(|(name, frame, act)| (name, idle_run(frame, act)))
+            .collect();
+        assert!(runs.iter().all(|(_, run)| *run <= FEW), "{runs:?}");
+    }
+
+    /// Someone to tell, and everything they were told.
+    fn listener() -> (Opened, std::sync::mpsc::Receiver<Result<(), String>>) {
+        let (tell, told) = std::sync::mpsc::channel();
+        let opened = Opened::new(move |answer| {
+            // A test that fails drops its end first.
+            let _ = tell.send(answer);
+        });
+        (opened, told)
+    }
+
+    #[test]
+    fn a_show_is_answered_once_its_first_frame_is_up() {
+        let mut stage = Stage::new(None);
+        let (opened, told) = listener();
+        let show = stage.open(&setup(REGION), opened);
+        rest(&mut stage, 0, 100);
+        assert!(told.try_recv().is_err(), "nothing is on screen yet");
+        stage.presented(show);
+        assert_eq!(told.try_recv(), Ok(Ok(())));
+        // Late news and the end of the recording say nothing more.
+        assert!(!stage.unopened(show, "late".into(), START + 200 * MS));
+        stage.input(Input::Hide, START + 300 * MS);
+        rest(&mut stage, 300, 2_000);
+        drop(stage);
+        assert!(told.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_show_that_never_appears_says_why_and_leaves_nothing_behind() {
+        let mut stage = Stage::new(None);
+        let (opened, told) = listener();
+        let show = stage.open(&setup(REGION), opened);
+        stage.input(Input::Draw(Some(true)), START + 50 * MS);
+        assert!(stage.unopened(show, "asleep".into(), START + 100 * MS));
+        assert_eq!(told.try_recv(), Ok(Err("asleep".to_owned())));
+        assert!(stage.capsule_rect().is_none());
+        assert_eq!(stage.surface.last(), Some(&Surface::Hide));
+        assert!(!stage.drawing.active(START + 100 * MS));
+        assert!(!takes(&regions(stage), MIDDLE));
+    }
+
+    #[test]
+    fn replacing_hiding_or_ending_a_show_before_it_opened_answers_it() {
+        let ends: [fn(&mut Stage); 3] = [
+            |stage| {
+                stage.input(Input::Hide, START + 50 * MS);
+            },
+            |stage| state(stage, Phase::Idle, 50),
+            |stage| {
+                stage.open(&setup(WHOLE), unheard());
+            },
+        ];
+        for (index, end) in ends.into_iter().enumerate() {
+            let mut stage = Stage::new(None);
+            let (opened, told) = listener();
+            let show = stage.open(&setup(REGION), opened);
+            end(&mut stage);
+            assert!(matches!(told.try_recv(), Ok(Err(_))), "end {index}");
+            stage.presented(show);
+            assert!(told.try_recv().is_err(), "end {index}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_shows_first_frame_does_not_answer_the_next() {
+        let mut stage = Stage::new(None);
+        let first = stage.open(&setup(REGION), unheard());
+        let (opened, told) = listener();
+        let second = stage.open(&setup(REGION), opened);
+        stage.presented(first);
+        assert!(!stage.unopened(first, "late".into(), START));
+        assert!(told.try_recv().is_err());
+        stage.presented(second);
+        assert_eq!(told.try_recv(), Ok(Ok(())));
+    }
+
+    #[test]
+    fn an_app_that_ends_still_answers() {
+        let mut stage = Stage::new(None);
+        let (opened, told) = listener();
+        stage.open(&setup(REGION), opened);
+        drop(stage);
+        assert!(matches!(told.try_recv(), Ok(Err(_))));
+    }
+
+    #[test]
+    fn clearing_leaves_nothing_on_screen_at_once() {
+        let mut stage = recording(REGION);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        stage.press([0.0, 0.0], START + 1_100 * MS);
+        glide(&mut stage, [0.0, 0.0], [90.0, 90.0], 1_100);
+        stage.clear(START + 1_400 * MS);
+        assert!(stage.capsule_rect().is_none(), "no ending and no fade");
+        assert_eq!(stage.finish(START + 1_500 * MS).len(), 1);
+        let off = Output::Drawing {
+            active: false,
+            pen: false,
+        };
+        assert_eq!(stage.out.last(), Some(&off));
+        let mut runtime = hosted(stage);
+        runtime.frame(0.016);
+        assert!(runtime.instances().is_empty());
+        assert!(runtime.hit_regions().is_empty());
+    }
+
+    #[test]
+    fn a_clear_during_an_ending_takes_the_message_away() {
+        let mut stage = recording(REGION);
+        state(&mut stage, Phase::Done, 1_000);
+        rest(&mut stage, 1_000, 1_500);
+        assert!(stage.capsule_rect().is_some());
+        stage.clear(START + 1_500 * MS);
+        assert!(stage.capsule_rect().is_none());
+        // Nothing is left that could still be waiting to hide the next show.
+        stage.open(&setup(REGION), unheard());
+        rest(&mut stage, 1_600, 6_000);
+        assert!(stage.capsule_rect().is_some());
+        assert!(!stage.surface.contains(&Surface::Hide));
+    }
+
+    // Findings of the review of 434df0823.
+
+    fn ending(phase: Phase) -> Input {
+        Input::State(Box::new(State {
+            phase,
+            ..State::default()
+        }))
+    }
+
+    #[test]
+    fn every_ending_before_the_first_frame_answers_at_once_and_for_good() {
+        type End = fn(&mut Stage, u64);
+        let ends: [(&str, End); 7] = [
+            ("processing", |stage, now| {
+                stage.input(ending(Phase::Processing), now);
+            }),
+            ("done", |stage, now| {
+                stage.input(ending(Phase::Done), now);
+            }),
+            ("error", |stage, now| {
+                stage.input(ending(Phase::Error), now);
+            }),
+            ("idle", |stage, now| {
+                stage.input(ending(Phase::Idle), now);
+            }),
+            ("hide", |stage, now| {
+                stage.input(Input::Hide, now);
+            }),
+            ("finish", |stage, now| {
+                stage.finish(now);
+            }),
+            ("finish settled", |stage, now| {
+                let (reply, strokes) = std::sync::mpsc::channel();
+                stage.finish_settled(reply, now);
+                assert!(strokes.try_recv().is_ok(), "nothing to settle");
+            }),
+        ];
+        let answers: Vec<_> = ends
+            .into_iter()
+            .map(|(name, end)| {
+                let mut stage = Stage::new(None);
+                let (opened, told) = listener();
+                let show = stage.open(&setup(REGION), opened);
+                rest(&mut stage, 0, 200);
+                end(&mut stage, START + 200 * MS);
+                let at_once = matches!(told.try_recv(), Ok(Err(_)));
+                stage.presented(show);
+                rest(&mut stage, 200, 400);
+                stage.presented(show);
+                (name, at_once, told.try_recv().is_err())
+            })
+            .collect();
+        assert!(
+            answers.iter().all(|(_, at_once, once)| *at_once && *once),
+            "(ending, answered at once, and once only): {answers:?}"
+        );
+    }
+
+    #[test]
+    fn a_recording_hidden_before_its_first_frame_leaves_no_capsule_to_fade() {
+        for input in [Input::Hide, ending(Phase::Idle)] {
+            let mut stage = Stage::new(None);
+            stage.open(&setup(REGION), unheard());
+            rest(&mut stage, 0, 200);
+            stage.input(input, START + 200 * MS);
+            assert!(stage.capsule_rect().is_none());
+            assert_eq!(stage.surface, [Surface::Hide]);
+        }
+    }
+
+    /// Stopped before its overlay was up, or without one: the result is still
+    /// shown, on a surface of its own, and nobody is told that it opened.
+    #[test]
+    fn a_recording_without_an_overlay_still_shows_how_it_ended() {
+        for failed in [false, true] {
+            for phase in [Phase::Done, Phase::Error] {
+                let mut stage = Stage::new(None);
+                let (opened, told) = listener();
+                let show = stage.open(&setup(REGION), opened);
+                rest(&mut stage, 0, 200);
+                if failed {
+                    stage.unopened(show, "asleep".into(), START + 200 * MS);
+                    stage.input(ending(Phase::Paused), START + 210 * MS);
+                    assert!(stage.capsule_rect().is_none(), "still recording");
+                }
+                stage.input(ending(Phase::Processing), START + 220 * MS);
+                stage.finish(START + 230 * MS);
+                assert_eq!(stage.surface.last(), Some(&Surface::Show), "{phase:?}");
+                rest(&mut stage, 230, 600);
+                stage.input(ending(phase), START + 600 * MS);
+                rest(&mut stage, 600, 1_600);
+                assert!(stage.capsule_rect().is_some(), "{phase:?}");
+                stage.presented(show);
+                assert!(matches!(told.try_recv(), Ok(Err(_))));
+                assert!(told.try_recv().is_err());
+
+                rest(&mut stage, 1_600, 9_000);
+                assert!(stage.capsule_rect().is_none());
+                assert_eq!(stage.surface.last(), Some(&Surface::Hide));
+                // Later work on the same recording does not bring it back.
+                stage.input(ending(Phase::Done), START + 9_100 * MS);
+                assert!(stage.capsule_rect().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_show_does_not_hide_the_one_after_it() {
+        let mut stage = Stage::new(None);
+        let failed = stage.open(&setup(REGION), unheard());
+        stage.unopened(failed, "not connected".into(), START);
+        stage.open(&setup(REGION), unheard());
+        assert!(!stage.surface.contains(&Surface::Hide));
+        rest(&mut stage, 0, 200);
+        assert!(!stage.surface.contains(&Surface::Hide));
+    }
+
+    fn overlay_of(handle: rune::OverlayHandle<Stage>, stage: &Stage) -> CaptureOverlay {
+        CaptureOverlay {
+            handle,
+            ledger: Arc::clone(&stage.ledger),
+        }
+    }
+
+    /// The UI hangs with the button's release waiting, for longer than any
+    /// impatience in `finish`, and then handles everything in one go.
+    #[test]
+    fn a_stalled_ui_still_gives_the_last_stroke_whole() {
+        let (shared, handle) = rune::OverlayHandle::<Stage>::pending();
+        let mut runtime = drawing_with_the_pen();
+        let overlay = overlay_of(handle, &runtime.state);
+        drag(&mut runtime, [300.0, 200.0], [500.0, 200.0]);
+        runtime.pointer_move(700.0, 200.0);
+        runtime.pointer_up(700.0, 200.0);
+        let asked = std::thread::spawn(move || overlay.finish());
+        std::thread::sleep(Duration::from_millis(700));
+        for _ in 0..6 {
+            let updates = shared.updates.lock().unwrap().take();
+            for update in updates {
+                runtime.update_if(update);
+            }
+            runtime.frame(0.016);
+        }
+        let strokes = asked.join().unwrap().unwrap();
+        let last = strokes[0].points[strokes[0].points.len() - 1];
+        assert!((last.x - 0.625).abs() < 1e-3, "cut short at {}", last.x);
+    }
+
+    #[test]
+    fn a_ui_that_never_answers_does_not_lose_the_ink_on_the_board() {
+        let (_shared, handle) = rune::OverlayHandle::<Stage>::pending();
+        let mut runtime = drawing_with_the_pen();
+        let overlay = overlay_of(handle, &runtime.state);
+        drag(&mut runtime, [300.0, 200.0], [500.0, 200.0]);
+        runtime.pointer_up(500.0, 200.0);
+        runtime.frame(0.016);
+        assert_eq!(runtime.state.board.strokes().len(), 1);
+        assert_eq!(overlay.finish(), Some(runtime.state.board.strokes()));
+    }
+
+    #[test]
+    fn the_waiting_pin_keeps_clear_of_a_number_on_the_other_side_of_an_edge() {
+        let mut stage = recording(REGION);
+        stage.set_tool(Tool::Pin);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        stage.press([10.0, 5.0], START + 1_100 * MS);
+        stage.release([10.0, 5.0], START + 1_110 * MS);
+        stage.pointer([34.0, 26.0], START + 1_200 * MS);
+        stage.step(START + 1_200 * MS);
+        let reading = stage.reading(START + 1_200 * MS);
+        assert_eq!(stage.waiting_pin(&reading), None);
     }
 }

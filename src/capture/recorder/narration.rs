@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use super::disk::DiskFile;
+use super::disk::{DiskFile, Storage};
 use super::movie::SAMPLE_RATE;
 
 const RATE: u32 = 16_000;
@@ -25,6 +25,10 @@ impl Narration {
     pub fn create(path: &Path) -> Result<Self> {
         let file =
             super::create_private(path).with_context(|| format!("create {}", path.display()))?;
+        Self::on(file)
+    }
+
+    pub fn on(file: impl Storage) -> Result<Self> {
         let file = DiskFile::new(file)?;
         file.write_at(0, &header(0))?;
         Ok(Self {
@@ -65,9 +69,26 @@ impl Narration {
         Ok(())
     }
 
-    pub fn finish(&mut self) -> Result<()> {
-        self.push(&[0.0; TAPS / 2])?;
-        self.file.finish().context("write the narration")
+    /// Ends the file `end_ns` into the recording, dropping what is after that.
+    /// The file ends there even if an earlier write failed, which is an error.
+    pub fn finish_at(&mut self, end_ns: u64) -> Result<()> {
+        let samples = u128::from(end_ns) * u128::from(RATE) / 1_000_000_000;
+        let wanted = u32::try_from(samples * 2).context("the narration is too long")?;
+        // Only what the filter still holds, and only if it is missing.
+        let appended = if self.written < wanted {
+            self.push(&[0.0; TAPS / 2])
+        } else {
+            Ok(())
+        };
+        self.file
+            .finish_with(|file| {
+                let there = file.len()?.saturating_sub(HEADER as u64) as u32;
+                let data = wanted.min(there) & !1;
+                file.set_len(HEADER as u64 + u64::from(data))?;
+                file.write_all_at(&header(data), 0)
+            })
+            .context("write the narration")
+            .and(appended)
     }
 }
 
@@ -133,7 +154,7 @@ mod tests {
         for chunk in chunks {
             narration.push(chunk).unwrap();
         }
-        narration.finish().unwrap();
+        narration.finish_at(u64::from(u32::MAX)).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let data = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
         assert_eq!(bytes.len(), HEADER + data);

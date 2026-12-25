@@ -6,6 +6,8 @@
 //! - `engine`: the thread that carries out the machine's decisions
 //! - [`guard`]: pausing when the session locks or sleeps
 //! - [`input`]: the real input collector as one of the parts
+//! - `gate`: when a request arrived, and closing the input at that moment
+//! - `lane`: an ordered queue for each part, and the watchdog over them
 //! - [`ui`]: the channel to the overlay and picker on the main thread
 //! - `socket`, [`client`], [`cli`]: how everyone else talks to it
 //! - [`journal`]: what survives a crash
@@ -17,7 +19,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,9 +28,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 pub use self::engine::Limits;
-use self::engine::{Engine, Msg};
+use self::engine::{Engine, Msg, Wiring};
+use self::gate::{Door, Ears, Input, Reel};
 use self::guard::Guard;
 use self::journal::Journals;
+use self::lane::{Calls, Lane};
 use self::machine::Run;
 use self::ports::Parts;
 use self::socket::{Bound, Hub};
@@ -41,10 +45,12 @@ pub mod cli;
 pub mod client;
 pub mod desktop;
 mod engine;
+mod gate;
 pub mod guard;
 pub mod input;
 pub mod jobs;
 pub mod journal;
+mod lane;
 pub mod machine;
 pub mod naming;
 pub mod ports;
@@ -83,26 +89,27 @@ impl Default for Options {
 /// service. Cheap to clone; every call returns at once.
 #[derive(Clone)]
 pub struct ServiceHandle {
-    engine: Sender<Msg>,
+    door: Door,
     /// The recording it was made for, so one that ended cannot disturb the
     /// next.
     run: Run,
 }
 
 impl ServiceHandle {
-    fn for_run(engine: Sender<Msg>, run: Run) -> Self {
-        Self { engine, run }
+    fn for_run(door: Door, run: Run) -> Self {
+        Self { door, run }
     }
 
-    /// A command as from the socket. A refusal is only logged; the state
-    /// says what can be asked for.
+    /// A command for the recording this was made for. It is refused once that
+    /// one is over, and a refusal is only logged; the state says what can be
+    /// asked for.
     pub fn send(&self, command: Command) {
         let answer = Box::new(|result: Result<(), String>| {
             if let Err(refusal) = result {
                 warn!("a capture command was refused: {refusal}");
             }
         });
-        let _ = self.engine.send(Msg::Command(command, answer));
+        self.door.command(Some(self.run), command, answer);
     }
 
     /// The overlay started or stopped drawing. `active` is whether it has the
@@ -110,19 +117,19 @@ impl ServiceHandle {
     /// `pen` is whether the pen is on, which a held draw key does not change.
     /// Neither comes back through `Overlay::draw`.
     pub fn set_drawing(&self, active: bool, pen: bool) {
-        let _ = self.engine.send(Msg::Drawing(self.run, active, pen));
+        self.door.send(Msg::Drawing(self.run, active, pen));
     }
 
     /// Every stroke of the recording so far, sent whenever one is finished,
     /// undone or cleared. Only read if the overlay does not live to answer
     /// `finish`, and saved in case the process does not either.
     pub fn strokes(&self, strokes: Vec<Stroke>) {
-        let _ = self.engine.send(Msg::Strokes(self.run, strokes));
+        self.door.send(Msg::Strokes(self.run, strokes));
     }
 
     /// Finishes the movie under way and ends the service.
     pub fn shut_down(&self) {
-        let _ = self.engine.send(Msg::ShutDown);
+        self.door.send(Msg::ShutDown);
     }
 }
 
@@ -142,11 +149,13 @@ pub struct Service {
 
 impl Service {
     /// Starts serving. Fails when another service already does. `on_exit`
-    /// runs when the service has finished its work, whoever ended it.
+    /// runs when the service has finished its work, whoever ended it. With an
+    /// error something is stuck for good, perhaps the UI itself: the process
+    /// should end at once, unsuccessfully, for systemd to start it again.
     pub fn start(
         parts: Parts,
         options: Options,
-        on_exit: impl FnOnce() + Send + 'static,
+        on_exit: impl FnOnce(&Result<(), String>) + Send + 'static,
     ) -> Result<Self> {
         if options.socket == default_socket_path() {
             ensure_private_socket_parent(&options.socket)?;
@@ -161,12 +170,26 @@ impl Service {
             .context("failed to start the capture runtime")?;
 
         let (tx, rx) = channel();
+        let calls = Calls::default();
+        let reel = Reel::default();
+        let input = Input {
+            gate: Arc::default(),
+            ears: Lane::new("capture-input", Ears::default(), &calls),
+            limit: options.limits.part,
+        };
+        let door = Door::new(tx.clone(), input.clone(), reel.clone());
         let hub = Arc::new(Hub::default());
         let engine = Engine::new(
             parts,
             options.sources,
             Journals::new(options.journals),
-            tx.clone(),
+            Wiring {
+                tx,
+                door: door.clone(),
+                input,
+                reel,
+                calls,
+            },
             Box::new({
                 let hub = Arc::clone(&hub);
                 move |state| hub.publish(state)
@@ -177,20 +200,21 @@ impl Service {
         let server = {
             let _runtime = runtime.enter();
             let listener = socket.listen()?;
-            runtime.spawn(guard::watch(options.guard, tx.clone(), closing.clone()));
-            runtime.spawn(socket::serve(listener, hub, tx.clone(), closing.clone()))
+            runtime.spawn(guard::watch(options.guard, door.clone(), closing.clone()));
+            runtime.spawn(socket::serve(listener, hub, door.clone(), closing.clone()))
         };
         let engine = std::thread::Builder::new()
             .name("capture-engine".to_string())
             .spawn(move || {
                 // The UI must leave its main loop even if this thread fails.
                 let ended = catch_unwind(AssertUnwindSafe(|| engine.run(&rx)));
-                on_exit();
+                let failed = Err("the capture engine failed".to_string());
+                on_exit(ended.as_ref().unwrap_or(&failed));
                 ended.unwrap_or_else(|panic| resume_unwind(panic))
             })
             .context("failed to start the capture engine")?;
         Ok(Self {
-            handle: ServiceHandle::for_run(tx, 0),
+            handle: ServiceHandle::for_run(door, 0),
             engine: Some(engine),
             server: Some(server),
             closing,

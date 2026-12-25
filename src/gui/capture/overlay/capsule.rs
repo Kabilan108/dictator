@@ -13,7 +13,7 @@ use super::super::super::controls::Paint;
 use super::super::super::icons::{PAUSE, PLAY};
 use super::geometry::{Area, Dock};
 use super::marks::ink_color;
-use super::spring::Track;
+use super::spring::{OPACITY, Track};
 use super::stage::Stage;
 
 pub(super) const HEIGHT: f32 = 40.0;
@@ -269,15 +269,15 @@ impl Capsule {
         };
         let tools = if reading.can_draw { 1.0 } else { 0.0 };
         let size = [recording_width(p, &widest, tools), HEIGHT];
-        let mut show = Track::at(0.0);
+        let mut show = Track::new(0.0, OPACITY);
         show.target = 1.0;
         Self {
             dock: Dock::choose(area, size),
             hovered: false,
             layers: Vec::new(),
-            width: Track::at(TINY),
-            height: Track::at(TINY),
-            tools: Track::at(0.0),
+            width: Track::new(TINY, 1.0),
+            height: Track::new(TINY, 1.0),
+            tools: Track::new(0.0, TOOLS_W),
             show,
             leave_at: None,
         }
@@ -321,7 +321,7 @@ impl Capsule {
                 layer.presence.target = 0.0;
             }
             self.leave_at = wanted.stay().map(|stay| now + stay);
-            let mut presence = Track::at(if first { 1.0 } else { 0.0 });
+            let mut presence = Track::new(if first { 1.0 } else { 0.0 }, OPACITY);
             presence.target = 1.0;
             self.layers.push(Layer {
                 face: wanted,

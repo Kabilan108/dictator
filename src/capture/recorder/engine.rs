@@ -1,7 +1,7 @@
 //! Puts pictures and sound on capture time and into the movie.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -14,7 +14,7 @@ use super::audio::{Aligned, Heard, Listener, SETTLE_NS, Source, ns_to_samples};
 use super::ffi::Frame;
 use super::movie::{Movie, SAMPLE_RATE};
 use super::narration::Narration;
-use super::recover::recover;
+use super::recover;
 use super::screen::{Control, Picture};
 use super::{AudioRole, AudioTrack, Event, Recording};
 use crate::capture::clock::{CaptureClock, monotonic_ns};
@@ -35,6 +35,9 @@ const AUDIO_LAG_NS: u64 = 3_000_000_000;
 const LOST_AUDIO_LAG_NS: u64 = SETTLE_NS;
 /// When the last sound from before a pause is in place.
 const PAUSE_SETTLED_NS: u64 = SETTLE_NS + 100_000_000;
+/// How long pictures stay out of the file, so that a stop or pause handled this
+/// late still takes them back. Sound waits longer to be placed.
+const TAKE_BACK_NS: u64 = 200_000_000;
 /// How long starting waits for audio, so that the first words are not lost.
 const AUDIO_START_TIMEOUT_NS: u64 = 1_500_000_000;
 /// How long stopping waits for the sound up to the stop.
@@ -63,22 +66,33 @@ pub(super) enum Input {
 pub(super) struct Inbox {
     inputs: Sender<Input>,
     queued: Arc<AtomicUsize>,
+    /// Nothing from after this moment is recorded any more. Known before the
+    /// stop itself gets through what is queued.
+    stop_ns: Arc<AtomicU64>,
 }
 
 /// The engine's end of an [`Inbox`].
 pub(super) struct Outbox {
     inputs: Receiver<Input>,
     queued: Arc<AtomicUsize>,
+    stop_ns: Arc<AtomicU64>,
 }
 
 pub(super) fn inbox() -> (Inbox, Outbox) {
     let (sender, inputs) = channel();
     let queued = Arc::new(AtomicUsize::new(0));
+    let stop_ns = Arc::new(AtomicU64::new(u64::MAX));
     let inbox = Inbox {
         inputs: sender,
         queued: Arc::clone(&queued),
+        stop_ns: Arc::clone(&stop_ns),
     };
-    (inbox, Outbox { inputs, queued })
+    let outbox = Outbox {
+        inputs,
+        queued,
+        stop_ns,
+    };
+    (inbox, outbox)
 }
 
 impl Inbox {
@@ -94,12 +108,19 @@ impl Inbox {
                 return;
             }
         }
+        if let Input::Stop { at_ns } = &input {
+            self.stop_ns.fetch_min(*at_ns, Ordering::Relaxed);
+        }
         // The engine only goes away once it was told to.
         let _ = self.inputs.send(input);
     }
 }
 
 impl Outbox {
+    fn stop_ns(&self) -> u64 {
+        self.stop_ns.load(Ordering::Relaxed)
+    }
+
     fn count(&self, input: Input) -> Input {
         if let Input::Heard(_, Heard::Chunk(chunk)) = &input {
             self.queued
@@ -229,71 +250,113 @@ impl Engine {
 
     /// Runs until told to stop. `None` after a cancel.
     pub fn run(mut self) -> Result<Option<Recording>> {
-        let end = match self.record() {
+        let (end, mut failure) = match self.record() {
             Ok(end) => {
                 self.control.stop();
-                end
+                (end, None)
             }
             Err(err) => {
                 self.fail(format!("{err:#}"));
                 self.close();
                 // What was written stays until the caller decides.
-                match self.wait_for_end() {
-                    End::Cancel => End::Cancel,
-                    End::Stop { .. } => return self.salvage(err).map(Some),
-                }
+                (self.wait_for_end(), Some(err))
             }
         };
-        match end {
-            End::Cancel => {
-                self.delete();
-                Ok(None)
+        let End::Stop { at_ns } = end else {
+            self.delete();
+            return Ok(None);
+        };
+        if failure.is_none() {
+            self.await_last_sound(at_ns);
+            self.close();
+            failure = self.take_the_rest(at_ns).err();
+        }
+        let clock = self.clock();
+        // What is stamped with the end itself is not in the recording.
+        let end_ns = clock.as_ref().map_or(0, |clock| clock.elapsed_ns(at_ns));
+        self.movie.take_back(end_ns);
+        let (Some(clock), true) = (clock, self.movie.pictures > 0 && end_ns > 0) else {
+            let why = self.ended_early.take();
+            self.delete();
+            let why = why.unwrap_or_else(|| "there was no picture to keep".to_owned());
+            bail!("nothing was recorded: {why}");
+        };
+        // The movie's clock is coarser than ours by some microseconds.
+        let is_past =
+            self.movie.written_ns() > end_ns + 12_000 || self.heard > ns_to_samples(end_ns);
+        if failure.is_none() {
+            failure = self.write_up_to(end_ns).err();
+        }
+        if failure.is_none() && !is_past {
+            match self.movie.finish(end_ns) {
+                Ok(()) => return self.report(clock, end_ns).map(Some),
+                Err(err) => failure = Some(err),
             }
-            End::Stop { at_ns } => {
-                self.await_last_sound(at_ns);
-                self.close();
-                if let Err(err) = self.take_the_rest(at_ns) {
-                    return self.salvage(err).map(Some);
-                }
-                if self.movie.pictures == 0 {
-                    let why = self.ended_early.take();
-                    self.delete();
-                    let why = why.unwrap_or_else(|| "there was no picture to keep".to_owned());
-                    bail!("nothing was recorded: {why}");
-                }
-                self.finish(at_ns).map(Some)
+        }
+        self.cut(clock, end_ns, failure).map(Some)
+    }
+
+    /// Gives the movie everything there is from before `end_ns`.
+    fn write_up_to(&mut self, end_ns: u64) -> Result<()> {
+        if let Some(clock) = self.clock() {
+            for track in &mut self.tracks {
+                track.aligned.settle_all(&clock);
+                track.aligned.pad_to(ns_to_samples(end_ns));
             }
+        }
+        self.write_audio(ns_to_samples(end_ns))?;
+        // After a pause, the last picture may have been written as ending
+        // there, with none since.
+        let shown_until = self.movie.written_ns();
+        if !self.movie.is_open_ended()
+            && shown_until < end_ns
+            && let Some((frame, _)) = &self.shown
+        {
+            self.movie.show(frame, shown_until)?;
+        }
+        Ok(())
+    }
+
+    /// The narration ends with the movie whatever became of that.
+    fn finish_narration(&mut self, end_ns: u64) {
+        if let Some(narration) = &mut self.narration
+            && let Err(err) = narration.finish_at(end_ns)
+        {
+            warn!(err = format!("{err:#}"), "the narration is incomplete");
+            self.ended_early.get_or_insert(format!("{err:#}"));
         }
     }
 
-    /// Makes the most of a movie that could not be written to its end. The
-    /// writing thread has cut it to its last complete fragment.
-    fn salvage(self, err: anyhow::Error) -> Result<Recording> {
-        let Self {
-            movie,
-            narration,
-            shown,
-            tracks,
-            ..
-        } = self;
-        let (pictures, encoder) = (movie.pictures, movie.encoder());
-        // Closes the files before they are read, and the pictures' memory
-        // after the encoder that used it.
-        drop((movie, narration, shown, tracks));
-        let reason = self.ended_early.unwrap_or_else(|| format!("{err:#}"));
-        let info = match recover(&self.movie_path) {
-            Ok(info) => info,
-            Err(unusable) => {
-                return Err(err.context(format!(
-                    "nothing playable was saved to {}: {unusable:#}",
+    /// Ends a recording whose files already go past `end_ns`, or could not be
+    /// written that far.
+    fn cut(
+        mut self,
+        clock: CaptureClock,
+        end_ns: u64,
+        failure: Option<anyhow::Error>,
+    ) -> Result<Recording> {
+        if let Some(err) = &failure {
+            self.ended_early.get_or_insert(format!("{err:#}"));
+        }
+        self.finish_narration(end_ns);
+        let Self { movie, shown, .. } = self;
+        let encoder = movie.encoder();
+        // The pictures' memory goes after the encoder that used it.
+        let marks = movie.finish_in_fragments(end_ns);
+        drop(shown);
+        let recover::Cut { info, pictures } = recover::cut(&self.movie_path, &marks, end_ns)
+            .with_context(|| {
+                let why = self.ended_early.as_deref().unwrap_or("it was stopped late");
+                format!(
+                    "nothing playable was saved to {}: {why}",
                     self.movie_path.display()
-                )));
-            }
-        };
-        warn!(
-            err = reason,
+                )
+            })?;
+        info!(
             duration_ms = info.duration_ms,
-            "saved what was written"
+            pictures,
+            why = self.ended_early,
+            "recording cut"
         );
         Ok(Recording {
             size_bytes: std::fs::metadata(&self.movie_path)?.len(),
@@ -306,13 +369,8 @@ impl Engine {
             audio_tracks: self.layout,
             pictures,
             dropped: self.control.dropped.load(Ordering::Relaxed),
-            clock: self
-                .clock
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-                .context("the recording never started")?,
-            ended_early: Some(reason),
+            clock,
+            ended_early: self.ended_early,
         })
     }
 
@@ -390,7 +448,7 @@ impl Engine {
                 match input {
                     Ok(Input::Stop { at_ns }) => {
                         return Ok(End::Stop {
-                            at_ns: last_ns.unwrap_or(at_ns),
+                            at_ns: last_ns.unwrap_or(u64::MAX).min(at_ns),
                         });
                     }
                     Ok(Input::Cancel) => return Ok(End::Cancel),
@@ -418,7 +476,7 @@ impl Engine {
             if last_ns.is_none() {
                 // A repeat is stamped with the present, so one made while
                 // pictures wait would jump ahead of them.
-                if caught_up {
+                if caught_up && self.inputs.stop_ns() == u64::MAX {
                     self.repeat()?;
                 }
                 self.tick()?;
@@ -454,6 +512,9 @@ impl Engine {
                 }
             }
         };
+        if picture.at_ns >= self.inputs.stop_ns() {
+            return Ok(());
+        }
         if let Some(held) = &mut self.held {
             held.push(picture);
             return Ok(());
@@ -500,7 +561,7 @@ impl Engine {
     /// Shows the last picture again if it has been up for long.
     fn repeat(&mut self) -> Result<()> {
         if let (Some(clock), Some((frame, at))) = (self.clock(), &mut self.shown) {
-            let due = elapsed_ns(&clock, monotonic_ns().saturating_sub(REPEAT_BEHIND_NS));
+            let due = clock.elapsed_ns(monotonic_ns().saturating_sub(REPEAT_BEHIND_NS));
             if due >= *at + REPEAT_EVERY_NS {
                 self.movie.show(frame, due)?;
                 *at = due;
@@ -520,6 +581,10 @@ impl Engine {
         if self.held.is_some() {
             return Ok(());
         }
+        let stop_ns = self.inputs.stop_ns();
+        let over_ns = monotonic_ns().saturating_sub(TAKE_BACK_NS).min(stop_ns);
+        self.note_pause(&clock);
+        self.movie.release(clock.elapsed_ns(over_ns))?;
         // Not the present: after a stall, sound that came in time may still be
         // queued, and silence must not take its place.
         let seen = self.seen_ns;
@@ -531,27 +596,41 @@ impl Engine {
                 AUDIO_LAG_NS
             };
             track.aligned.settle(seen, &clock);
-            let overdue = elapsed_ns(&clock, seen.saturating_sub(lag));
+            let overdue = clock.elapsed_ns(seen.saturating_sub(lag));
             track.aligned.pad_to(ns_to_samples(overdue));
         }
         let ready = self.tracks.iter().map(|track| track.aligned.end()).min();
+        if stop_ns < u64::MAX {
+            let end = ns_to_samples(clock.elapsed_ns(stop_ns));
+            return self.write_audio(ready.unwrap_or(0).min(end));
+        }
         self.write_audio(ready.unwrap_or(0))?;
         self.flush_before_pause(&clock)
+    }
+
+    /// Takes back what a pause from a moment ago should have kept out.
+    fn note_pause(&mut self, clock: &CaptureClock) {
+        let paused = clock.is_paused();
+        if paused == std::mem::replace(&mut self.was_paused, paused) {
+            return;
+        }
+        self.pausing_ns = paused.then_some(self.seen_ns);
+        if paused {
+            let end_ns = clock.elapsed_ns(monotonic_ns());
+            self.movie.take_back(end_ns);
+            self.shown.take_if(|(_, at)| *at >= end_ns);
+        }
     }
 
     /// A pause can last, so what came before it does not wait for what comes
     /// after.
     fn flush_before_pause(&mut self, clock: &CaptureClock) -> Result<()> {
-        let paused = clock.is_paused();
-        if paused != std::mem::replace(&mut self.was_paused, paused) {
-            self.pausing_ns = paused.then_some(self.seen_ns);
-        }
         let settled = |since| self.seen_ns >= since + PAUSE_SETTLED_NS;
-        if !self.pausing_ns.is_some_and(settled) || self.shown.is_none() {
+        if !self.pausing_ns.is_some_and(settled) || self.movie.pictures == 0 {
             return Ok(());
         }
         self.pausing_ns = None;
-        let end_ns = elapsed_ns(clock, self.seen_ns);
+        let end_ns = clock.elapsed_ns(monotonic_ns());
         for track in &mut self.tracks {
             track.aligned.pad_to(ns_to_samples(end_ns));
         }
@@ -615,51 +694,30 @@ impl Engine {
         Ok(())
     }
 
-    fn finish(mut self, at_ns: u64) -> Result<Recording> {
-        match self.complete(at_ns) {
-            Ok(recording) => Ok(recording),
-            Err(err) => self.salvage(err),
-        }
-    }
-
-    fn complete(&mut self, at_ns: u64) -> Result<Recording> {
-        let clock = self.clock().context("the recording never started")?;
-        let shown = self.shown.as_ref().map_or(0, |(_, at)| *at);
-        // A picture can be stamped a refresh ahead of the stop.
-        let end_ns = elapsed_ns(&clock, at_ns).max(shown + 1_000_000);
-        for track in &mut self.tracks {
-            track.aligned.settle_all(&clock);
-            track.aligned.pad_to(ns_to_samples(end_ns));
-        }
-        self.write_audio(ns_to_samples(end_ns))?;
+    /// Ends a recording whose movie is finished.
+    fn report(mut self, clock: CaptureClock, end_ns: u64) -> Result<Recording> {
+        self.finish_narration(end_ns);
         self.shown = None;
-
-        let pictures = self.movie.pictures;
         let encoder = self.movie.encoder();
-        self.movie.finish(end_ns)?;
-        if let Some(narration) = &mut self.narration {
-            narration.finish()?;
-        }
-        let size_bytes = std::fs::metadata(&self.movie_path)
-            .with_context(|| format!("read {}", self.movie_path.display()))?
-            .len();
         let recording = Recording {
-            movie: self.movie_path.clone(),
-            narration: self.narration_path.clone(),
+            size_bytes: std::fs::metadata(&self.movie_path)
+                .with_context(|| format!("read {}", self.movie_path.display()))?
+                .len(),
+            movie: self.movie_path,
+            narration: self.narration_path,
             duration_ms: end_ns / 1_000_000,
-            size_bytes,
             width: self.size.0,
             height: self.size.1,
             encoder,
-            audio_tracks: self.layout.clone(),
-            pictures,
+            audio_tracks: self.layout,
+            pictures: self.movie.pictures,
             dropped: self.control.dropped.load(Ordering::Relaxed),
             clock,
-            ended_early: self.ended_early.clone(),
+            ended_early: self.ended_early,
         };
         info!(
             duration_ms = recording.duration_ms,
-            pictures,
+            pictures = recording.pictures,
             dropped = recording.dropped,
             encoder = encoder.name(),
             "recording finished"
@@ -695,13 +753,6 @@ impl Engine {
             }
         }
     }
-}
-
-/// Capture time at `now`, standing still during a pause.
-fn elapsed_ns(clock: &CaptureClock, now: u64) -> u64 {
-    clock
-        .at_ns(now)
-        .unwrap_or_else(|| clock.elapsed_ms(now) * 1_000_000)
 }
 
 /// Stereo desktop audio with the microphone in the middle.

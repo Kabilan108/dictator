@@ -9,11 +9,11 @@ use ffmpeg_sys_next as ff;
 use tracing::warn;
 
 use super::decode::{Input, MovieInfo, probe};
-use super::ffi::{Options, Output, Packet, is_out_of_space};
+use super::ffi::{Mark, Options, Output, Packet, is_out_of_space};
 
-/// How much shorter a copied track may look, by rounding and the encoder's
-/// lead-in. More means the copy went wrong.
-const TOLERATED_LOSS_MS: u64 = 100;
+/// How much shorter a copied track may look, by rounding, the encoder's lead-in
+/// and the sound packets that reach past a cut. More means the copy went wrong.
+const TOLERATED_LOSS_MS: u64 = 150;
 
 /// Turns the fragments a killed recording left into an ordinary movie, in
 /// place. A movie that is finished already is left alone. The original is only
@@ -23,7 +23,7 @@ const TOLERATED_LOSS_MS: u64 = 100;
 /// [`unfinished`](MovieInfo::unfinished); try again when there is room. Do not
 /// call it on a recording in progress.
 pub fn recover(movie: &Path) -> Result<MovieInfo> {
-    recover_with(movie, replace_by_copy)
+    recover_with(movie, |movie| replace_by_copy(movie, None).map(drop))
 }
 
 fn recover_with(movie: &Path, finish: impl Fn(&Path) -> Result<()>) -> Result<MovieInfo> {
@@ -45,28 +45,100 @@ fn recover_with(movie: &Path, finish: impl Fn(&Path) -> Result<()>) -> Result<Mo
     probe(movie)
 }
 
-fn replace_by_copy(movie: &Path) -> Result<()> {
+/// The part of a movie to keep.
+#[derive(Clone, Copy)]
+struct Part {
+    until_ns: u64,
+    /// Every track has something up to here.
+    all_ns: u64,
+}
+
+/// Replaces a movie in fragments with a finished one, and returns how many
+/// pictures that has. On an error the original is still in place.
+fn replace_by_copy(movie: &Path, part: Option<Part>) -> Result<u64> {
     let copy = Copy::beside(movie)?;
-    let read = remux(movie, &copy.0)?;
+    let kept = remux(movie, &copy.0, part.map(|part| part.until_ns))?;
     let written = Input::open(&copy.0)
         .and_then(|mut copy| copy.stream_ends())
-        .context("check the recovered movie")?;
+        .context("check the finished movie")?;
+    // Reading stops at damage as it does at the end, so what was read is no
+    // measure of what there was.
+    let expected_ms = part.map_or(0, |part| part.all_ns.min(part.until_ns) / 1_000_000);
     ensure!(
-        read.len() == written.len()
-            && read
-                .iter()
-                .zip(&written)
-                .all(|(read, written)| written + TOLERATED_LOSS_MS >= *read),
-        "the recovered movie is incomplete; the original is untouched"
+        kept.ends.len() == written.len()
+            && kept.ends.iter().zip(&written).all(|(kept, written)| {
+                written + TOLERATED_LOSS_MS >= *kept && kept + TOLERATED_LOSS_MS >= expected_ms
+            }),
+        "the finished movie is incomplete; the original is untouched"
     );
     // On the disk before it takes the original's place.
     File::open(&copy.0)?.sync_all()?;
     std::fs::rename(&copy.0, movie)
         .with_context(|| format!("could not replace {}", movie.display()))?;
-    if let Some(directory) = movie.parent() {
-        File::open(directory)?.sync_all()?;
+    // The movie is whole whichever name survives a power cut.
+    if let Some(directory) = movie.parent()
+        && let Err(err) = File::open(directory).and_then(|directory| directory.sync_all())
+    {
+        warn!(err = %err, "could not sync the folder of a movie");
     }
-    Ok(())
+    Ok(kept.pictures)
+}
+
+/// What is left of a movie that was cut.
+pub(super) struct Cut {
+    pub info: MovieInfo,
+    pub pictures: u64,
+}
+
+/// Finishes a movie in fragments, which end at `marks`, without anything from
+/// `end_ns` on. Pictures are exact. A sound packet that tells of sound past the
+/// end goes as a whole, so sound can end up to 43 ms early. This costs one copy
+/// of the movie; without room for that, or if it fails, the movie is cut to its
+/// last fragment from before the end instead, and left unfinished.
+pub(super) fn cut(movie: &Path, marks: &[Mark], end_ns: u64) -> Result<Cut> {
+    cut_with(movie, marks, end_ns, |movie, part| {
+        replace_by_copy(movie, Some(part))
+    })
+}
+
+fn cut_with(
+    movie: &Path,
+    marks: &[Mark],
+    end_ns: u64,
+    finish: impl FnOnce(&Path, Part) -> Result<u64>,
+) -> Result<Cut> {
+    let file = File::options().write(true).open(movie)?;
+    let length = file.metadata()?.len();
+    // Later fragments never made it to the disk.
+    let marks = &marks[..marks.partition_point(|mark| mark.length <= length)];
+    let last = marks.last().context("no part of it is complete")?;
+    // First, so that a kill from here on leaves next to nothing from after the
+    // end.
+    let needed = marks.iter().find(|mark| mark.all_ns >= end_ns);
+    let needed = needed.unwrap_or(last);
+    file.set_len(needed.length)?;
+    let part = Part {
+        until_ns: end_ns,
+        all_ns: needed.all_ns,
+    };
+    let pictures = match finish(movie, part) {
+        Ok(pictures) => pictures,
+        Err(err) => {
+            warn!(err = format!("{err:#}"), "a movie ends a little early");
+            let whole = marks.iter().rev().find(|mark| {
+                // Movie clocks are coarser than nanoseconds.
+                mark.none_after_ns <= end_ns + 12_000 && mark.length <= needed.length
+            });
+            file.set_len(whole.map_or(0, |mark| mark.length))?;
+            whole
+                .context("no complete part of it is from before the end")?
+                .pictures
+        }
+    };
+    Ok(Cut {
+        info: probe(movie)?,
+        pictures,
+    })
 }
 
 /// What a movie file's outermost boxes tell.
@@ -112,9 +184,16 @@ pub(super) fn scan(movie: &Path) -> std::io::Result<Boxes> {
     Ok(boxes)
 }
 
-/// Copies every complete packet, and returns when each track's last one ends.
-/// The file's own idea of its length counts what was never written.
-fn remux(from: &Path, to: &Path) -> Result<Vec<u64>> {
+struct Kept {
+    /// When each track's last packet ends, in milliseconds.
+    ends: Vec<u64>,
+    pictures: u64,
+}
+
+/// Copies every complete packet, and returns what those were.
+/// The file's own idea of its length counts what was never written. With
+/// `until_ns`, nothing from after that is copied.
+fn remux(from: &Path, to: &Path, until_ns: Option<u64>) -> Result<Kept> {
     let mut input = Input::open(from)?;
     let mut output = Output::create(super::create_private(to)?, "mp4")?;
     for index in 0..input.stream_count() {
@@ -123,19 +202,23 @@ fn remux(from: &Path, to: &Path) -> Result<Vec<u64>> {
     }
     output.begin(&Options::default())?;
     let mut packet = Packet::new()?;
-    let mut ends = vec![0; input.stream_count()];
+    let mut kept = Kept {
+        ends: vec![0; input.stream_count()],
+        pictures: 0,
+    };
     while input.read(&mut packet)? {
         // SAFETY: the packet was just read.
         let torn = unsafe { (*packet.as_ptr()).flags & ff::AV_PKT_FLAG_CORRUPT != 0 };
-        if !torn {
-            let end = &mut ends[packet.stream()];
+        if !torn && until_ns.is_none_or(|until| input.trim(&mut packet, until)) {
+            let end = &mut kept.ends[packet.stream()];
             *end = input.end_of(&packet).max(*end);
+            kept.pictures += u64::from(input.is_picture(&packet));
             let packet = std::mem::replace(&mut packet, Packet::new()?);
             output.write(packet.stream(), packet)?;
         }
     }
     output.finish()?;
-    Ok(ends)
+    Ok(kept)
 }
 
 /// Deleted unless it was renamed away.
@@ -165,5 +248,12 @@ impl Drop for Copy {
 pub(super) fn recover_on_a_full_disk(movie: &Path) -> Result<MovieInfo> {
     recover_with(movie, |_| {
         Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context("write the movie")
+    })
+}
+
+#[cfg(test)]
+pub(super) fn cut_without_room(movie: &Path, marks: &[Mark], end_ns: u64) -> Result<Cut> {
+    cut_with(movie, marks, end_ns, |_, _| {
+        Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into())
     })
 }

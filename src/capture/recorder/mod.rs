@@ -300,6 +300,12 @@ impl Recorder {
 
     /// Pauses at this `CLOCK_MONOTONIC` time, which should be about now, and
     /// returns the clock with the pause in it. Pausing twice changes nothing.
+    ///
+    /// Pictures from after `at_ns` are taken back as long as they are not in
+    /// the file, which they are about 200 ms after they were shown. When this is
+    /// called later than that, what was recorded between `at_ns` and
+    /// about 200 ms before the call stays in the movie, squeezed into a moment. Only
+    /// [`stop`](Self::stop) takes out more. Sound has about 300 ms.
     pub fn pause(&self, at_ns: u64) -> Result<CaptureClock> {
         let (clock, changed) = self.change(|clock| clock.pause(at_ns))?;
         if changed {
@@ -327,14 +333,21 @@ impl Recorder {
         Ok((clock.clone(), clock.is_paused() != was_paused))
     }
 
-    /// Ends the recording now and finishes its files, which can take a moment.
+    /// Ends the recording at this `CLOCK_MONOTONIC` time and finishes its files,
+    /// which can take a moment. The time may have passed: pictures and sound
+    /// from after it are not in the files. When this is called within about
+    /// 200 ms of `at_ns` they never were. Later, taking them out costs one copy of
+    /// the movie, during which a kill can leave up to about 0.7 s from after
+    /// `at_ns` behind. Without room for the copy the movie ends up to about
+    /// 0.7 s early instead and is [`unfinished`](MovieInfo::unfinished).
+    ///
     /// If they could not be written to the end, say because the disk filled up,
     /// this still returns the movie of what was, with
     /// [`Recording::ended_early`] set. Such a movie may need [`recover`] once
     /// there is room; [`probe`] tells. An error means nothing playable is left.
-    pub fn stop(mut self) -> Result<Recording> {
+    pub fn stop(mut self, at_ns: u64) -> Result<Recording> {
         self.end(Input::Stop {
-            at_ns: monotonic_ns(),
+            at_ns: at_ns.min(monotonic_ns()),
         })?
         .context("the recording was cancelled")
     }

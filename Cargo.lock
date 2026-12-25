@@ -477,6 +477,7 @@ dependencies = [
  "tracing-subscriber",
  "tract-linalg",
  "tract-onnx",
+ "udev",
  "unicode-normalization",
  "unicode-properties",
  "uuid",

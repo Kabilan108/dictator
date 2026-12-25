@@ -31,6 +31,9 @@ pub enum Reached {
     Finished,
     /// The meeting command was started, and may have done its work.
     HandingOff,
+    /// Everything is done, but the movie is still to be finished once there is
+    /// room.
+    Unpolished,
     /// The user cancelled it. All that is left is to delete it.
     Discarded,
 }
@@ -39,7 +42,7 @@ pub enum Reached {
 /// alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileId {
-    device: u64,
+    filesystem: u64,
     inode: u64,
 }
 
@@ -47,7 +50,7 @@ impl FileId {
     pub fn of(path: &Path) -> Option<Self> {
         let file = fs::symlink_metadata(path).ok()?;
         Some(Self {
-            device: file.dev(),
+            filesystem: filesystem_of(path)?,
             inode: file.ino(),
         })
     }
@@ -67,16 +70,20 @@ pub struct Journal {
     pub strokes: Vec<Stroke>,
     /// `None` until the collector has said what it saw.
     pub collected: Option<Collected>,
+    /// Capture time when the stop arrived; nothing after it counts.
+    #[serde(default)]
+    pub end_ms: Option<u64>,
     /// The movie to delete, once `reached` is `Discarded`.
     #[serde(default)]
     pub discarded: Option<FileId>,
     /// The bundle's folder, from before anything was put in it.
     #[serde(default)]
     pub bundle: Option<PathBuf>,
-    /// The device the movie's folder is on, to tell a drive that is away from
-    /// a movie that is gone.
+    /// The filesystem the movie is on, to tell a drive that is away from a
+    /// movie that is gone, and a file on the drive from one that shows in its
+    /// place while it is away.
     #[serde(default)]
-    pub device: Option<u64>,
+    pub filesystem: Option<u64>,
 }
 
 /// What is left of a recording's movie.
@@ -91,24 +98,41 @@ pub enum Content {
 
 impl Journal {
     pub fn content(&self) -> Content {
-        match fs::metadata(&self.spec.movie) {
+        let movie = &self.spec.movie;
+        let found = fs::metadata(movie);
+        let looked_in = match &found {
+            Ok(_) => filesystem_of(movie),
+            Err(_) => movie.parent().and_then(filesystem_of),
+        };
+        let elsewhere = self.filesystem.is_some() && looked_in != self.filesystem;
+        match found {
+            _ if elsewhere || looked_in.is_none() => Content::Unreachable,
             Ok(file) if file.len() > 0 => Content::Some,
             Ok(_) => Content::None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let folder = device_of(&self.spec.movie);
-                if folder.is_some() && (self.device.is_none() || folder == self.device) {
-                    Content::None
-                } else {
-                    Content::Unreachable
-                }
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Content::None,
             Err(_) => Content::Unreachable,
         }
     }
+
+    /// The movie is somewhere else from now on.
+    pub fn moved_to(&mut self, movie: PathBuf) {
+        self.filesystem = filesystem_of(&movie).or(self.filesystem);
+        self.spec.movie = movie;
+    }
 }
 
-fn device_of(movie: &Path) -> Option<u64> {
-    Some(fs::metadata(movie.parent()?).ok()?.dev())
+/// The filesystem's own identifier. Device numbers are handed out anew at every
+/// boot, which would make every recording look out of reach after one.
+fn filesystem_of(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs is plain data, `path` ends in NUL and both live through
+    // the call, which fills the struct when it returns 0.
+    unsafe {
+        let mut found: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &raw mut found) == 0).then_some(found.f_fsid)
+    }
 }
 
 pub struct Entry {
@@ -182,6 +206,31 @@ impl Entry {
         }
     }
 
+    /// The recording is dealt with. Its journal goes, unless the movie is
+    /// still to be finished.
+    pub fn retire(mut self) -> Option<Self> {
+        let unfinished = matches!(&self.journal.movie, Some(movie) if movie.unfinished);
+        if !unfinished || self.journal.content() == Content::None {
+            self.remove();
+            return None;
+        }
+        self.journal.reached = Reached::Unpolished;
+        self.journal.attempts = 0;
+        self.journal.collected = None;
+        self.save_or_warn();
+        self.forget_narration();
+        Some(self)
+    }
+
+    fn forget_narration(&self) {
+        match fs::remove_file(self.folder.join(NARRATION)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                warn!(%error, folder = %self.folder.display(), "failed to delete a narration");
+            }
+            _ => {}
+        }
+    }
+
     /// Stops trying to recover this one. The journal stays to say where the
     /// movie is, without the keys and the voice, which nobody will use.
     pub fn abandon(mut self) {
@@ -197,12 +246,7 @@ impl Entry {
             self.remove();
             return;
         }
-        match fs::remove_file(self.folder.join(NARRATION)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                warn!(%error, folder = %self.folder.display(), "failed to delete a narration");
-            }
-            _ => {}
-        }
+        self.forget_narration();
     }
 }
 
@@ -225,7 +269,7 @@ impl Journals {
         create_private_dir(&self.root)
             .and_then(|()| create_private_dir(&folder))
             .with_context(|| format!("failed to create {}", folder.display()))?;
-        let device = device_of(&spec.movie);
+        let filesystem = spec.movie.parent().and_then(filesystem_of);
         let entry = Entry {
             folder,
             journal: Journal {
@@ -237,9 +281,10 @@ impl Journals {
                 movie: None,
                 strokes: Vec::new(),
                 collected: None,
+                end_ms: None,
                 discarded: None,
                 bundle: None,
-                device,
+                filesystem,
             },
         };
         entry.save()?;
@@ -322,5 +367,42 @@ mod tests {
         assert!(journals.unfinished().is_empty());
         assert!(root.path().join("new").exists());
         assert!(!root.path().join("old").exists());
+    }
+
+    #[test]
+    fn a_file_in_place_of_a_missing_drive_is_not_the_movie() {
+        let root = tempfile::tempdir().unwrap();
+        let movie = root.path().join("demo.mp4");
+        let spec = RecordingSpec {
+            id: "1".into(),
+            created_at_ms: 1,
+            preset: Default::default(),
+            title: "demo".into(),
+            target: Default::default(),
+            output: Default::default(),
+            movie: movie.clone(),
+            narration: None,
+            microphone: false,
+            desktop_audio: false,
+            tracks: Vec::new(),
+            keys: Default::default(),
+            fps: 60,
+        };
+        let journals = Journals::new(root.path().join("journals"));
+        let mut journal = journals.create(spec, After::Keep).unwrap().journal;
+        assert_eq!(journal.content(), Content::None);
+        for text in ["", "frames"] {
+            fs::write(&movie, text).unwrap();
+            let there = if text.is_empty() {
+                Content::None
+            } else {
+                Content::Some
+            };
+            assert_eq!(journal.content(), there);
+            let real = journal.filesystem;
+            journal.filesystem = real.map(|id| id ^ 1);
+            assert_eq!(journal.content(), Content::Unreachable);
+            journal.filesystem = real;
+        }
     }
 }
