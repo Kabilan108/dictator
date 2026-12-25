@@ -12,15 +12,16 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
-use super::canvas::{Canvas, encode_png, fitted};
+use super::canvas::{Canvas, encode_png, resized};
 use super::marks::numbered;
-use super::render::{Badges, MODEL_MAX_EDGE, MarkBadge, contact_sheet, in_corner, stamp_frame};
+use super::render::{Badges, MarkBadge, Sheet, in_corner, stamp_frame};
 use super::source::Movie;
 use super::store::{CONTACT_SHEET, SUMMARY, adopt, private_subdir, publish, write_private};
 use super::summary::{agent_text, summary_markdown};
 use super::transcript::{Narrator, missing};
 use crate::capture::analysis::{
     Analysis, CANDIDATE_EDGE, CANDIDATE_INTERVAL_MS, Candidates, Options, analyse, crop_frame,
+    pixel_rect,
 };
 use crate::capture::model::{
     Annotation, Event, Frame, Keyframe, KeyframeReason, Mark, Session, Shape, Transcript,
@@ -219,6 +220,7 @@ pub(super) fn save(
         &dir.join(SUMMARY),
         summary_markdown(&annotation, &dir).as_bytes(),
     )?;
+    ensure!(!cancel.is_cancelled(), "cancelled");
     publish(&dir, &annotation)?;
     Ok(Built {
         clipboard: agent_text(&annotation, &dir),
@@ -397,12 +399,13 @@ fn render(
     if keyframes.iter().any(|keyframe| keyframe.crop.is_some()) {
         private_subdir(&dir.join("frames-full"))?;
     }
-    let mut tiles = Vec::with_capacity(keyframes.len());
-    for batch in keyframes.chunks(BATCH) {
+    let mut sheet: Option<Sheet> = None;
+    for (batch_index, batch) in keyframes.chunks(BATCH).enumerate() {
+        let done = batch_index * BATCH;
         if cancel.is_cancelled() {
             bail!("cancelled");
         }
-        progress(tiles.len() as f32 / keyframes.len() as f32);
+        progress(done as f32 / keyframes.len() as f32);
         let times: Vec<u64> = batch.iter().map(|keyframe| keyframe.t).collect();
         let frames = movie.frames_at(video, &times, 0)?;
         ensure!(
@@ -411,12 +414,26 @@ fn render(
             frames.len(),
             batch.len()
         );
+        // Every frame of a movie is the same size, so the first ones give the
+        // whole sheet's layout and each tile can go straight onto it.
+        let sheet = sheet.get_or_insert_with(|| {
+            let (width, height) = (frames[0].width, frames[0].height);
+            let sizes = keyframes.iter().map(|keyframe| {
+                keyframe.crop.map_or((width, height), |crop| {
+                    let [_, _, width, height] = pixel_rect(crop, width, height);
+                    (width, height)
+                })
+            });
+            Sheet::new(&sizes.collect::<Vec<_>>())
+        });
         let saved: Vec<Result<(Frame, Badges)>> = std::thread::scope(|scope| {
             let threads: Vec<_> = batch
                 .iter()
                 .zip(frames)
-                .map(|(keyframe, frame)| {
-                    scope.spawn(move || save_keyframe(dir, annotation, keyframe, frame))
+                .enumerate()
+                .map(|(index, (keyframe, frame))| {
+                    let cell = sheet.cell(done + index);
+                    scope.spawn(move || save_keyframe(dir, annotation, keyframe, frame, cell))
                 })
                 .collect();
             threads
@@ -428,20 +445,23 @@ fn render(
                 })
                 .collect()
         });
-        for tile in saved {
-            tiles.push(tile?);
+        for (index, saved) in saved.into_iter().enumerate() {
+            let (tile, badges) = saved?;
+            sheet.add(done + index, &tile, &badges);
         }
     }
     progress(1.0);
-    Ok(contact_sheet(&tiles))
+    Ok(sheet.map(Sheet::finish))
 }
 
-/// Writes one keyframe's files and gives its tile for the contact sheet.
+/// Writes one keyframe's files and gives its tile, `cell` in size, for the
+/// contact sheet.
 fn save_keyframe(
     dir: &Path,
     annotation: &Annotation,
     keyframe: &Keyframe,
     frame: Frame,
+    cell: (u32, u32),
 ) -> Result<(Frame, Badges)> {
     let mut image = frame;
     if let Some(crop) = keyframe.crop {
@@ -450,7 +470,7 @@ fn save_keyframe(
         image = crop_frame(&image, crop);
     }
     let badges = badges(keyframe, annotation);
-    let tile = fitted(&image, MODEL_MAX_EDGE);
+    let tile = resized(&image, cell.0, cell.1);
     let mut image = Canvas::from(image);
     stamp_frame(&mut image, &badges);
     write_private(
@@ -467,10 +487,10 @@ mod tests {
 
     use super::super::fixture::{self, Screen};
     use super::super::mock::{Provider, Reply};
+    use super::super::render::MODEL_MAX_EDGE;
     use super::super::speech::tests::wav;
     use super::super::{Bundle, Focus, Library, MovieInfo, ZoomOptions, zoom};
     use super::*;
-    use crate::capture::analysis::pixel_rect;
 
     /// Set to a folder to keep the synthetic capture for looking at.
     const KEEP: &str = "DICTATOR_CAPTURE_FIXTURE";
@@ -560,6 +580,20 @@ mod tests {
     }
 
     #[test]
+    fn a_keyframe_keeps_only_the_pixels_its_place_on_the_sheet_needs() {
+        let (_root, bundle) = fixture::on_disk();
+        let annotation = &bundle.annotation;
+        let frame = Canvas::solid(3_840, 2_160, [9, 9, 9, 255]).into_frame(0);
+        for keyframe in [&annotation.keyframes[0], &annotation.keyframes[3]] {
+            let saved = save_keyframe(&bundle.dir, annotation, keyframe, frame.clone(), (500, 280));
+            let (tile, _) = saved.unwrap();
+            assert_eq!((tile.width, tile.height), (500, 280));
+            assert_eq!(tile.rgba.len(), 500 * 280 * 4);
+        }
+        assert_eq!(bundle.image("frames/frame-01.png").unwrap().width, 3_840);
+    }
+
+    #[test]
     fn a_crop_moves_its_marks_numbers() {
         let mut annotation = fixture::annotation();
         annotation.keyframes[0].crop = Some([0.5, 0.0, 1.0, 1.0]);
@@ -611,13 +645,24 @@ mod tests {
             .unwrap()
         };
 
-        let no_words = run(&Screen, Reply::status(401, "{\"detail\":\"no\"}"));
+        let no_words = run(
+            &Screen,
+            Reply::status(
+                401,
+                r#"{"detail":"Incorrect API key provided: sk-live-4242"}"#,
+            ),
+        );
+        for name in ["annotation.json", "summary.md"] {
+            let text = std::fs::read_to_string(no_words.dir.join(name)).unwrap();
+            assert!(!text.contains("sk-live"), "{name}");
+        }
+        assert!(!format!("{no_words:?}").contains("sk-live"));
         assert_eq!(no_words.warnings.len(), 1, "{:?}", no_words.warnings);
         assert!(!no_words.annotation.keyframes.is_empty());
         assert!(
             no_words
                 .clipboard
-                .contains("No transcript: API request failed")
+                .contains("No transcript: the provider refused the API key")
         );
 
         let no_video = run(&Broken, Reply::ok(r#"{"text":"look here"}"#));
@@ -641,6 +686,37 @@ mod tests {
             "Saving",
         ] {
             assert!(steps.iter().any(|s| s == step), "{step}");
+        }
+    }
+
+    #[test]
+    fn cancelling_while_saving_publishes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::new(root.path().join("captures"));
+        let movie = root.path().join("movie.mp4");
+        std::fs::write(&movie, b"synthetic").unwrap();
+        for movie_tool in [&Screen as &dyn Movie, &Broken] {
+            let cancel = CancellationToken::new();
+            let result = build(
+                &Request {
+                    session: &fixture::session(),
+                    movie: &movie,
+                    narration: None,
+                    dir: &library.create(7).unwrap(),
+                },
+                &Tools {
+                    movie: movie_tool,
+                    narrator: None,
+                },
+                &cancel,
+                &|progress| {
+                    if progress.step == "Saving" {
+                        cancel.cancel();
+                    }
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(library.captures().count(), 0);
         }
     }
 

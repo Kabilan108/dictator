@@ -171,15 +171,10 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The app and window recorded, or the output and its size.
+/// The app or output recorded and its size. A window's title may be private
+/// and stays in annotation.json.
 pub fn header_target(target: &Target) -> String {
     let app = target.app.as_deref().map(name).unwrap_or_default();
-    let title = target
-        .window_title
-        .as_deref()
-        .map(name)
-        .filter(|title| *title != app)
-        .unwrap_or_default();
     let size = format!(
         "{}×{}",
         (target.frame.width * target.scale).round(),
@@ -190,7 +185,7 @@ pub fn header_target(target: &Target) -> String {
         TargetMode::Region => format!("region {size} of {}", name(&target.output)),
         TargetMode::Display => format!("{} {size}", name(&target.output)),
     };
-    [app, quoted(&title), place]
+    [app, place]
         .into_iter()
         .filter(|part| !part.trim().is_empty())
         .collect::<Vec<_>>()
@@ -676,6 +671,19 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part:?} is not in:\n{text}");
         }
+    }
+
+    #[test]
+    fn a_window_title_stays_in_the_manifest() {
+        let mut annotation = fixture::annotation();
+        annotation.target.mode = TargetMode::Window;
+        annotation.target.app = Some("Firefox".into());
+        annotation.target.window_title = Some("Payroll 2026".into());
+        let text = agent_text(&annotation, Path::new("/x"));
+        assert!(
+            text.starts_with("[dictator-capture 0:12 · “Settings review” · Firefox 1600×900 ·")
+        );
+        assert!(!text.contains("Payroll"), "{text}");
     }
 
     #[test]

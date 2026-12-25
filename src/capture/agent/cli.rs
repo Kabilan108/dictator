@@ -334,6 +334,28 @@ mod tests {
     }
 
     #[test]
+    fn listings_leave_out_the_window_title() {
+        let (_root, library, _) = fixture::library();
+        library
+            .latest()
+            .unwrap()
+            .update(|a| a.target.window_title = Some("Payroll 2026".into()))
+            .unwrap();
+        for arguments in [
+            &["list"][..],
+            &["list", "--json"],
+            &["show"],
+            &["show", "--json"],
+            &["inspect"],
+        ] {
+            let text = try_run(&library, arguments).unwrap();
+            assert!(!text.contains("Payroll"), "{arguments:?}: {text}");
+        }
+        let manifest = try_run(&library, &["inspect", "--json"]).unwrap();
+        assert!(manifest.contains("Payroll"));
+    }
+
+    #[test]
     fn marks_and_the_manifest_print_as_text_and_json() {
         let (_root, library, _) = fixture::library();
         let marks = try_run(&library, &["inspect", "--marks"]).unwrap();

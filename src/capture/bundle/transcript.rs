@@ -78,13 +78,19 @@ impl Narrator {
         let mut in_a_row = 0;
         for (index, &(from, to)) in chunks.iter().enumerate() {
             progress(index as f32 / chunks.len() as f32);
-            let request = TranscriptionRequest {
-                audio_data: narration.wav(from, to).into(),
-                filename: "narration.wav".into(),
-                provider: self.provider.clone(),
-                ..TranscriptionRequest::default()
+            let reply = match narration.wav(from, to) {
+                Ok(audio) => {
+                    let request = TranscriptionRequest {
+                        audio_data: audio.into(),
+                        filename: "narration.wav".into(),
+                        provider: self.provider.clone(),
+                        ..TranscriptionRequest::default()
+                    };
+                    self.client.transcribe_timed(cancel, &request).await
+                }
+                Err(error) => Err(error),
             };
-            match self.client.transcribe_timed(cancel, &request).await {
+            match reply {
                 Ok(reply) => {
                     in_a_row = 0;
                     let piece = timed(reply, (from, to), &clip(&speech, (from, to)));
@@ -101,7 +107,7 @@ impl Narrator {
                     } else {
                         to
                     };
-                    failures.push(((from, rest), readable(&error)));
+                    failures.push(((from, rest), format!("{error:#}")));
                     if rest != to {
                         break;
                     }
@@ -126,18 +132,6 @@ impl Narrator {
     }
 }
 
-/// Provider errors quote the reply's body; keep its message only.
-fn readable(error: &anyhow::Error) -> String {
-    let text = format!("{error:#}");
-    match text.split_once(": {") {
-        Some((head, body)) => {
-            let message = crate::provider::provider_message(format!("{{{body}").as_bytes());
-            format!("{head}: {message}")
-        }
-        None => text,
-    }
-}
-
 pub(super) fn missing(provider: &str, reason: String) -> Transcript {
     Transcript {
         source: provider.to_owned(),
@@ -154,33 +148,47 @@ fn clip(speech: &[(u64, u64)], (from, to): (u64, u64)) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// A provider's reply for one chunk, on the capture's clock.
+/// A provider's reply for one chunk, on the capture's clock. Words are spread
+/// over any segment that came without their times.
 fn timed(reply: TimedTranscription, chunk: (u64, u64), speech: &[(u64, u64)]) -> Transcript {
     let text = reply.text.trim().to_owned();
-    let words = on_clock(&reply.words, chunk);
-    if !words.is_empty() {
-        let words = restore_punctuation(&text, words);
-        return Transcript {
-            text: if text.is_empty() {
-                join_words(&words)
-            } else {
-                text
-            },
-            segments: segments_from_words(&words),
-            words,
-            ..Transcript::default()
+    let listed = on_clock(&reply.words, chunk);
+    let heard = normalized(&join_words(&listed));
+    let mut estimated = false;
+    let mut words = listed.clone();
+    for segment in &reply.segments {
+        let nested = on_clock(&segment.words, chunk);
+        if !nested.is_empty() {
+            if listed.is_empty() {
+                words.extend(nested);
+            }
+            continue;
+        }
+        let Some(span) = on_clock(std::slice::from_ref(&segment.span), chunk).pop() else {
+            continue;
         };
-    }
-    let mut words = Vec::new();
-    for segment in on_clock(&reply.segments, chunk) {
-        words.extend(spread_words(&segment.text, &[(segment.t0, segment.t1)]));
+        let has_words = listed
+            .iter()
+            .any(|word| (span.t0..=span.t1).contains(&((word.t0 + word.t1) / 2)));
+        if has_words || heard.contains(&normalized(&span.text)) {
+            continue;
+        }
+        words.extend(spread_words(&span.text, &[(span.t0, span.t1)]));
+        estimated = true;
     }
     if words.is_empty() {
         words = spread_words(&text, speech);
+        estimated = !words.is_empty();
     }
+    words.sort_by_key(|word| word.t0);
+    let words = restore_punctuation(&text, words);
     Transcript {
-        text,
-        estimated: !words.is_empty(),
+        text: if text.is_empty() {
+            join_words(&words)
+        } else {
+            text
+        },
+        estimated,
         segments: segments_from_words(&words),
         words,
         ..Transcript::default()
@@ -298,7 +306,7 @@ pub fn segments_from_words(words: &[TimedText]) -> Vec<TimedText> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use super::super::mock::{Provider, Reply};
     use super::super::speech::tests::wav;
@@ -434,10 +442,102 @@ mod tests {
         let transcript = transcribe(&provider, &wav(1_000, &[(0, 1_000)])).await;
         assert_eq!(
             transcript.missing.as_deref(),
-            Some("API request failed with status 401: Invalid token.")
+            Some("the provider refused the API key (status 401)")
         );
         assert!(transcript.words.is_empty());
         assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_provider_says_about_the_key_is_repeated_nowhere() {
+        const SECRET: &str = "sk-live-4242";
+        let quoting = format!(r#"{{"detail":"Incorrect API key provided: {SECRET}"}}"#);
+        let bare = format!(r#""{SECRET}""#);
+        let log = Log::default();
+        let writer = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        for (replies, expected) in [
+            (
+                vec![Reply::status(401, &quoting)],
+                "the provider refused the API key (status 401)",
+            ),
+            (
+                vec![Reply::status(429, &quoting)],
+                "the provider's rate limit or quota is used up (status 429)",
+            ),
+            (
+                vec![Reply::status(400, &quoting), Reply::status(403, &quoting)],
+                "the provider refused the API key (status 403)",
+            ),
+            (
+                vec![Reply::status(400, &quoting), Reply::ok(&bare)],
+                "the provider's answer could not be read",
+            ),
+            (
+                vec![Reply::ok(&bare)],
+                "the provider's answer could not be read",
+            ),
+        ] {
+            let provider = Provider::start(replies);
+            let transcript = transcribe(&provider, &wav(1_000, &[(0, 1_000)])).await;
+            assert_eq!(transcript.missing.as_deref(), Some(expected));
+        }
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("not transcribed"), "{log}");
+        assert!(!log.contains(SECRET), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_segment_without_word_times_keeps_its_words() {
+        for (reply, expected) in [
+            (
+                r#"{"text":"Move this. Not that. Here.","segments":[
+                {"start":0.0,"end":0.5,"text":"Move this.","words":[
+                  {"start":0.1,"end":0.2,"word":"Move"},{"start":0.3,"end":0.5,"word":"this."}]},
+                {"start":1.0,"end":1.8,"text":"Not that."},
+                {"start":2.0,"end":2.5,"text":"Here.","words":[
+                  {"start":2.1,"end":2.4,"word":"Here."}]}]}"#,
+                [100, 300, 1_000, 1_300, 2_100],
+            ),
+            (
+                r#"{"text":"Move this. Not that. Here.","words":[
+                {"start":0.1,"end":0.2,"word":"Move"},{"start":0.3,"end":0.5,"word":"this"},
+                {"start":2.1,"end":2.4,"word":"Here"}],"segments":[
+                {"start":0.0,"end":0.5,"text":"Move this."},
+                {"start":1.0,"end":1.8,"text":"Not that."},
+                {"start":2.0,"end":2.5,"text":"Here."}]}"#,
+                [100, 300, 1_000, 1_300, 2_100],
+            ),
+        ] {
+            let provider = Provider::start(vec![Reply::ok(reply)]);
+            let transcript = transcribe(&provider, &wav(3_000, &[(0, 3_000)])).await;
+            let words = spans(&transcript.words);
+            assert_eq!(
+                words.iter().map(|word| word.2).collect::<Vec<_>>(),
+                ["Move", "this.", "Not", "that.", "Here."]
+            );
+            assert_eq!(
+                words.iter().map(|word| word.0).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(transcript.estimated);
+        }
     }
 
     #[tokio::test]
@@ -481,7 +581,7 @@ mod tests {
             missing.starts_with("3:20–7:30 is not transcribed"),
             "{missing}"
         );
-        assert!(missing.ends_with("busy"), "{missing}");
+        assert!(missing.ends_with("(status 503)"), "{missing}");
         let seen = seen.into_inner().unwrap();
         assert!(seen.is_sorted() && seen.last() == Some(&1.0), "{seen:?}");
     }
