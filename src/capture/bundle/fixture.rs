@@ -226,6 +226,7 @@ fn analysed() -> Annotation {
         reason,
         file: format!("frames/frame-{n:02}.png"),
         event: event.into(),
+        action_t: None,
         said: Some(super::text::join_words(
             words
                 .iter()

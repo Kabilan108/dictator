@@ -11,7 +11,7 @@ use super::marks::{mark_label, numbered};
 use super::text::{
     CLAUSE_GAP_MS, ends_clause, format_clock, join_words, name, normalized, one_line, quoted,
 };
-use crate::capture::analysis::{describe_event, marks_on, settled_events};
+use crate::capture::analysis::{COALESCE_MS, describe_event, marks_on, settled_events};
 use crate::capture::model::{
     Annotation, Event, Keyframe, KeyframeReason, Mark, Target, TargetMode, TimedText,
     WindowSnapshot,
@@ -21,7 +21,8 @@ use crate::capture::model::{
 const CLAUSE_BACK_MS: u64 = 3_000;
 /// How far forward it moves to that clause's end when the start is too far.
 const CLAUSE_FORWARD_MS: u64 = 1_200;
-/// How long before a keyframe the click or app switch it shows can be.
+/// How long before a keyframe the action it shows can be, where the analysis
+/// did not say which that was.
 const CAUSE_LEAD_MS: u64 = 1_500;
 /// The same thing done again within this is one line.
 const REPEAT_MS: u64 = 3_000;
@@ -154,11 +155,14 @@ pub fn agent_text(annotation: &Annotation, dir: &Path) -> String {
     if let Some(video) = &annotation.video {
         out.push_str(&format!("Video: {}\n", path(video)));
     }
+    // A time inside this capture, so the command works as it stands.
+    let example = annotation.keyframes.last().map_or(0, |keyframe| keyframe.t);
     out.push_str(&format!(
-        "Look closer with `dictator capture zoom {id} --at 0:21` (a time, a phrase that was said, \
+        "Look closer with `dictator capture zoom {id} --at {at}` (a time, a phrase that was said, \
          or --mark 2), or the dictator-capture MCP tools get_capture, zoom_capture and \
          get_capture_frames with id {id}.\n",
-        id = annotation.id
+        id = annotation.id,
+        at = format_clock(example)
     ));
     out
 }
@@ -298,25 +302,62 @@ fn frame_words(annotation: &Annotation) -> Option<Vec<Vec<&TimedText>>> {
         .collect()
 }
 
-/// The click or drag each keyframe was chosen to show, each on one keyframe.
-/// The analysis words a keyframe's event from the settled click itself, so an
-/// equal wording is that click; the nearest one before it is the next best.
+/// The action each keyframe was picked to show, each on one keyframe. The
+/// analysis records it; keyframes of older captures, and new scenes it found
+/// no reason for, are matched by wording and time.
 fn shown_actions(keyframes: &[Keyframe], actions: &[Action]) -> Vec<Option<usize>> {
     let mut shown: Vec<Option<usize>> = vec![None; keyframes.len()];
-    for same_words in [true, false] {
+    let mut claim = |index: usize, wanted: &dyn Fn(&Action) -> bool| {
+        if shown[index].is_none() {
+            shown[index] = (0..actions.len())
+                .rev()
+                .find(|&action| wanted(&actions[action]) && !shown.contains(&Some(action)));
+        }
+    };
+    let clicks = |keyframe: &Keyframe| keyframe.reason == KeyframeReason::Click;
+    // A click and the scene it opened may both name the click.
+    for first in [true, false] {
         for (index, keyframe) in keyframes.iter().enumerate() {
-            if keyframe.reason != KeyframeReason::Click || shown[index].is_some() {
-                continue;
+            if let Some(t) = keyframe.action_t
+                && clicks(keyframe) == first
+            {
+                claim(index, &|action| action.event.time() == t);
             }
-            shown[index] = actions
-                .iter()
-                .rposition(|action| {
-                    matches!(action.event, Event::Click { .. } | Event::Drag { .. })
-                        && action.first <= keyframe.t + 200
-                        && keyframe.t.saturating_sub(action.last()) <= CAUSE_LEAD_MS
-                        && (!same_words || describe_event(&action.event) == keyframe.event)
-                })
-                .filter(|action| !shown.contains(&Some(*action)));
+        }
+    }
+    let unnamed = || {
+        keyframes
+            .iter()
+            .enumerate()
+            .filter(|(_, keyframe)| keyframe.action_t.is_none())
+    };
+    for (index, keyframe) in unnamed().filter(|(_, keyframe)| clicks(keyframe)) {
+        claim(index, &|action| {
+            action.is_pointer()
+                && action.last() <= keyframe.t
+                && describe_event(&action.event) == keyframe.event
+        });
+    }
+    for (index, keyframe) in unnamed() {
+        let t = keyframe.t;
+        let recent = |action: &Action| t.saturating_sub(action.last()) <= CAUSE_LEAD_MS;
+        match keyframe.reason {
+            KeyframeReason::Click => claim(index, &|action| {
+                action.is_pointer() && action.last() <= t && recent(action)
+            }),
+            KeyframeReason::SceneChange => {
+                claim(index, &|action| {
+                    matches!(action.event, Event::Keys { .. })
+                        && action.first <= t
+                        && recent(action)
+                });
+                claim(index, &|action| {
+                    matches!(action.event, Event::AppChange { .. })
+                        && action.first <= t + 200
+                        && recent(action)
+                });
+            }
+            _ => {}
         }
     }
     shown
@@ -337,15 +378,7 @@ fn frame_starts(
         let mark = marks_on(keyframe, &annotation.marks)
             .first()
             .map(|mark| mark.t0);
-        let cause = match keyframe.reason {
-            KeyframeReason::SceneChange => actions
-                .iter()
-                .filter(|action| matches!(action.event, Event::AppChange { .. }))
-                .map(|action| action.first)
-                .filter(|&t| t <= keyframe.t + 200 && keyframe.t.saturating_sub(t) <= CAUSE_LEAD_MS)
-                .max(),
-            _ => shown[index].map(|action| actions[action].first),
-        };
+        let cause = shown[index].map(|action| actions[action].first);
         let start = [word, mark, cause]
             .into_iter()
             .flatten()
@@ -368,6 +401,10 @@ struct Action {
 }
 
 impl Action {
+    fn is_pointer(&self) -> bool {
+        matches!(self.event, Event::Click { .. } | Event::Drag { .. })
+    }
+
     fn last(&self) -> u64 {
         match self.event {
             Event::Drag { t1, .. } | Event::Keys { t1, .. } => t1,
@@ -399,16 +436,16 @@ fn actions(annotation: &Annotation) -> Vec<Action> {
     let mut actions: Vec<Action> = Vec::new();
     for event in events {
         let joins = matches!(event, Event::Click { .. } | Event::Scroll { .. });
-        let joined =
-            actions
-                .iter()
-                .enumerate()
-                .rev()
-                .filter(|_| joins)
-                .find_map(|(index, action)| {
-                    let mut settled = settled_events(&[action.event.clone(), event.clone()]);
-                    (settled.len() == 1).then(|| (index, settled.remove(0)))
-                });
+        let joined = actions
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, action)| event.time() - action.event.time() < COALESCE_MS)
+            .filter(|_| joins)
+            .find_map(|(index, action)| {
+                let mut settled = settled_events(&[action.event.clone(), event.clone()]);
+                (settled.len() == 1).then(|| (index, settled.remove(0)))
+            });
         let action = match joined {
             Some((index, settled)) => {
                 let earlier = actions.remove(index);
@@ -671,9 +708,11 @@ fn unsplit(said: &str, items: &[Item]) -> FrameText {
 
 #[cfg(test)]
 mod tests {
+    use super::super::canvas::Canvas;
     use super::super::fixture;
     use super::*;
-    use crate::capture::model::{Button, Rect, WindowEntry};
+    use crate::capture::analysis::{Candidates, Options, analyse};
+    use crate::capture::model::{Button, Rect, Session, WindowEntry};
 
     fn bullets(annotation: &Annotation) -> Vec<String> {
         summary_markdown(annotation, Path::new("/captures/x.capture"))
@@ -721,7 +760,7 @@ mod tests {
             "/contact-sheet.png\n",
             "/frames/frame-01.png to frame-05.png; uncropped in frames-full/\n",
             "/recording.mp4\n",
-            &format!("dictator capture zoom {id} --at 0:21"),
+            &format!("dictator capture zoom {id} --at 0:11`"),
             "MCP tools get_capture, zoom_capture and get_capture_frames",
         ] {
             assert!(text.contains(part), "{part:?} is not in:\n{text}");
@@ -989,6 +1028,109 @@ mod tests {
                 "- #1 (0:03)",
                 "  · 0:03 clicked (x 0.50, y 0.50)",
                 "- #2 (0:03)",
+            ]
+        );
+    }
+
+    /// The summary after the real analysis has picked the keyframes. The
+    /// screen changes at `changes` and is sampled at `samples`.
+    fn picked(events: Vec<Event>, changes: &[u64], samples: &[u64]) -> Vec<String> {
+        let mut annotation = fixture::annotation();
+        annotation.windows.clear();
+        annotation.strokes.clear();
+        annotation.transcript = Default::default();
+        let session = Session {
+            duration_ms: samples[samples.len() - 1] + 200,
+            target: annotation.target.clone(),
+            events: events.clone(),
+            ..Session::default()
+        };
+        let mut candidates = Candidates::new(&session.target);
+        for &t in samples {
+            let gray = 60 * changes.iter().filter(|&&change| change <= t).count() as u8;
+            candidates.push(&Canvas::solid(320, 180, [gray, gray, gray, 255]).into_frame(t));
+        }
+        let options = Options {
+            autocrop: false,
+            ..Options::default()
+        };
+        let found = analyse(&session, &annotation.transcript, &candidates, &options);
+        annotation.events = events;
+        annotation.marks = found.marks;
+        annotation.keyframes = found.keyframes;
+        annotation.autocrop = None;
+        bullets(&annotation)
+    }
+
+    fn every(step: usize, until: u64) -> Vec<u64> {
+        (0..until).step_by(step).collect()
+    }
+
+    #[test]
+    fn two_like_drags_are_told_on_their_own_keyframes() {
+        let like = |t, t1| Event::Drag {
+            t,
+            t1,
+            x0: 0.2,
+            y0: 0.5,
+            x1: 0.6,
+            y1: 0.5,
+            button: Button::Left,
+        };
+        let drag = "dragged right (x 0.20, y 0.50 → x 0.60, y 0.50)";
+        assert_eq!(
+            picked(
+                vec![like(1_000, 1_200), like(1_550, 1_960)],
+                &[1_200, 2_000],
+                &every(200, 4_000),
+            ),
+            [
+                "- #1 (0:01)".to_owned(),
+                format!("  · 0:01 {drag}"),
+                "- #2 (0:02)".to_owned(),
+                format!("  · 0:01 {drag}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shortcut_is_told_on_the_keyframe_of_what_it_opened() {
+        let keys = Event::Keys {
+            t: 4_900,
+            t1: 4_900,
+            text: "Ctrl+K".into(),
+        };
+        assert_eq!(
+            picked(
+                vec![click(1_000, 0.5, Button::Left), keys],
+                &[1_100, 5_000],
+                &every(200, 8_000),
+            ),
+            [
+                "- #1 (0:01)",
+                "  · 0:01 clicked (x 0.50, y 0.50)",
+                "- #2 (0:05)",
+                "  · 0:04 pressed Ctrl+K",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_click_long_before_its_keyframe_is_still_told_there() {
+        assert_eq!(
+            picked(
+                vec![
+                    click(3_300, 0.1, Button::Left),
+                    click(16_050, 0.5, Button::Left),
+                ],
+                &[3_400, 16_100],
+                &every(1_600, 24_000),
+            ),
+            [
+                "- #1 (0:04)",
+                "  · 0:03 clicked (x 0.10, y 0.50)",
+                "- #2 (0:17)",
+                "  · 0:16 clicked (x 0.50, y 0.50)",
             ]
         );
     }

@@ -292,6 +292,7 @@ fn first_frame_only(transcript: &Transcript) -> Analysis {
             reason: KeyframeReason::Initial,
             file: "frames/frame-01.png".into(),
             event: "the start of the recording".into(),
+            action_t: None,
             said: Some(transcript.text.clone()).filter(|said| !said.is_empty()),
             mark_id: None,
             crop: None,

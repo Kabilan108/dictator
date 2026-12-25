@@ -112,6 +112,8 @@ struct Candidate {
     marks: Vec<usize>,
     event: String,
     action: Option<Event>,
+    /// The time of the event it shows, which for a new scene is what led to it.
+    cause: Option<u64>,
     /// A spoken cue that found the change it points at.
     snapped: bool,
 }
@@ -126,6 +128,8 @@ impl Candidate {
 const CLAUSE_GAP_MS: u64 = 1_500;
 /// A spoken cue only cuts a keyframe if its image differs from every keyframe already chosen.
 const CUE_NOVELTY: f32 = 0.03;
+/// How long before a change of scene the key press or app switch behind it can be.
+const CAUSE_LEAD_MS: u64 = 1_500;
 /// A difference this big between two samples is a transition.
 const TRANSITION: f32 = 0.08;
 /// Two samples closer than this show the same view, apart from video noise.
@@ -582,6 +586,7 @@ pub(super) fn select_keyframes(
             marks: Vec::new(),
             event,
             action: None,
+            cause: None,
             snapped: false,
         }
     };
@@ -620,6 +625,7 @@ pub(super) fn select_keyframes(
                     .join("; "),
                 marks: group,
                 action: None,
+                cause: None,
                 snapped: false,
             }
         })
@@ -643,6 +649,7 @@ pub(super) fn select_keyframes(
         let reason = KeyframeReason::Click;
         let mut candidate = sample(after, (t, end), score, reason, describe_event(event));
         candidate.action = Some(event.clone());
+        candidate.cause = Some(event.time());
         if first_after == screens.len() {
             // The last sample is from before the action, but the video goes on.
             candidate.t = end.saturating_add(250).min(recording.end());
@@ -650,6 +657,28 @@ pub(super) fn select_keyframes(
         candidates.push(candidate);
     }
     let transitions = transitions(recording, &deltas);
+    // An app switch is often the work of a key or a click, which then says more.
+    let cause = |change: &Transition| {
+        let near = |event: &&Event| {
+            let end = match event {
+                Event::Drag { t1, .. } | Event::Keys { t1, .. } => *t1,
+                _ => event.time(),
+            };
+            event.time() <= change.span.1 && end + CAUSE_LEAD_MS >= change.span.0
+        };
+        let done = |event: &&Event| {
+            matches!(
+                event,
+                Event::Click { .. } | Event::Drag { .. } | Event::Keys { .. }
+            )
+        };
+        let switched = |event: &&Event| matches!(event, Event::AppChange { .. });
+        let recent = || settled.iter().rev().filter(near);
+        recent()
+            .find(done)
+            .or_else(|| recent().find(switched))
+            .map(Event::time)
+    };
     // A mark group's keyframe already shows the screen its marks were drawn on.
     let drawing: Vec<(u64, u64)> = candidates
         .iter()
@@ -659,7 +688,10 @@ pub(super) fn select_keyframes(
     for change in &transitions {
         let t = change.span.1;
         if !drawing.iter().any(|&(t0, t1)| t0 <= t && t <= t1) {
-            candidates.push(scene(change.settled, change.span, change.diff));
+            candidates.push(Candidate {
+                cause: cause(change),
+                ..scene(change.settled, change.span, change.diff)
+            });
         }
     }
     // A pointing word is a deliberate cue ("if I say now, find the right image"). It looks for
@@ -703,6 +735,7 @@ pub(super) fn select_keyframes(
         let span = (word.t0, word.t0);
         candidates.push(Candidate {
             snapped: snapped.is_some(),
+            cause: snapped.and_then(cause),
             ..sample(screen, span, score, KeyframeReason::Speech, event)
         });
     }
@@ -839,6 +872,7 @@ pub(super) fn select_keyframes(
                     reason: candidate.reason,
                     file,
                     event: candidate.event,
+                    action_t: candidate.cause,
                     said,
                     mark_id: candidate.marks.first().map(|&j| marks[j].id.clone()),
                     crop: None,
