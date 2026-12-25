@@ -27,7 +27,7 @@ pub mod scenes;
 mod spring;
 mod stage;
 
-use std::sync::{Arc, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use rune::{
@@ -51,8 +51,9 @@ const OPEN_WAIT: Duration = Duration::from_millis(3_500);
 /// for another output, before only the wait counts.
 const OPEN_TRIES: u8 = 8;
 /// How long [`CaptureOverlay::finish`] waits for the UI thread and the input
-/// that has already arrived there.
-const FINISH_WAIT: Duration = Duration::from_secs(2);
+/// that has already arrived there. The service gives up on the answer after
+/// two seconds, which it starts to count before this begins.
+const FINISH_WAIT: Duration = Duration::from_millis(1_500);
 
 /// One recording, as the overlay needs to know it.
 #[derive(Clone, Debug)]
@@ -134,7 +135,8 @@ pub enum Output {
 #[derive(Clone)]
 pub struct CaptureOverlay {
     handle: OverlayHandle<Stage>,
-    ledger: Ledger,
+    /// The latest recording's strokes.
+    ledger: Arc<Mutex<Ledger>>,
 }
 
 /// The stage's surface and listener.
@@ -156,9 +158,13 @@ impl CaptureOverlay {
     /// happens.
     pub fn show(&self, setup: Setup, opened: impl FnOnce(Result<(), String>) + Send + 'static) {
         let opened = Opened::new(opened);
+        // From now on, not from when the UI gets to it: until then a finish
+        // must not find the last recording's strokes.
+        let ledger = Ledger::default();
+        *self.ledger.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&ledger);
         let overlay = self.clone();
         self.handle.update(move |stage, tx| {
-            let show = stage.open(&setup, opened);
+            let show = stage.open(&setup, opened, ledger);
             let output = setup.target.output;
             match display_named(&output) {
                 Ok(display) => {
@@ -264,11 +270,12 @@ impl CaptureOverlay {
     }
 
     /// Ends drawing and returns every stroke that was not taken back, oldest
-    /// first. The capsule stays and shows the states that follow. Waits up to
-    /// two seconds for a stroke whose end is still on its way; if the UI does
-    /// not get to it, the strokes that were done by then. `None` when the
+    /// first. The capsule stays and shows the states that follow. Waits up to a
+    /// second and a half for a stroke whose end is still on its way; if the UI
+    /// does not get to it, the strokes that were done by then. `None` when the
     /// overlay is gone.
     pub fn finish(&self) -> Option<Vec<Stroke>> {
+        let ledger = Arc::clone(&self.ledger.lock().unwrap_or_else(PoisonError::into_inner));
         let (reply, strokes) = mpsc::channel();
         self.handle.update(move |stage, tx| {
             stage.finish_settled(reply, monotonic_ns());
@@ -280,7 +287,7 @@ impl CaptureOverlay {
             // Not to be hurried with a second update: it would run right after
             // the first, ahead of the input both wait for.
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let ledger = self.ledger.lock().unwrap_or_else(PoisonError::into_inner);
+                let ledger = ledger.lock().unwrap_or_else(PoisonError::into_inner);
                 Some(ledger.iter().map(|(_, stroke)| stroke.clone()).collect())
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => None,
@@ -342,7 +349,7 @@ pub fn install<S: 'static>(
     output: UnboundedSender<Output>,
 ) -> CaptureOverlay {
     let stage = Stage::new(dark);
-    let ledger = Arc::clone(&stage.ledger);
+    let ledger = Arc::new(Mutex::new(Arc::clone(&stage.ledger)));
     let handle = app.overlay(
         OverlaySpec::new("dictator-capture", (1280.0, 720.0), stage::view)
             .options(OverlayOptions {
