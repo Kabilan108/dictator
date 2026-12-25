@@ -13,6 +13,8 @@ const MS: u64 = 1_000_000;
 const REPEAT_GAP_NS: u64 = 1_000 * MS;
 /// Typing that stops for this long ends its run.
 pub(super) const RUN_GAP_NS: u64 = 1_500 * MS;
+/// Typing that never stops still starts a new run after this many keys.
+const RUN_LENGTH: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyItemKind {
@@ -155,6 +157,7 @@ impl KeyLog {
             Shown::Text(text) => {
                 if let Some(entry) = self.open()
                     && let Content::Text(steps) = &mut entry.content
+                    && steps.len() < RUN_LENGTH
                 {
                     steps.push((at_ns, text));
                     entry.last_ns = at_ns;
@@ -323,6 +326,20 @@ mod tests {
         let mut log = KeyLog::default();
         typed(&mut log, "abSECxy", 0);
         assert_eq!(texts(&log, &clock), [(0, 300, "abxy".into())]);
+    }
+
+    #[test]
+    fn typing_without_a_pause_is_cut_into_bounded_runs() {
+        let mut log = KeyLog::default();
+        for n in 0..1_000 {
+            log.show(Shown::Text("a".into()), n * 50 * MS);
+        }
+        let all = texts(&log, &CaptureClock::new(0));
+        assert_eq!(
+            all.iter().map(|(_, _, text)| text.len()).sum::<usize>(),
+            1_000
+        );
+        assert!(all.iter().all(|(_, _, text)| text.len() <= 100));
     }
 
     #[test]

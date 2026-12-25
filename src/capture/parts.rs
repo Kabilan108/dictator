@@ -1,6 +1,6 @@
 //! The recorder, the bundle builder and the exporter as the service's parts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -52,6 +52,8 @@ pub struct ScreenRecorder;
 struct ScreenRecording {
     recorder: recorder::Recorder,
     start_ns: u64,
+    movie: PathBuf,
+    narration: Option<PathBuf>,
     warnings: Arc<Mutex<Vec<String>>>,
 }
 
@@ -121,23 +123,28 @@ impl Recorder for ScreenRecorder {
         Ok(Box::new(ScreenRecording {
             recorder,
             start_ns,
+            movie: spec.movie.clone(),
+            narration: spec.narration.clone(),
             warnings,
         }))
     }
 
     fn recover(&self, spec: &RecordingSpec) -> Result<Movie, String> {
-        let info = recorder::recover(&spec.movie).map_err(sentence)?;
-        let narrated = spec
-            .narration
-            .as_deref()
-            .and_then(|path| path.metadata().ok())
-            .is_some_and(|file| file.len() > WAV_HEADER);
-        Ok(Movie {
-            duration_ms: info.duration_ms,
-            narrated,
-            warning: None,
-        })
+        recovered(&spec.movie, spec.narration.as_deref())
     }
+}
+
+/// Repairs a movie that was not finished.
+fn recovered(movie: &Path, narration: Option<&Path>) -> Result<Movie, String> {
+    let info = recorder::recover(movie).map_err(sentence)?;
+    let narrated = narration
+        .and_then(|path| path.metadata().ok())
+        .is_some_and(|file| file.len() > WAV_HEADER);
+    Ok(Movie {
+        duration_ms: info.duration_ms,
+        narrated,
+        warning: None,
+    })
 }
 
 /// A WAV file no longer than its header has no sound in it.
@@ -181,7 +188,28 @@ impl Recording for ScreenRecording {
     }
 
     fn stop(self: Box<Self>) -> Result<Movie, String> {
-        let done = self.recorder.stop().map_err(sentence)?;
+        let warnings = |extra: Option<String>| {
+            let mut all = self
+                .warnings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            all.extend(extra);
+            (!all.is_empty()).then(|| all.join(" "))
+        };
+        let done = match self.recorder.stop() {
+            Ok(done) => done,
+            Err(error) => {
+                // What was written before it failed is often still a movie.
+                let why = sentence(error);
+                let saved =
+                    recovered(&self.movie, self.narration.as_deref()).map_err(|_| why.clone())?;
+                return Ok(Movie {
+                    warning: warnings(Some(format!("The recording was cut short: {why}"))),
+                    ..saved
+                });
+            }
+        };
         tracing::info!(
             encoder = ?done.encoder,
             width = done.width,
@@ -191,11 +219,10 @@ impl Recording for ScreenRecording {
             duration_ms = done.duration_ms,
             "recording finished"
         );
-        let warnings = self.warnings.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(Movie {
             duration_ms: done.duration_ms,
             narrated: done.narration.is_some(),
-            warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+            warning: warnings(None),
         })
     }
 

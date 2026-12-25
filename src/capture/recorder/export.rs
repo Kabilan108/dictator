@@ -3,8 +3,9 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ffmpeg_sys_next as ff;
+use tokio_util::sync::CancellationToken;
 
 use super::decode::{VideoReader, probe};
 use super::ffi::{Codec, Frame, Graph, Options, Output};
@@ -13,22 +14,52 @@ use crate::capture::protocol::ExportFormat;
 const GIF_FPS: u32 = 15;
 
 /// Writes `movie` to `output` as `format`, without sound. `progress` gets the
-/// fraction done, rising from 0 to 1. `output` only appears once complete.
+/// fraction done, rising from 0 to 1. `output` only appears once complete, so
+/// an error, which `cancel` causes too, leaves nothing behind.
 pub fn export(
     movie: &Path,
     format: ExportFormat,
     output: &Path,
+    cancel: &CancellationToken,
     mut progress: impl FnMut(f32),
 ) -> Result<()> {
+    let mut job = Job {
+        cancel,
+        progress: &mut progress,
+        from: 0.0,
+        share: 1.0,
+    };
     let partial = PartialFile::beside(output)?;
     match format {
-        ExportFormat::Gif => gif(movie, &partial.0, &mut progress)?,
-        ExportFormat::Webm => webm(movie, &partial.0, &mut progress)?,
+        ExportFormat::Gif => gif(movie, &partial.0, &mut job)?,
+        ExportFormat::Webm => webm(movie, &partial.0, &mut job)?,
     }
+    job.check()?;
     std::fs::rename(&partial.0, output)
         .with_context(|| format!("could not write {}", output.display()))?;
     progress(1.0);
     Ok(())
+}
+
+/// Who to tell how far the export is, and whether it is still wanted.
+struct Job<'a> {
+    cancel: &'a CancellationToken,
+    progress: &'a mut dyn FnMut(f32),
+    /// Where the running pass starts, and how much of the whole it is.
+    from: f32,
+    share: f32,
+}
+
+impl Job<'_> {
+    fn check(&self) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "the export was cancelled");
+        Ok(())
+    }
+
+    fn report(&mut self, done: f32) -> Result<()> {
+        (self.progress)(self.from + done.clamp(0.0, 1.0) * self.share);
+        self.check()
+    }
 }
 
 /// A file that is deleted unless it was renamed away.
@@ -51,13 +82,15 @@ impl Drop for PartialFile {
 }
 
 /// Two passes: the first finds the 256 colours that suit the whole movie.
-fn gif(movie: &Path, output: &Path, progress: &mut dyn FnMut(f32)) -> Result<()> {
+fn gif(movie: &Path, output: &Path, job: &mut Job<'_>) -> Result<()> {
+    job.share = 0.4;
     let palette = filter_movie(
         movie,
         |source| format!("{source}[in];[in]fps={GIF_FPS},palettegen,buffersink@out"),
         None,
-        &mut |done| progress(done * 0.4),
+        job,
     )?;
+    (job.from, job.share) = (0.4, 0.6);
     encode_movie(
         movie,
         |source| {
@@ -69,7 +102,7 @@ fn gif(movie: &Path, output: &Path, progress: &mut dyn FnMut(f32)) -> Result<()>
             )
         },
         Some(palette.context("the movie has no pictures")?),
-        &mut |done| progress(0.4 + done * 0.6),
+        job,
         |frame, time_base| {
             let (mut codec, encoder) = Codec::encoder("gif")?;
             set_picture(&mut codec, frame, time_base);
@@ -79,12 +112,12 @@ fn gif(movie: &Path, output: &Path, progress: &mut dyn FnMut(f32)) -> Result<()>
     )
 }
 
-fn webm(movie: &Path, output: &Path, progress: &mut dyn FnMut(f32)) -> Result<()> {
+fn webm(movie: &Path, output: &Path, job: &mut Job<'_>) -> Result<()> {
     encode_movie(
         movie,
         |source| format!("{source}[in];[in]format=yuv420p,buffersink@out"),
         None,
-        progress,
+        job,
         |frame, time_base| {
             let (mut codec, encoder) = Codec::encoder("libvpx-vp9")?;
             set_picture(&mut codec, frame, time_base);
@@ -138,12 +171,20 @@ impl Encoding {
         Ok(Self { codec, output })
     }
 
-    fn encode(&mut self, frame: Option<&Frame>) -> Result<()> {
-        self.codec.send_frame(frame)?;
-        while let Some(packet) = self.codec.receive_packet()? {
+    fn encode(&mut self, frame: &Frame) -> Result<()> {
+        self.codec.send_frame(Some(frame))?;
+        while self.write_next()? {}
+        Ok(())
+    }
+
+    /// Whether the encoder had a packet to write.
+    fn write_next(&mut self) -> Result<bool> {
+        let packet = self.codec.receive_packet()?;
+        let written = packet.is_some();
+        if let Some(packet) = packet {
             self.output.write(0, packet)?;
         }
-        Ok(())
+        Ok(written)
     }
 }
 
@@ -153,7 +194,7 @@ fn encode_movie(
     movie: &Path,
     describe: impl FnOnce(&str) -> String,
     palette: Option<Frame>,
-    progress: &mut dyn FnMut(f32),
+    job: &mut Job<'_>,
     open: impl Fn(&Frame, ff::AVRational) -> Result<Encoding>,
 ) -> Result<()> {
     let mut encoding = None;
@@ -161,7 +202,7 @@ fn encode_movie(
         movie,
         describe,
         palette,
-        progress,
+        job,
         &mut |mut frame, time_base| {
             // SAFETY: the frame is valid. A type left by the decoder would force
             // the encoder's choice of keyframes.
@@ -173,13 +214,16 @@ fn encode_movie(
                 Some(encoding) => encoding,
                 empty => empty.insert(open(&frame, time_base)?),
             };
-            encoding.encode(Some(&frame))
+            encoding.encode(&frame)
         },
     )?;
     let Some(mut encoding) = encoding else {
         bail!("the movie has no pictures");
     };
-    encoding.encode(None)?;
+    encoding.codec.send_frame(None)?;
+    while encoding.write_next()? {
+        job.check()?;
+    }
     encoding.output.finish()
 }
 
@@ -188,10 +232,10 @@ fn filter_movie(
     movie: &Path,
     describe: impl FnOnce(&str) -> String,
     palette: Option<Frame>,
-    progress: &mut dyn FnMut(f32),
+    job: &mut Job<'_>,
 ) -> Result<Option<Frame>> {
     let mut last = None;
-    run_filter(movie, describe, palette, progress, &mut |frame, _| {
+    run_filter(movie, describe, palette, job, &mut |frame, _| {
         last = Some(frame);
         Ok(())
     })?;
@@ -202,7 +246,7 @@ fn run_filter(
     movie: &Path,
     describe: impl FnOnce(&str) -> String,
     palette: Option<Frame>,
-    progress: &mut dyn FnMut(f32),
+    job: &mut Job<'_>,
     each: &mut dyn FnMut(Frame, ff::AVRational) -> Result<()>,
 ) -> Result<()> {
     let duration_ms = probe(movie)?.duration_ms.max(1);
@@ -233,11 +277,12 @@ fn run_filter(
         while let Some(filtered) = graph.pull()? {
             each(filtered, out_time_base)?;
         }
-        progress((reader.time_ms(&frame) as f32 / duration_ms as f32).clamp(0.0, 1.0));
+        job.report(reader.time_ms(&frame) as f32 / duration_ms as f32)?;
         next = reader.next_frame()?;
     }
     graph.push("buffer@movie", None)?;
     while let Some(filtered) = graph.pull()? {
+        job.check()?;
         each(filtered, out_time_base)?;
     }
     Ok(())
