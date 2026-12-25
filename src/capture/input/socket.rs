@@ -1,6 +1,6 @@
 //! Connecting to the session's sockets without ever waiting for long.
 
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -9,14 +9,29 @@ use std::time::{Duration, Instant};
 
 const RETRY: Duration = Duration::from_millis(20);
 
+/// One moment by which everything that starts has to have answered.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Deadline(Instant);
+
+impl Deadline {
+    pub(super) fn after(time: Duration) -> Self {
+        Self(Instant::now() + time)
+    }
+
+    pub(super) fn left(self) -> Duration {
+        self.0.saturating_duration_since(Instant::now())
+    }
+}
+
 /// A plain `connect` waits for as long as a server that stopped accepting has
-/// a full queue. This tries again until `timeout`.
-pub(super) fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    let until = Instant::now() + timeout;
+/// a full queue. This tries again until `deadline`.
+pub(super) fn connect(path: &Path, deadline: Deadline) -> io::Result<UnixStream> {
     loop {
         match try_connect(path) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
-                std::thread::sleep(RETRY);
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && !deadline.left().is_zero() =>
+            {
+                std::thread::sleep(RETRY.min(deadline.left()));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -54,6 +69,41 @@ fn try_connect(path: &Path) -> io::Result<UnixStream> {
         let stream = UnixStream::from(socket);
         stream.set_nonblocking(false)?;
         Ok(stream)
+    }
+}
+
+/// Reads one line, however slowly it drips in, until `deadline` if there is
+/// one. A line longer than `limit` is an error.
+pub(super) fn read_line(
+    stream: &mut BufReader<UnixStream>,
+    limit: usize,
+    deadline: Option<Deadline>,
+) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    loop {
+        if let Some(deadline) = deadline {
+            let left = deadline.left();
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            stream.get_ref().set_read_timeout(Some(left))?;
+        }
+        let read = match stream.fill_buf() {
+            Ok([]) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let end = read.iter().position(|&byte| byte == b'\n');
+        let taken = end.map_or(read.len(), |end| end + 1);
+        line.extend_from_slice(&read[..end.unwrap_or(taken)]);
+        stream.consume(taken);
+        if line.len() > limit {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if end.is_some() {
+            return Ok(line);
+        }
     }
 }
 
@@ -95,11 +145,38 @@ mod tests {
             waiting.push(stream);
         }
         let started = Instant::now();
-        let error = connect(&path, Duration::from_millis(100)).unwrap_err();
+        let error = connect(&path, Deadline::after(Duration::from_millis(100))).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(2));
-        let missing = connect(&directory.path().join("none"), Duration::ZERO);
+        let missing = connect(
+            &directory.path().join("none"),
+            Deadline::after(Duration::ZERO),
+        );
         assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_line_that_drips_in_or_never_ends_is_given_up_on() {
+        use std::io::Write;
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut ours = BufReader::new(ours);
+        theirs.write_all(b"one\ntwo\n").unwrap();
+        let soon = || Some(Deadline::after(Duration::from_millis(150)));
+        assert_eq!(read_line(&mut ours, 3, soon()).unwrap(), b"one");
+        assert_eq!(read_line(&mut ours, 3, None).unwrap(), b"two");
+        theirs.write_all(b"four\n").unwrap();
+        let long = read_line(&mut ours, 3, None).unwrap_err();
+        assert_eq!(long.kind(), io::ErrorKind::InvalidData);
+        let drip = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let _ = theirs.write_all(b"x");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = Instant::now();
+        assert!(read_line(&mut ours, 1_000, soon()).is_err());
+        assert!(started.elapsed() < Duration::from_millis(390));
+        drip.join().unwrap();
     }
 
     #[test]
@@ -107,7 +184,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("socket");
         let _listener = UnixListener::bind(&path).unwrap();
-        let stream = connect(&path, Duration::from_secs(1)).unwrap();
+        let stream = connect(&path, Deadline::after(Duration::from_secs(1))).unwrap();
         assert_eq!(peer_pid(&stream), Some(std::process::id() as i32));
     }
 }

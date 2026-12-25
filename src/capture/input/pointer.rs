@@ -2,8 +2,6 @@
 //! Joins buttons and wheel with the pointer's position into clicks, drags and
 //! scrolls, and keeps a thinned log of where the pointer went.
 
-use std::collections::VecDeque;
-
 use crate::capture::model::{Button, CursorSample, Event};
 
 use super::live::PointerPosition;
@@ -20,14 +18,11 @@ const SAMPLE_NS: u64 = 1_000 * MS / 15;
 /// Moves shorter than this, in logical pixels, are not worth a sample.
 const MIN_MOVE: f64 = 2.0;
 
-/// How long positions are kept for button events that are read late.
-const HISTORY_NS: u64 = 1_000 * MS;
-
 struct Press {
     button: Button,
     at_ns: u64,
     start: Option<PointerPosition>,
-    /// The farthest from the start, among positions the history let go.
+    /// The farthest it has been from the start.
     wandered: f64,
 }
 
@@ -51,9 +46,8 @@ enum Gesture {
 
 #[derive(Default)]
 pub(super) struct PointerLog {
-    /// Where the pointer was and since when, oldest first; `None` while it is
-    /// off the output or hidden.
-    history: VecDeque<(u64, Option<PointerPosition>)>,
+    /// `None` while the pointer is off the output or hidden.
+    position: Option<PointerPosition>,
     presses: Vec<Press>,
     gestures: Vec<Gesture>,
     samples: Vec<PointerPosition>,
@@ -62,56 +56,37 @@ pub(super) struct PointerLog {
 }
 
 impl PointerLog {
-    /// Returns presses that were waiting for this position.
+    /// Everything here has to be told in order of time. Returns presses that
+    /// were waiting for this position.
     pub(super) fn moved(
         &mut self,
         position: Option<PointerPosition>,
-        at_ns: u64,
     ) -> Vec<(Button, PointerPosition)> {
-        self.history.push_back((at_ns, position));
-        while let [_, (next_ns, _), ..] = *self.history.make_contiguous()
-            && next_ns + HISTORY_NS < at_ns
-            && let Some((_, Some(old))) = self.history.pop_front()
-        {
-            for press in &mut self.presses {
-                if let Some(start) = press.start.filter(|_| old.at_ns >= press.at_ns) {
-                    press.wandered = press.wandered.max(distance(start, old));
-                }
-            }
-        }
+        self.position = position;
         let Some(position) = position else {
             return Vec::new();
         };
         let mut placed = Vec::new();
-        for press in self
-            .presses
-            .iter_mut()
-            .filter(|press| press.start.is_none() && at_ns <= press.at_ns + LATE_POSITION_NS)
-        {
-            let start = PointerPosition {
-                at_ns: press.at_ns,
-                ..position
-            };
-            press.start = Some(start);
-            placed.push((press.button, start));
+        for press in &mut self.presses {
+            match press.start {
+                Some(start) => press.wandered = press.wandered.max(distance(start, position)),
+                None if position.at_ns <= press.at_ns + LATE_POSITION_NS => {
+                    let start = PointerPosition {
+                        at_ns: press.at_ns,
+                        ..position
+                    };
+                    press.start = Some(start);
+                    placed.push((press.button, start));
+                }
+                None => {}
+            }
         }
         self.sample(position);
         placed
     }
 
-    /// Where the pointer was at `at_ns`, or just after for one that only then
-    /// came out of hiding.
     fn position_at(&self, at_ns: u64) -> Option<PointerPosition> {
-        let later = self.history.partition_point(|(since, _)| *since <= at_ns);
-        let before = later.checked_sub(1).and_then(|index| self.history[index].1);
-        before
-            .or_else(|| {
-                self.history
-                    .range(later..)
-                    .take_while(|(since, _)| *since <= at_ns + LATE_POSITION_NS)
-                    .find_map(|(_, position)| *position)
-            })
-            .map(|position| PointerPosition { at_ns, ..position })
+        self.position.map(|at| PointerPosition { at_ns, ..at })
     }
 
     /// Where the press landed, when that is already known.
@@ -132,16 +107,10 @@ impl PointerLog {
         let index = self.presses.iter().position(|p| p.button == button)?;
         let press = self.presses.swap_remove(index);
         let from = press.start?;
-        let to = self
-            .position_at(at_ns)
-            .unwrap_or(PointerPosition { at_ns, ..from });
-        let wandered = self
-            .history
-            .iter()
-            .filter(|(since, _)| (press.at_ns..=at_ns).contains(since))
-            .filter_map(|(_, position)| Some(distance(from, (*position)?)))
-            .fold(press.wandered.max(distance(from, to)), f64::max);
+        let here = self.position_at(at_ns);
+        let to = here.unwrap_or(PointerPosition { at_ns, ..from });
         if from.on_target() {
+            let wandered = press.wandered.max(distance(from, to));
             self.gestures.push(if wandered < CLICK_SLOP {
                 Gesture::Click { at: from, button }
             } else {
@@ -187,7 +156,7 @@ impl PointerLog {
 
     /// Forgets where the pointer was and what is pressed, as at a pause.
     pub(super) fn forget(&mut self) {
-        self.history.clear();
+        self.position = None;
         self.presses.clear();
     }
 
@@ -308,7 +277,7 @@ mod tests {
     }
 
     fn step(log: &mut PointerLog, to: PointerPosition) -> Vec<(Button, PointerPosition)> {
-        log.moved(Some(to), to.at_ns)
+        log.moved(Some(to))
     }
 
     fn finish(log: PointerLog, clock: &CaptureClock) -> (Vec<Event>, Vec<CursorSample>) {
@@ -360,17 +329,6 @@ mod tests {
         step(&mut log, at(30, 100.0, 100.0));
         log.released(Button::Left, 40 * MS);
         assert!(matches!(events(log)[..], [Event::Drag { .. }]));
-    }
-
-    #[test]
-    fn a_late_button_event_lands_where_the_pointer_was_then() {
-        let mut log = PointerLog::default();
-        step(&mut log, at(10, 100.0, 100.0));
-        step(&mut log, at(50, 500.0, 100.0));
-        let pressed = log.pressed(Button::Left, 20 * MS).map(|at| at.global.0);
-        let released = log.released(Button::Left, 30 * MS).map(|at| at.global.0);
-        assert_eq!((pressed, released), (Some(100.0), Some(100.0)));
-        assert!(matches!(events(log)[..], [Event::Click { t: 20, .. }]));
     }
 
     #[test]

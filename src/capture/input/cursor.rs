@@ -4,12 +4,11 @@
 //! a grab or a captured frame.
 
 use std::fs::File;
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
 
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_output, wl_pointer, wl_registry, wl_seat};
@@ -23,7 +22,7 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
 };
 
-use super::socket;
+use super::socket::{self, Deadline};
 
 /// Hears pixels of the output as displayed, or `None` when the pointer left
 /// it or was hidden.
@@ -47,19 +46,18 @@ pub(super) fn display_path() -> Option<PathBuf> {
 
 /// The caller keeps a clone of the socket: shutting that down is what ends a
 /// wait for a compositor that does not answer.
-pub(super) fn connect(path: &Path, timeout: Duration) -> io::Result<(Connection, UnixStream)> {
-    let stream = socket::connect(path, timeout)?;
+pub(super) fn connect(path: &Path, deadline: Deadline) -> io::Result<(Connection, UnixStream)> {
+    let stream = socket::connect(path, deadline)?;
     let clone = stream.try_clone()?;
     let connection = Connection::from_socket(stream).map_err(io::Error::other)?;
     Ok((connection, clone))
 }
 
-/// Runs until `stop` is readable or the compositor goes away. `ready` hears
+/// Runs until the compositor goes away or the socket is shut down. `ready` hears
 /// once whether the pointer can be followed.
 pub(super) fn run(
     connection: &Connection,
     output_name: String,
-    stop: RawFd,
     ready: &Sender<Result<(), String>>,
     on_moved: OnMoved,
 ) {
@@ -77,7 +75,7 @@ pub(super) fn run(
         }
     };
     let _ = ready.send(problem.map_or(Ok(()), Err));
-    while turn(&mut queue, &mut session, stop) {}
+    while queue.blocking_dispatch(&mut session).is_ok() {}
     (session.on_moved)(None);
 }
 
@@ -137,29 +135,6 @@ fn follow(
         captures.create_pointer_cursor_session(&source, pointer, handle, ());
     source.destroy();
     Ok(())
-}
-
-fn turn(queue: &mut EventQueue<Session>, session: &mut Session, stop: RawFd) -> bool {
-    if queue.dispatch_pending(session).is_err() || queue.flush().is_err() {
-        return false;
-    }
-    let Some(guard) = queue.prepare_read() else {
-        return true;
-    };
-    let mut polled = [stop, guard.connection_fd().as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    // SAFETY: `polled` is a valid array of two entries.
-    let ready = unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) };
-    if ready < 0 {
-        return io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
-    }
-    if polled[0].revents != 0 {
-        return false;
-    }
-    guard.read().is_ok()
 }
 
 impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for Session {
@@ -235,27 +210,38 @@ delegate_noop!(Session: ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(Session: ExtImageCaptureSourceV1);
 delegate_noop!(Session: ExtImageCopyCaptureManagerV1);
 
-/// An eventfd that ends the input threads.
-pub(super) struct StopSignal(File);
+/// An eventfd: a call to threads that wait in `poll`. Without one, when the
+/// system has no descriptors left, it stays silent.
+pub(super) struct Signal(Option<File>);
 
-impl StopSignal {
-    pub(super) fn new() -> io::Result<Self> {
-        use std::os::fd::FromRawFd;
+impl Signal {
+    pub(super) fn new() -> Self {
         // SAFETY: a plain system call; the descriptor is owned from here on.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` was just opened and nothing else owns it.
-        Ok(Self(unsafe { File::from_raw_fd(fd) }))
+        let file = unsafe {
+            let fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
+            (fd >= 0).then(|| File::from_raw_fd(fd))
+        };
+        Self(file)
+    }
+
+    pub(super) fn works(&self) -> bool {
+        self.0.is_some()
     }
 
     pub(super) fn raw(&self) -> RawFd {
-        self.0.as_fd().as_raw_fd()
+        self.0.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
 
     pub(super) fn send(&self) {
-        use std::io::Write;
-        let _ = (&self.0).write_all(&1_u64.to_ne_bytes());
+        if let Some(mut file) = self.0.as_ref() {
+            let _ = file.write_all(&1_u64.to_ne_bytes());
+        }
+    }
+
+    /// Makes it silent again.
+    pub(super) fn clear(&self) {
+        if let Some(mut file) = self.0.as_ref() {
+            let _ = file.read_exact(&mut [0; 8]);
+        }
     }
 }

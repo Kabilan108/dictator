@@ -1,18 +1,21 @@
 //! Decides what a key press may show.
 //!
 //! In `Shortcuts` the answer is no unless everything speaks for a shortcut: a
-//! modifier that was seen going down, on a keyboard that lost no events since,
-//! well before the key, and that nothing let go of until a moment after. A
-//! press that fails this leaves nothing behind. Showing too little is a small
-//! loss; showing a password is not.
+//! modifier that was seen going down, well before the key, and that nothing
+//! let go of until a moment after. A press that fails this leaves nothing
+//! behind. Showing too little is a small loss; showing a password is not.
+//!
+//! niri takes all keyboards for one: the first release of a key ends it, on
+//! whichever keyboard, and so it does here.
 //!
 //! Nothing here logs, and the types that hold a key have no `Debug`.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 
 use xkbcommon::xkb::{self, Keycode};
 
-use super::keymap::{Keymap, keycode, named_key};
+use super::keymap::{Keymap, keycode};
 use super::settings::RepeatRate;
 
 const MS: u64 = 1_000_000;
@@ -59,6 +62,11 @@ impl Default for DrawKey {
 }
 
 impl DrawKey {
+    /// F13 to F24 are on no keyboard's typing keys, whatever the layout.
+    pub(super) fn never_types(self) -> bool {
+        (183..=194).contains(&self.0)
+    }
+
     /// `None` for names that are not a modifier, function or other key that
     /// types nothing.
     pub fn parse(name: &str) -> Option<Self> {
@@ -120,11 +128,12 @@ impl Keys {
         }
     }
 
-    /// A keyboard went away or lost events.
-    pub(super) fn lost(&mut self, device: u32, at_ns: u64) {
+    /// A keyboard went away or lost events. It may have held any key, and
+    /// that ends the key for all of them.
+    pub(super) fn lost(&mut self, at_ns: u64) {
         match self {
             Self::Shortcuts(keys) => {
-                keys.held.retain(|held| held.device != device);
+                keys.held.clear();
                 keys.disturb(at_ns);
             }
             Self::All(keys) => keys.forget(),
@@ -154,7 +163,7 @@ impl Keys {
             keymap.map.num_layouts() as usize == count && (active as usize) < count
         };
         match self {
-            Self::Shortcuts(keys) if keys.keymap.as_ref().is_some_and(fits) => {
+            Self::Shortcuts(keys) if fits(&keys.keymap) => {
                 keys.layout = active;
             }
             Self::All(keys) if fits(&keys.keymap) => {
@@ -196,16 +205,12 @@ impl Keys {
 }
 
 struct Held {
-    device: u32,
     code: u16,
     at_ns: u64,
 }
 
-#[derive(Default)]
 pub(super) struct Shortcuts {
-    /// `None` when it is not known what niri uses; then only named keys show,
-    /// and without modifiers.
-    keymap: Option<Keymap>,
+    keymap: Keymap,
     layout: u32,
     /// Modifiers seen going down, oldest first.
     held: Vec<Held>,
@@ -215,51 +220,37 @@ pub(super) struct Shortcuts {
 }
 
 impl Shortcuts {
-    pub(super) fn new(keymap: Option<Keymap>) -> Self {
+    pub(super) fn new(keymap: Keymap) -> Self {
         Self {
             keymap,
-            ..Self::default()
+            layout: 0,
+            held: Vec::new(),
+            pending: Vec::new(),
+            disturbed_ns: None,
         }
-    }
-
-    pub(super) fn has_keymap(&self) -> bool {
-        self.keymap.is_some()
-    }
-
-    /// The keymap is no longer the one niri uses.
-    pub(super) fn distrust(&mut self) {
-        self.keymap = None;
-        self.held.clear();
-        self.spoil(|_| true);
     }
 
     fn input(&mut self, input: KeyInput) {
         let KeyInput {
-            device,
             code,
             motion,
             at_ns,
+            ..
         } = input;
-        let modifies = self
-            .keymap
-            .as_ref()
-            .is_some_and(|keymap| keymap.is_modifier(code));
+        let modifies = self.keymap.modifier(code).is_some();
         match motion {
             Motion::Press if modifies => {
-                let later = self.held.partition_point(|held| held.at_ns <= at_ns);
-                self.held.insert(
-                    later,
-                    Held {
-                        device,
-                        code,
-                        at_ns,
-                    },
-                );
+                // So close to a release it may really have come before it, and
+                // then niri has the key up.
+                let ended = self.disturbed_ns.is_some_and(|at| at_ns <= at + CLEAR_NS);
+                if !ended {
+                    let later = self.held.partition_point(|held| held.at_ns <= at_ns);
+                    self.held.insert(later, Held { code, at_ns });
+                }
                 self.spoil(|pending| at_ns <= pending.at_ns + CLEAR_NS);
             }
             Motion::Release if modifies => {
-                self.held
-                    .retain(|held| (held.device, held.code) != (device, code));
+                self.held.retain(|held| held.code != code);
                 self.disturb(at_ns);
             }
             Motion::Press => self.pending.extend(self.consider(code, at_ns)),
@@ -287,9 +278,7 @@ impl Shortcuts {
     }
 
     fn consider(&self, code: u16, at_ns: u64) -> Option<Pending> {
-        let keymap = self.keymap.as_ref();
-        let named =
-            named_key(code).filter(|_| keymap.is_none_or(|keymap| keymap.types_nothing(code)));
+        let named = self.keymap.named(code);
         // `<`: the kernel's microseconds are rounded down.
         let settled = self
             .held
@@ -297,14 +286,13 @@ impl Shortcuts {
             .map(|held| held.at_ns)
             .chain(self.disturbed_ns)
             .all(|before| before + CLEAR_NS < at_ns);
-        let mods = keymap
-            .filter(|_| settled)
-            .and_then(|keymap| keymap.mods(self.held.iter().map(|held| held.code), code));
+        let held = self.held.iter().map(|held| held.code);
+        let mods = settled.then(|| self.keymap.mods(held, code)).flatten();
         let label = match named {
             Some(name) => mods.unwrap_or_default().join(name),
             None => {
                 let mods = mods.filter(|mods| mods.make_a_chord())?;
-                mods.join(&keymap?.chord_key(code, self.layout)?)
+                mods.join(&self.keymap.chord_key(code, self.layout)?)
             }
         };
         Some(Pending {
@@ -321,6 +309,8 @@ pub(super) struct Typing {
     keymap: Keymap,
     layout: u32,
     state: xkb::State,
+    /// Every key that is down, on whichever keyboard.
+    down: BTreeSet<u16>,
     compose: Option<xkb::compose::State>,
     repeat: RepeatRate,
     repeating: Option<Repeating>,
@@ -339,6 +329,7 @@ impl Typing {
             .map(|table| xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS));
         Self {
             state: xkb::State::new(&keymap.map),
+            down: BTreeSet::new(),
             keymap,
             layout: 0,
             compose,
@@ -374,6 +365,7 @@ impl Typing {
         let locked = self.state.serialize_mods(xkb::STATE_MODS_LOCKED);
         self.state = xkb::State::new(&self.keymap.map);
         self.state.update_mask(0, 0, locked, 0, 0, self.layout);
+        self.down.clear();
         self.repeating = None;
         if let Some(compose) = &mut self.compose {
             compose.reset();
@@ -388,6 +380,8 @@ impl Typing {
             ..
         } = input;
         let (shown, times) = match motion {
+            // niri does not take a key that is down already for a press.
+            Motion::Press if !self.down.insert(code) => (None, 0),
             Motion::Press => {
                 let shown = self.read(code);
                 self.state
@@ -400,8 +394,10 @@ impl Typing {
                 (shown, 1)
             }
             Motion::Release => {
-                self.state.update_key(keycode(code), xkb::KeyDirection::Up);
-                if self.keymap.is_modifier(code)
+                if self.down.remove(&code) {
+                    self.state.update_key(keycode(code), xkb::KeyDirection::Up);
+                }
+                if self.keymap.modifier(code).is_some()
                     || self.repeating.as_ref().is_some_and(|key| key.code == code)
                 {
                     self.repeating = None;
@@ -439,12 +435,12 @@ impl Typing {
     }
 
     fn read(&mut self, code: u16) -> Option<Shown> {
-        if self.keymap.is_modifier(code) {
+        let key = keycode(code);
+        if self.state.key_get_one_sym(key).is_modifier_key() {
             return None;
         }
-        let key = keycode(code);
         let mods = self.keymap.active(&self.state, key).unwrap_or_default();
-        let named = named_key(code).filter(|_| self.keymap.types_nothing(code));
+        let named = self.keymap.named(code);
         if !mods.make_a_chord() && named.is_none() {
             return self.typed(key).map(Shown::Text);
         }
