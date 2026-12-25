@@ -69,7 +69,7 @@ fn live(kind: &str, file: &str) -> Result<()> {
             let picker = picker.clone();
             std::thread::spawn(move || {
                 let began = std::time::Instant::now();
-                match picker.pick(request, || {}).blocking_recv() {
+                match picker.pick(request, ()).blocking_recv() {
                     Ok(Choice::Target(target)) => match serde_json::to_string(&target) {
                         Ok(json) => println!("target {json}"),
                         Err(error) => println!("failed {error}"),

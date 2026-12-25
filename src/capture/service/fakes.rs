@@ -36,6 +36,7 @@ pub struct Script {
     pub dies_at_once: bool,
     pub stop: Act,
     pub recover: Act,
+    pub recover_takes: Duration,
     /// The movie plays but cannot be finished.
     pub no_room: bool,
     /// The movie is too short for a sound track.
@@ -284,11 +285,13 @@ impl Recorder for Fakes {
     }
 
     fn recover(&self, spec: &RecordingSpec) -> Result<Movie, Unrecovered> {
-        let (how, useless) = {
+        let (how, useless, takes) = {
             let script = self.script();
-            (script.recover, !script.recovers_later)
+            let useless = !script.recovers_later;
+            (script.recover, useless, script.recover_takes)
         };
         self.call("recovering");
+        std::thread::sleep(takes);
         act(how, "repair", None)
             .and_then(|()| append(&spec.movie, " repaired"))
             .map_err(|message| Unrecovered { message, useless })?;

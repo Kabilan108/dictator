@@ -129,16 +129,16 @@ impl Picker {
     /// An open picker is cancelled and leaves the screen first. With one
     /// output, choosing a monitor shows nothing. A pick cancelled before it
     /// opened answers at once, so the screen is clear only after a target.
-    /// `taken` runs when the UI gets to it, which it never does if it hangs.
+    /// `unstarted` is dropped when it opens or is cancelled, which never happens
+    /// if the UI hangs.
     pub fn pick(
         &self,
         request: PickRequest,
-        taken: impl FnOnce() + Send + 'static,
+        unstarted: impl Send + 'static,
     ) -> oneshot::Receiver<Choice> {
         let (reply, choice) = oneshot::channel();
         self.host.update_if(move |host, _| {
-            host.pick(request, reply);
-            taken();
+            host.pick(request, reply, Box::new(unstarted));
             false
         });
         choice
