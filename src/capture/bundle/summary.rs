@@ -11,9 +11,10 @@ use super::marks::{mark_label, numbered};
 use super::text::{
     CLAUSE_GAP_MS, ends_clause, format_clock, join_words, name, normalized, one_line, quoted,
 };
-use crate::capture::analysis::{describe_event, marks_on};
+use crate::capture::analysis::{describe_event, marks_on, settled_events};
 use crate::capture::model::{
-    Annotation, Event, KeyframeReason, Mark, Target, TargetMode, TimedText, WindowSnapshot,
+    Annotation, Event, Keyframe, KeyframeReason, Mark, Target, TargetMode, TimedText,
+    WindowSnapshot,
 };
 
 /// How far back an item moves to the start of the clause being said.
@@ -22,13 +23,8 @@ const CLAUSE_BACK_MS: u64 = 3_000;
 const CLAUSE_FORWARD_MS: u64 = 1_200;
 /// How long before a keyframe the click or app switch it shows can be.
 const CAUSE_LEAD_MS: u64 = 1_500;
-/// A shorter drag, as a fraction of the capture, says nothing the images don't.
-const MIN_DRAG: f32 = 0.15;
 /// The same thing done again within this is one line.
 const REPEAT_MS: u64 = 3_000;
-const DOUBLE_CLICK_MS: u64 = 650;
-const DOUBLE_CLICK_REACH: f32 = 0.03;
-const SCROLL_PAUSE_MS: u64 = 1_500;
 const DRAWING_SLACK_MS: u64 = 50;
 /// More windows than this changing at once is a workspace switch.
 const WINDOW_BURST: usize = 4;
@@ -209,7 +205,9 @@ fn frame_texts(annotation: &Annotation) -> Vec<FrameText> {
         return Vec::new();
     }
     let words = frame_words(annotation);
-    let starts = frame_starts(annotation, words.as_deref());
+    let actions = actions(annotation);
+    let shown = shown_actions(keyframes, &actions);
+    let starts = frame_starts(annotation, words.as_deref(), &actions, &shown);
     let owner = |t: u64| starts.iter().rposition(|&start| start <= t).unwrap_or(0);
 
     let mut items: Vec<Vec<Item>> = vec![Vec::new(); keyframes.len()];
@@ -225,8 +223,26 @@ fn frame_texts(annotation: &Annotation) -> Vec<FrameText> {
         .iter()
         .filter(|mark| !placed.contains(&mark.id.as_str()))
         .map(|mark| Item::mark(mark, None));
-    for item in unplaced.chain(events(annotation)) {
+    for item in unplaced {
         items[owner(item.t)].push(item);
+    }
+
+    // What a keyframe was chosen to show is told there, wherever the time
+    // of it falls; repeats are folded only once each has its keyframe.
+    let mut happenings: Vec<Vec<Happening>> = Vec::new();
+    happenings.resize_with(keyframes.len(), Vec::new);
+    for (index, action) in actions.iter().enumerate() {
+        let frame = shown
+            .iter()
+            .position(|shown| *shown == Some(index))
+            .unwrap_or_else(|| owner(action.first));
+        happenings[frame].push(describe(action, &annotation.windows));
+    }
+    for change in window_changes(&annotation.windows) {
+        happenings[owner(change.t)].push(change);
+    }
+    for (items, happenings) in items.iter_mut().zip(happenings) {
+        items.extend(folded(happenings));
     }
 
     keyframes
@@ -239,7 +255,10 @@ fn frame_texts(annotation: &Annotation) -> Vec<FrameText> {
                 Some(words) => interleave(&words[index], &items),
                 None => unsplit(keyframe.said.as_deref().unwrap_or_default(), &items),
             };
-            if text.head.is_empty() && text.lines.is_empty() {
+            let told = actions
+                .iter()
+                .any(|action| describe_event(&action.event) == keyframe.event);
+            if text.head.is_empty() && text.lines.is_empty() && !told {
                 text.head = keyframe.event.clone();
             }
             text
@@ -279,28 +298,54 @@ fn frame_words(annotation: &Annotation) -> Option<Vec<Vec<&TimedText>>> {
         .collect()
 }
 
+/// The click or drag each keyframe was chosen to show, each on one keyframe.
+/// The analysis words a keyframe's event from the settled click itself, so an
+/// equal wording is that click; the nearest one before it is the next best.
+fn shown_actions(keyframes: &[Keyframe], actions: &[Action]) -> Vec<Option<usize>> {
+    let mut shown: Vec<Option<usize>> = vec![None; keyframes.len()];
+    for same_words in [true, false] {
+        for (index, keyframe) in keyframes.iter().enumerate() {
+            if keyframe.reason != KeyframeReason::Click || shown[index].is_some() {
+                continue;
+            }
+            shown[index] = actions
+                .iter()
+                .rposition(|action| {
+                    matches!(action.event, Event::Click { .. } | Event::Drag { .. })
+                        && action.first <= keyframe.t + 200
+                        && keyframe.t.saturating_sub(action.last()) <= CAUSE_LEAD_MS
+                        && (!same_words || describe_event(&action.event) == keyframe.event)
+                })
+                .filter(|action| !shown.contains(&Some(*action)));
+        }
+    }
+    shown
+}
+
 /// When each keyframe's stretch of the recording starts: its first word, its
 /// first mark, what caused it or its own moment, whichever came first. The first
 /// frame owns everything before it.
-fn frame_starts(annotation: &Annotation, words: Option<&[Vec<&TimedText>]>) -> Vec<u64> {
+fn frame_starts(
+    annotation: &Annotation,
+    words: Option<&[Vec<&TimedText>]>,
+    actions: &[Action],
+    shown: &[Option<usize>],
+) -> Vec<u64> {
     let mut starts: Vec<u64> = Vec::with_capacity(annotation.keyframes.len());
     for (index, keyframe) in annotation.keyframes.iter().enumerate() {
         let word = words.and_then(|words| words[index].first().map(|word| word.t0));
         let mark = marks_on(keyframe, &annotation.marks)
             .first()
             .map(|mark| mark.t0);
-        let causes = |event: &&Event| match keyframe.reason {
-            KeyframeReason::Click => matches!(event, Event::Click { .. } | Event::Drag { .. }),
-            KeyframeReason::SceneChange => matches!(event, Event::AppChange { .. }),
-            _ => false,
+        let cause = match keyframe.reason {
+            KeyframeReason::SceneChange => actions
+                .iter()
+                .filter(|action| matches!(action.event, Event::AppChange { .. }))
+                .map(|action| action.first)
+                .filter(|&t| t <= keyframe.t + 200 && keyframe.t.saturating_sub(t) <= CAUSE_LEAD_MS)
+                .max(),
+            _ => shown[index].map(|action| actions[action].first),
         };
-        let cause = annotation
-            .events
-            .iter()
-            .filter(causes)
-            .map(Event::time)
-            .filter(|&t| t <= keyframe.t + 200 && keyframe.t.saturating_sub(t) <= CAUSE_LEAD_MS)
-            .max();
         let start = [word, mark, cause]
             .into_iter()
             .flatten()
@@ -311,6 +356,77 @@ fn frame_starts(annotation: &Annotation, words: Option<&[Vec<&TimedText>]>) -> V
         });
     }
     starts
+}
+
+/// An event with the ones the analysis joins into it: the clicks of a double
+/// click, or the steps of one scroll.
+struct Action {
+    /// When the first of them happened.
+    first: u64,
+    event: Event,
+    count: usize,
+}
+
+impl Action {
+    fn last(&self) -> u64 {
+        match self.event {
+            Event::Drag { t1, .. } | Event::Keys { t1, .. } => t1,
+            _ => self.event.time(),
+        }
+    }
+}
+
+/// Everything done, as the analysis settles it. [`settled_events`] says what
+/// belongs together but not how many there were, so it is asked pair by pair.
+fn actions(annotation: &Annotation) -> Vec<Action> {
+    // The overlay holds the pointer while drawing, so a click during a stroke
+    // is the stroke itself.
+    let drawing = |t: u64| {
+        annotation
+            .strokes
+            .iter()
+            .any(|stroke| stroke.t0 <= t + DRAWING_SLACK_MS && t <= stroke.t1 + DRAWING_SLACK_MS)
+    };
+    let mut events: Vec<&Event> = annotation
+        .events
+        .iter()
+        .filter(|event| {
+            !matches!(event, Event::Click { .. } | Event::Drag { .. }) || !drawing(event.time())
+        })
+        .collect();
+    events.sort_by_key(|event| event.time());
+
+    let mut actions: Vec<Action> = Vec::new();
+    for event in events {
+        let joins = matches!(event, Event::Click { .. } | Event::Scroll { .. });
+        let joined =
+            actions
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|_| joins)
+                .find_map(|(index, action)| {
+                    let mut settled = settled_events(&[action.event.clone(), event.clone()]);
+                    (settled.len() == 1).then(|| (index, settled.remove(0)))
+                });
+        let action = match joined {
+            Some((index, settled)) => {
+                let earlier = actions.remove(index);
+                Action {
+                    first: earlier.first,
+                    event: settled,
+                    count: earlier.count + 1,
+                }
+            }
+            None => Action {
+                first: event.time(),
+                event: event.clone(),
+                count: 1,
+            },
+        };
+        actions.push(action);
+    }
+    actions
 }
 
 /// Something that happened, before repeats are folded. Things with the same
@@ -335,31 +451,20 @@ impl Happening {
     }
 }
 
+/// Everything that happened besides marks, for a capture without keyframes.
 fn events(annotation: &Annotation) -> Vec<Item> {
-    // The overlay holds the pointer while drawing, so a click during a stroke
-    // is the stroke itself.
-    let drawing = |t: u64| {
-        annotation
-            .strokes
+    folded(
+        actions(annotation)
             .iter()
-            .any(|stroke| stroke.t0 <= t + DRAWING_SLACK_MS && t <= stroke.t1 + DRAWING_SLACK_MS)
-    };
-    let mut sorted: Vec<Event> = annotation
-        .events
-        .iter()
-        .filter(|event| {
-            !matches!(event, Event::Click { .. } | Event::Drag { .. }) || !drawing(event.time())
-        })
-        .cloned()
-        .collect();
-    sorted.sort_by_key(Event::time);
-    let mut happenings: Vec<Happening> = settled(sorted)
-        .iter()
-        .filter_map(|(event, clicks)| describe(event, *clicks, &annotation.windows))
-        .chain(window_changes(&annotation.windows))
-        .collect();
-    happenings.sort_by_key(|happening| happening.t);
+            .map(|action| describe(action, &annotation.windows))
+            .chain(window_changes(&annotation.windows))
+            .collect(),
+    )
+}
 
+/// Makes one line of the same thing done again soon after.
+fn folded(mut happenings: Vec<Happening>) -> Vec<Item> {
+    happenings.sort_by_key(|happening| happening.t);
     let mut folded: Vec<Happening> = Vec::new();
     for next in happenings {
         match folded.last_mut() {
@@ -395,84 +500,34 @@ fn events(annotation: &Annotation) -> Vec<Item> {
         .collect()
 }
 
-/// Joins the clicks of a double click and the steps of one scroll, giving how
-/// many clicks each click stands for.
-fn settled(events: Vec<Event>) -> Vec<(Event, usize)> {
-    let mut out: Vec<(Event, usize)> = Vec::new();
-    let mut last_t = 0;
-    for event in events {
-        let since = event.time().saturating_sub(last_t);
-        last_t = event.time();
-        match (out.last_mut(), &event) {
-            (
-                Some((Event::Click { x, y, button, .. }, clicks)),
-                Event::Click {
-                    x: x1,
-                    y: y1,
-                    button: button1,
-                    ..
-                },
-            ) if button == button1
-                && since <= DOUBLE_CLICK_MS
-                && (*x1 - *x).hypot(*y1 - *y) <= DOUBLE_CLICK_REACH =>
-            {
-                *clicks += 1;
-            }
-            (
-                Some((Event::Scroll { dx, dy, .. }, _)),
-                Event::Scroll {
-                    dx: dx1, dy: dy1, ..
-                },
-            ) if since < SCROLL_PAUSE_MS => {
-                *dx += dx1;
-                *dy += dy1;
-            }
-            _ => out.push((event, 1)),
-        }
-    }
-    out
-}
-
-fn describe(event: &Event, clicks: usize, windows: &[WindowSnapshot]) -> Option<Happening> {
-    let t = event.time();
-    let text = describe_event(event);
-    // Positions change between repeats of the same thing, so they are kept
-    // apart from what was done.
-    let placed = |last: u64, times: &str, x: f32, y: f32| {
-        let (what, place) = text.split_once(" (").unwrap_or((&text, ""));
-        let inside = app_at(windows, t, x, y).map_or_else(String::new, |app| format!(" in {app}"));
-        let place = if place.is_empty() {
-            String::new()
-        } else {
-            format!(" ({place}")
-        };
-        Happening::new(t, last, format!("{times}{what}{inside}"), place)
-    };
-    Some(match event {
-        Event::Click { x, y, .. } => {
-            let times = match clicks {
-                1 => "",
-                2 => "double-",
-                _ => "triple-",
-            };
-            placed(t, times, *x, *y)
-        }
-        Event::Drag {
-            t1, x0, y0, x1, y1, ..
-        } => {
-            if (x1 - x0).hypot(y1 - y0) < MIN_DRAG {
-                return None;
-            }
-            placed(*t1, "", *x0, *y0)
-        }
-        Event::Scroll { x, y, .. } => placed(t, "", *x, *y),
-        Event::Keys { t1, .. } => Happening::new(t, *t1, text, String::new()),
+fn describe(action: &Action, windows: &[WindowSnapshot]) -> Happening {
+    let (t, last) = (action.first, action.last());
+    let text = describe_event(&action.event);
+    let (x, y) = match action.event {
+        Event::Click { x, y, .. } | Event::Scroll { x, y, .. } => (x, y),
+        Event::Drag { x0, y0, .. } => (x0, y0),
+        Event::Keys { .. } => return Happening::new(t, last, text, String::new()),
         // Window titles stay in annotation.json: the window may be outside
         // what was recorded.
-        Event::AppChange { app, .. } => {
-            Happening::new(t, t, format!("switched to {}", name(app)), String::new())
+        Event::AppChange { ref app, .. } => {
+            let what = format!("switched to {}", name(app));
+            return Happening::new(t, last, what, String::new());
         }
-    })
+    };
+    // Positions change between repeats of the same thing, so they are kept
+    // apart from what was done.
+    let (what, place) = match text.split_once(" (") {
+        Some((what, place)) => (what, format!(" ({place}")),
+        None => (text.as_str(), String::new()),
+    };
+    let what = match (&action.event, action.count) {
+        (Event::Click { .. }, 2) => format!("double-{what}"),
+        (Event::Click { .. }, 3) => format!("triple-{what}"),
+        (Event::Click { .. }, 4..) => format!("{what} {} times", action.count),
+        _ => what.to_owned(),
+    };
+    let inside = app_at(windows, t, x, y).map_or_else(String::new, |app| format!(" in {app}"));
+    Happening::new(t, last, what + &inside, place)
 }
 
 /// The app of the topmost window under a point.
@@ -730,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn repeats_and_jitter_fold_into_one_line() {
+    fn repeats_fold_into_one_line() {
         let key = |t| Event::Keys {
             t,
             t1: t,
@@ -742,15 +797,6 @@ mod tests {
             y: 0.5,
             dx: 0.0,
             dy,
-        };
-        let drag = |t, x1| Event::Drag {
-            t,
-            t1: t + 200,
-            x0: 0.2,
-            y0: 0.5,
-            x1,
-            y1: 0.5,
-            button: Button::Left,
         };
         assert_eq!(
             lines(vec![
@@ -772,7 +818,177 @@ mod tests {
                 "· 0:06 right-clicked in Firefox ×2",
                 "· 0:12 pressed Ctrl+Z ×3",
                 "· 0:20 scrolled down in Firefox",
+                "· 0:30 dragged a little in Firefox (x 0.20, y 0.50 → x 0.21, y 0.50)",
                 "· 0:31 dragged right in Firefox (x 0.20, y 0.50 → x 0.90, y 0.50)",
+            ]
+        );
+    }
+
+    fn drag(t: u64, x1: f32) -> Event {
+        Event::Drag {
+            t,
+            t1: t + 500,
+            x0: 0.2,
+            y0: 0.5,
+            x1,
+            y1: 0.5,
+            button: Button::Left,
+        }
+    }
+
+    /// The summary of nothing but `events`, on keyframes that each show the
+    /// event given, as the analysis words it, or a new scene without one.
+    fn told(events: Vec<Event>, keyframes: &[(u64, Option<Event>)]) -> Vec<String> {
+        let mut annotation = fixture::annotation();
+        annotation.windows.clear();
+        annotation.strokes.clear();
+        annotation.marks.clear();
+        annotation.transcript = Default::default();
+        annotation.events = events;
+        annotation.keyframes = keyframes
+            .iter()
+            .enumerate()
+            .map(|(index, (t, event))| {
+                let mut keyframe = annotation.keyframes[0].clone();
+                keyframe.index = index + 1;
+                keyframe.t = *t;
+                keyframe.file = format!("frames/frame-{:02}.png", index + 1);
+                keyframe.said = None;
+                keyframe.mark_id = None;
+                (keyframe.reason, keyframe.event) = match event {
+                    Some(event) => (KeyframeReason::Click, describe_event(event)),
+                    None => (KeyframeReason::SceneChange, "scene changed".into()),
+                };
+                keyframe
+            })
+            .collect();
+        bullets(&annotation)
+    }
+
+    #[test]
+    fn a_double_click_is_told_once_on_the_keyframe_that_shows_it() {
+        let (first, second) = (
+            click(7_079, 0.57, Button::Left),
+            click(7_190, 0.57, Button::Left),
+        );
+        let middle = click(5_572, 0.45, Button::Middle);
+        assert_eq!(
+            told(
+                vec![middle.clone(), first, second.clone()],
+                &[(5_800, Some(middle)), (7_400, Some(second))],
+            ),
+            [
+                "- #1 (0:05)",
+                "  · 0:05 middle-clicked (x 0.45, y 0.50)",
+                "- #2 (0:07)",
+                "  · 0:07 double-clicked (x 0.57, y 0.50)",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_press_of_a_quick_run_is_counted() {
+        for (presses, what) in [
+            (3, "triple-clicked"),
+            (4, "clicked 4 times"),
+            (7, "clicked 7 times"),
+        ] {
+            let run: Vec<Event> = (0..presses)
+                .map(|n| click(7_000 + n * 300, 0.5, Button::Left))
+                .collect();
+            let last = run[run.len() - 1].clone();
+            let before = click(2_000, 0.1, Button::Left);
+            let events = std::iter::once(before.clone()).chain(run).collect();
+            let shown = last.time() + 250;
+            assert_eq!(
+                told(events, &[(2_250, Some(before)), (shown, Some(last))])[2..],
+                [
+                    format!("- #2 ({})", format_clock(shown)),
+                    format!("  · 0:07 {what} (x 0.50, y 0.50)"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_double_click_split_by_a_keyframe_is_told_once() {
+        let (first, second) = (
+            click(7_000, 0.5, Button::Left),
+            click(7_400, 0.5, Button::Left),
+        );
+        // A new scene between the presses, and one right after them.
+        assert_eq!(
+            told(
+                vec![first, second.clone()],
+                &[
+                    (1_000, None),
+                    (7_200, None),
+                    (7_650, Some(second)),
+                    (7_700, None),
+                ],
+            ),
+            [
+                "- #1 (0:01) scene changed",
+                "- #2 (0:07) scene changed",
+                "- #3 (0:07)",
+                "  · 0:07 double-clicked (x 0.50, y 0.50)",
+                "- #4 (0:07) scene changed",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_click_and_the_drag_after_it_are_told_apart() {
+        let (press, drag) = (click(3_000, 0.2, Button::Left), drag(3_200, 0.9));
+        assert_eq!(
+            told(
+                vec![press.clone(), drag.clone()],
+                &[(3_250, Some(press)), (3_950, Some(drag))],
+            ),
+            [
+                "- #1 (0:03)",
+                "  · 0:03 clicked (x 0.20, y 0.50)",
+                "- #2 (0:03)",
+                "  · 0:03 dragged right (x 0.20, y 0.50 → x 0.90, y 0.50)",
+            ]
+        );
+    }
+
+    #[test]
+    fn repeats_shown_on_their_own_keyframes_stay_there() {
+        let clicks = [1_000, 2_500, 4_000].map(|t| click(t, 0.5, Button::Left));
+        let keyframes = clicks
+            .clone()
+            .map(|click| (click.time() + 250, Some(click)));
+        assert_eq!(
+            told(clicks.to_vec(), &keyframes),
+            [
+                "- #1 (0:01)",
+                "  · 0:01 clicked (x 0.50, y 0.50)",
+                "- #2 (0:02)",
+                "  · 0:02 clicked (x 0.50, y 0.50)",
+                "- #3 (0:04)",
+                "  · 0:04 clicked (x 0.50, y 0.50)",
+            ]
+        );
+        assert_eq!(
+            told(clicks.to_vec(), &[(500, None)])[1..],
+            ["  · 0:01 clicked ×3"]
+        );
+    }
+
+    #[test]
+    fn an_action_told_on_one_keyframe_is_not_repeated_by_another() {
+        let press = click(3_000, 0.5, Button::Left);
+        assert_eq!(
+            told(
+                vec![press.clone()],
+                &[(3_250, Some(press.clone())), (3_600, Some(press))],
+            ),
+            [
+                "- #1 (0:03)",
+                "  · 0:03 clicked (x 0.50, y 0.50)",
+                "- #2 (0:03)",
             ]
         );
     }
