@@ -9,10 +9,9 @@ use std::path::PathBuf;
 use chrono::{DateTime, Local};
 
 use super::naming::{self, AudioTrack};
-use super::ports::{Movie, PickRequest, PipelineOutput};
+use super::ports::{Movie, PickRequest, Picked, PipelineOutput};
 use crate::capture::clock::CaptureClock;
 use crate::capture::config::CaptureSettings;
-use crate::capture::model::Target;
 use crate::capture::protocol::{
     Action, AudioDefaults, CaptureResult, Command, Defaults, ExportFormat, Job, JobKind, JobPhase,
     KeyDisplay, Phase, Preset, Progress, StartRequest, State,
@@ -93,7 +92,7 @@ pub enum Effect {
     Pick(PickRequest),
     /// Abandon the picking, starting or analysing under way.
     Interrupt,
-    Record(Target),
+    Record(Picked),
     /// Open the overlay and start collecting input.
     ShowRecording {
         start_ns: u64,
@@ -401,7 +400,7 @@ impl Machine {
             }
             Command::Draw { on } => {
                 let on = on.unwrap_or(!self.drawing());
-                self.set_drawing(on)
+                self.draw(on)
             }
             Command::Rename { title } => {
                 let title = naming::safe_title(&title, &self.info.title);
@@ -538,18 +537,19 @@ impl Machine {
         matches!(self.stage, Stage::Recording { drawing: true, .. })
     }
 
-    /// The pen, from a command, the draw key or the overlay itself. Ignored
-    /// when drawing is not possible.
-    pub fn set_drawing(&mut self, on: bool) -> Vec<Effect> {
+    fn draw(&mut self, on: bool) -> Vec<Effect> {
+        self.set_drawing(on);
+        vec![Effect::Draw(on)]
+    }
+
+    /// The overlay turned the pen on or off itself. That changes what clients
+    /// see and is never sent back to the overlay.
+    pub fn set_drawing(&mut self, on: bool) {
         if on && self.refusal(Action::Draw).is_some() {
-            return Vec::new();
+            return;
         }
-        match &mut self.stage {
-            Stage::Recording { drawing, .. } if *drawing != on => {
-                *drawing = on;
-                vec![Effect::Draw(on)]
-            }
-            _ => Vec::new(),
+        if let Stage::Recording { drawing, .. } = &mut self.stage {
+            *drawing = on;
         }
     }
 
@@ -560,16 +560,16 @@ impl Machine {
         }
     }
 
-    pub fn picked(&mut self, run: Run, picked: Result<Option<Target>, String>) -> Vec<Effect> {
+    pub fn picked(&mut self, run: Run, picked: Result<Option<Picked>, String>) -> Vec<Effect> {
         if run != self.run || !matches!(self.stage, Stage::Selecting) {
             return Vec::new();
         }
         match picked {
-            Ok(Some(target)) => {
-                self.info.label = naming::label(&target);
-                self.info.output = target.output.clone();
+            Ok(Some(picked)) => {
+                self.info.label = naming::label(&picked.target);
+                self.info.output = picked.target.output.clone();
                 self.stage = Stage::Starting;
-                vec![Effect::Record(target)]
+                vec![Effect::Record(picked)]
             }
             Ok(None) => {
                 self.reset();

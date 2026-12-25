@@ -404,20 +404,51 @@ fn a_finished_recording_can_be_renamed_exported_and_opened() {
 }
 
 #[test]
-fn the_overlay_draws_only_for_its_own_recording() {
+fn what_the_overlay_reports_never_comes_back_to_it() {
     let fakes = Fakes::default();
     let (rig, _service, mut client) = recording(Preset::Annotate, &fakes);
     let first = fakes.script().overlay_handle.clone().unwrap();
-    first.set_drawing(true);
+    // A held draw key: the overlay has the input, but the pen is off.
+    first.set_drawing(true, false);
+    first.set_drawing(false, false);
+    first.set_drawing(true, true);
     wait_for(&mut client, "drawing", |state| state.drawing);
+    let drawing = |fakes: &Fakes| -> Vec<String> {
+        let calls = fakes.script().calls.clone();
+        calls
+            .into_iter()
+            .filter(|call| call.contains("draw"))
+            .collect()
+    };
+    assert_eq!(
+        drawing(&fakes),
+        [
+            "input drawing true",
+            "input drawing false",
+            "input drawing true"
+        ]
+    );
+
+    client.send(Command::Draw { on: None }).unwrap();
+    assert_eq!(drawing(&fakes).last().unwrap(), "draw false");
+    client.send(Command::Pause).unwrap();
+    client.send(Command::Resume).unwrap();
+    assert!(fakes.called("overlay pause, showing Some(Recording)"));
+    assert!(fakes.called("overlay resume, showing Some(Paused)"));
+
     first.send(Command::Cancel);
     wait_phase(&mut client, Phase::Idle);
     client.send(start(Preset::Annotate)).unwrap();
     wait_phase(&mut client, Phase::Recording);
-    first.set_drawing(true);
-    client.send(Command::Draw { on: Some(false) }).unwrap();
+    let before = drawing(&fakes).len();
+    first.set_drawing(true, true);
+    client.send(Command::Pause).unwrap();
     assert!(!rig.client().state().unwrap().drawing);
-    assert!(!fakes.script().calls.ends_with(&["draw true".into()]));
+    assert_eq!(
+        drawing(&fakes).len(),
+        before,
+        "it belongs to the old recording"
+    );
 }
 
 #[test]
@@ -815,7 +846,11 @@ fn locking_child() {
     assert!(client.send(Command::TogglePause).is_err());
     let calls = fakes.script().calls.clone();
     assert!(
-        calls.ends_with(&["input pause".into(), "pause".into()]),
+        calls.ends_with(&[
+            "input pause".into(),
+            "pause".into(),
+            "overlay pause, showing Some(Recording)".into()
+        ]),
         "{calls:?}"
     );
 
@@ -828,7 +863,11 @@ fn locking_child() {
     wait_phase(&mut client, Phase::Recording);
     let calls = fakes.script().calls.clone();
     assert!(
-        calls.ends_with(&["resume".into(), "input resume".into()]),
+        calls.ends_with(&[
+            "resume".into(),
+            "overlay resume, showing Some(Paused)".into(),
+            "input resume".into()
+        ]),
         "{calls:?}"
     );
 
