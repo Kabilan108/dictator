@@ -326,8 +326,8 @@ impl Devices {
         let any = |kind: fn(&Kinds) -> bool| self.open.values().any(|device| kind(&device.kinds));
         let missing = match (any(|kinds| kinds.keyboard), any(|kinds| kinds.pointer)) {
             (true, true) => return None,
-            (false, false) => "clicks, shown keys and the draw key",
-            (false, true) => "shown keys and the draw key",
+            (false, false) => "clicks, shown keys or draw key",
+            (false, true) => "shown keys or draw key",
             (true, false) => "clicks",
         };
         if self.denied {
