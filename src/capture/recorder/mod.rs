@@ -46,6 +46,18 @@ pub use export::export;
 pub use recover::recover;
 pub use video::Encoder;
 
+/// Sets up the GPU drivers for the life of the process. Call it before
+/// anything else in the process uses Vulkan: the drivers crash when two
+/// threads set them up at once. A driver that fails or is missing is only
+/// logged; recordings then go without it. Later calls do nothing.
+pub fn prepare() {
+    for (driver, prepared) in [("Vulkan", gpu::prepare()), ("CUDA", cuda::prepare())] {
+        if let Err(err) = prepared {
+            tracing::info!(driver, err = format!("{err:#}"), "recordings go without it");
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// The most pictures a second; a still screen gives fewer.
