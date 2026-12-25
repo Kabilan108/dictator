@@ -7,7 +7,7 @@
 
 use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use ash::{ext, khr, vk};
@@ -31,9 +31,53 @@ const DEVICE_EXTENSIONS: [&CStr; 5] = [
     ext::physical_device_drm::NAME,
 ];
 
-pub(super) struct Gpu {
+/// The loader and the drivers set themselves up while the first instance is
+/// made, and crash when another part of the process makes one at that moment.
+/// So there is one instance, made once, and nothing is ever unloaded.
+struct Vulkan {
     _entry: ash::Entry,
     instance: ash::Instance,
+}
+
+static VULKAN: OnceLock<Result<Vulkan, String>> = OnceLock::new();
+
+/// Starts Vulkan if that was not tried yet.
+pub(super) fn prepare() -> Result<()> {
+    vulkan().map(drop)
+}
+
+fn vulkan() -> Result<&'static Vulkan> {
+    VULKAN
+        .get_or_init(|| Vulkan::start().map_err(|err| format!("{err:#}")))
+        .as_ref()
+        .map_err(|err| anyhow!("{err}"))
+}
+
+impl Vulkan {
+    fn start() -> Result<Self> {
+        // SAFETY: loads the system's Vulkan loader.
+        let entry = unsafe { ash::Entry::load() }.context("Vulkan is not installed")?;
+        let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+        // SAFETY: valid creation parameters; the instance lives as long as the
+        // process does.
+        let instance = unsafe {
+            entry.create_instance(
+                &vk::InstanceCreateInfo::default().application_info(&application),
+                None,
+            )
+        }
+        .context("start Vulkan")?;
+        // Asking for the GPUs is what makes the drivers finish their setup.
+        // SAFETY: the instance was just made.
+        unsafe { instance.enumerate_physical_devices() }.context("find a GPU")?;
+        Ok(Self {
+            _entry: entry,
+            instance,
+        })
+    }
+}
+
+pub(super) struct Gpu {
     device: ash::Device,
     memory_fd: khr::external_memory_fd::Device,
     modifier: ext::image_drm_format_modifier::Device,
@@ -57,42 +101,27 @@ impl Gpu {
     /// Opens the GPU the compositor draws with. `node` is its DRM device and
     /// `offered` the layouts the compositor takes for [`XRGB8888`].
     pub fn open(node: libc::dev_t, offered: &[u64]) -> Result<Arc<Self>> {
-        // SAFETY: loads the system's Vulkan loader.
-        let entry = unsafe { ash::Entry::load() }.context("Vulkan is not installed")?;
-        let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
-        // SAFETY: valid creation parameters; everything created is destroyed in
-        // `drop`, or below on an error.
+        let instance = &vulkan()?.instance;
+        // SAFETY: the instance is never destroyed, and the device is destroyed
+        // in `drop`.
         unsafe {
-            let instance = entry
-                .create_instance(
-                    &vk::InstanceCreateInfo::default().application_info(&application),
-                    None,
-                )
-                .context("start Vulkan")?;
-            match Self::open_device(&instance, node, offered) {
-                Ok(Opened {
-                    device,
-                    physical,
-                    family,
-                    uuid,
-                    modifiers,
-                }) => Ok(Arc::new(Self {
-                    memory_fd: khr::external_memory_fd::Device::new(&instance, &device),
-                    modifier: ext::image_drm_format_modifier::Device::new(&instance, &device),
-                    memory: instance.get_physical_device_memory_properties(physical),
-                    queue: device.get_device_queue(family, 0),
-                    _entry: entry,
-                    instance,
-                    device,
-                    family,
-                    uuid,
-                    modifiers,
-                })),
-                Err(err) => {
-                    instance.destroy_instance(None);
-                    Err(err)
-                }
-            }
+            let Opened {
+                device,
+                physical,
+                family,
+                uuid,
+                modifiers,
+            } = Self::open_device(instance, node, offered)?;
+            Ok(Arc::new(Self {
+                memory_fd: khr::external_memory_fd::Device::new(instance, &device),
+                modifier: ext::image_drm_format_modifier::Device::new(instance, &device),
+                memory: instance.get_physical_device_memory_properties(physical),
+                queue: device.get_device_queue(family, 0),
+                device,
+                family,
+                uuid,
+                modifiers,
+            }))
         }
     }
 
@@ -183,11 +212,8 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        // SAFETY: every picture holds a reference, so nothing uses these.
-        unsafe {
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
-        }
+        // SAFETY: every picture holds a reference, so nothing uses it.
+        unsafe { self.device.destroy_device(None) };
     }
 }
 

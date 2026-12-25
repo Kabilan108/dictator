@@ -1,14 +1,14 @@
 //! Lets the NVIDIA encoder read memory that Vulkan wrote.
 //!
-//! FFmpeg owns the CUDA context. The three calls it does not wrap come from
-//! the driver's library, which it has loaded by then.
+//! FFmpeg owns the CUDA context. The calls it does not wrap come from the
+//! driver's library.
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ffmpeg_sys_next as ff;
 
 use super::ffi::{Frame, check};
@@ -39,7 +39,10 @@ struct BufferDescription {
     reserved: [c_uint; 16],
 }
 
+/// The driver's library, loaded once and never unloaded: FFmpeg drops its own
+/// reference after every recording.
 struct Library {
+    init: unsafe extern "C" fn(c_uint) -> CuResult,
     push: unsafe extern "C" fn(CuContext) -> CuResult,
     pop: unsafe extern "C" fn(*mut CuContext) -> CuResult,
     device: unsafe extern "C" fn(*mut c_int) -> CuResult,
@@ -53,12 +56,37 @@ struct Library {
     destroy: unsafe extern "C" fn(CuExternalMemory) -> CuResult,
 }
 
+static LIBRARY: OnceLock<Result<Library, String>> = OnceLock::new();
+
+/// Loads and starts CUDA if that was not tried yet.
+pub(super) fn prepare() -> Result<()> {
+    library().map(drop)
+}
+
+fn library() -> Result<&'static Library> {
+    LIBRARY
+        .get_or_init(|| Library::start().map_err(|err| format!("{err:#}")))
+        .as_ref()
+        .map_err(|err| anyhow!("{err}"))
+}
+
 impl Library {
+    fn start() -> Result<Self> {
+        let library = Self::load()?;
+        // SAFETY: the function takes flags, of which there are none.
+        ensure_ok(unsafe { (library.init)(0) }, "start CUDA")?;
+        Ok(library)
+    }
+
     fn load() -> Result<Self> {
-        // SAFETY: opens a library by name; it stays open for the process, as
-        // FFmpeg's own reference does.
-        let library = unsafe { libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_NOW) };
-        ensure!(!library.is_null(), "libcuda.so.1 is not loaded");
+        // The second is where NixOS keeps drivers, which FFmpeg knows by its
+        // own search path.
+        let library = [c"libcuda.so.1", c"/run/opengl-driver/lib/libcuda.so.1"]
+            .into_iter()
+            // SAFETY: opens a library by name.
+            .map(|name| unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW) })
+            .find(|library| !library.is_null())
+            .context("there is no libcuda.so.1")?;
         let symbol = |name: &CStr| {
             // SAFETY: the library is open and the name NUL-terminated.
             let symbol = unsafe { libc::dlsym(library, name.as_ptr().cast::<c_char>()) };
@@ -72,6 +100,9 @@ impl Library {
         // SAFETY: the types are those of the CUDA driver API's functions.
         unsafe {
             Ok(Self {
+                init: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_uint) -> CuResult>(
+                    symbol(c"cuInit")?,
+                ),
                 push: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(CuContext) -> CuResult>(
                     symbol(c"cuCtxPushCurrent_v2")?,
                 ),
@@ -118,7 +149,7 @@ fn ensure_ok(result: CuResult, what: &str) -> Result<()> {
 
 /// A CUDA context, and the description of BGR0 frames of one size in it.
 pub(super) struct Cuda {
-    library: Library,
+    library: &'static Library,
     context: CuContext,
     frames: *mut ff::AVBufferRef,
 }
@@ -131,6 +162,7 @@ unsafe impl Sync for Cuda {}
 impl Cuda {
     /// Opens CUDA on the GPU with this Vulkan `uuid`.
     pub fn open(uuid: [u8; 16], (width, height): (u32, u32)) -> Result<Arc<Self>> {
+        let library = library()?;
         let mut device = ptr::null_mut();
         // SAFETY: `device` is an out pointer; references are released below or
         // handed to `frames`.
@@ -154,15 +186,6 @@ impl Cuda {
             (context, frames)
         };
         ensure!(!frames.is_null(), "out of memory for CUDA frames");
-        let library = match Library::load() {
-            Ok(library) => library,
-            Err(err) => {
-                let mut frames = frames;
-                // SAFETY: the reference is ours.
-                unsafe { ff::av_buffer_unref(&mut frames) };
-                return Err(err);
-            }
-        };
         let cuda = Self {
             library,
             context,
@@ -198,7 +221,7 @@ impl Cuda {
     fn current<T>(&self, work: impl FnOnce(&Library) -> Result<T>) -> Result<T> {
         // SAFETY: the context lives as long as `frames` does.
         ensure_ok(unsafe { (self.library.push)(self.context) }, "enter CUDA")?;
-        let result = work(&self.library);
+        let result = work(self.library);
         let mut popped = ptr::null_mut();
         // SAFETY: pops what was pushed above.
         unsafe { (self.library.pop)(&mut popped) };
@@ -292,7 +315,7 @@ impl CudaMemory {
             (*raw).linesize[0] = stride as c_int;
             (*raw).hw_frames_ctx = ff::av_buffer_ref(self.cuda.frames);
             if (*raw).hw_frames_ctx.is_null() {
-                return Err(anyhow::anyhow!("out of memory")).context("describe a picture");
+                return Err(anyhow!("out of memory")).context("describe a picture");
             }
         }
         Ok(())
