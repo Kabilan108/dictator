@@ -294,6 +294,8 @@ fn tips(foot: &Foot) -> &'static [Tip] {
             ("Space", "focused window"),
             ("Ctrl A", "whole output"),
             ("Esc", "cancel"),
+            // Last, as the first to go where there is no room.
+            ("Shift", "hold to adjust"),
         ],
         Foot::Hint(TargetKind::Window) => &[
             ("", "Click a window"),
@@ -436,6 +438,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_region_hint_tells_of_shift_and_gives_it_up_first() {
+        let tips = tips(&Foot::Hint(TargetKind::Region));
+        assert_eq!(tips.last().map(|tip| tip.0), Some("Shift"));
     }
 
     #[test]
