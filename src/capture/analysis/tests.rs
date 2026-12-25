@@ -123,10 +123,11 @@ fn each_mark_and_the_scroll_get_a_keyframe_cropped_to_their_window() {
             (KeyframeReason::Speech, "Now scroll."),
         ]
     );
+    let drawn = ink::drawn(&session.strokes);
     for (mark, keyframe) in analysis.marks.iter().zip(&analysis.keyframes) {
         assert!(mark_on_keyframe(mark, keyframe));
         for &s in &mark.strokes {
-            assert_eq!(ink::opacity(&session.strokes[s], keyframe.t), 1.0);
+            assert_eq!(drawn[s].opacity(keyframe.t), 1.0);
         }
         let [x0, y0, x1, y1] = keyframe.crop.unwrap();
         let ink = mark.box_norm;
@@ -139,13 +140,20 @@ fn each_mark_and_the_scroll_get_a_keyframe_cropped_to_their_window() {
     assert_eq!(label.as_deref(), Some("Editor + Browser"));
 }
 
-/// Both clicks come before the midpoint between their keyframes.
+/// The second click, or the first of a double-click, comes before the midpoint between the two
+/// keyframes.
 #[test]
 fn each_click_is_cropped_in_its_own_keyframe() {
+    let first = click(900, 0.1, 0.1);
+    clicks_are_cropped_apart(vec![first.clone(), click(1_300, 0.9, 0.9)]);
+    clicks_are_cropped_apart(vec![first, click(1_220, 0.9, 0.9), click(1_370, 0.9, 0.9)]);
+}
+
+fn clicks_are_cropped_apart(events: Vec<Event>) {
     let session = Session {
         duration_ms: 3_000,
         target: target(TargetMode::Display, 1920.0, 1080.0),
-        events: vec![click(900, 0.1, 0.1), click(1_300, 0.9, 0.9)],
+        events,
         ..Session::default()
     };
     let mut candidates = Candidates::new(&session.target);
