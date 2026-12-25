@@ -7,6 +7,8 @@
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
@@ -42,6 +44,19 @@ struct Session {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     on_seen: OnSeen,
+}
+
+/// Connects to the session's compositor. The caller keeps a clone of the
+/// socket: shutting that down is what ends a wait for a compositor that does
+/// not answer.
+pub(super) fn connect() -> std::io::Result<UnixStream> {
+    let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+    let display = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY").ok_or_else(missing)?);
+    if display.is_absolute() {
+        return UnixStream::connect(display);
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(missing)?;
+    UnixStream::connect(PathBuf::from(runtime).join(display))
 }
 
 /// Runs until `stop` is readable or the compositor goes away. `ready` hears

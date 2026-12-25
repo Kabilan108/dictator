@@ -100,7 +100,9 @@
                 fontconfig
                 libxcb
                 freetype
+                libinput
                 libxkbcommon
+                udev
                 wayland
                 libGL
                 vulkan-loader
@@ -252,6 +254,8 @@
             libGL
             vulkan-loader
             openssl
+            libinput # Pointer devices during a screen capture
+            udev
           ];
           guiLibraries = with pkgs; [
             libxkbcommon
