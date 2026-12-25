@@ -9,26 +9,28 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use wayland_client::Connection;
-
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::model::{CursorSample, Event, Target, WindowEntry, WindowSnapshot};
 use crate::capture::protocol::KeyDisplay;
 
-use super::cursor::{self, OnSeen, Seen, StopSignal};
+use super::cursor::{self, OnMoved, StopSignal};
 use super::devices::{Batch, Devices, Input};
 use super::display::{KeyItem, KeyLog};
-use super::keys::{DrawKey, KeyInput, KeyTracker, Motion, RepeatRate, Showing, Shown};
+use super::keymap::Keymap;
+use super::keys::{Decided, DrawKey, KeyInput, Keys, Motion, Shortcuts, Typing};
 use super::live::{Live, LiveFeed, PointerPosition};
-use super::niri::{self, Change, Desktop, Follower, Layouts};
+use super::niri::{self, Change, Desktop, Follower};
 use super::pointer::PointerLog;
-use super::settings::{self, InputSettings, Xkb};
+use super::settings::{self, InputSettings, RepeatRate, Xkb};
 use super::space::{TargetSpace, overlap_fraction};
 
 /// How long starting waits for a source that does not answer.
 const START_TIMEOUT: Duration = Duration::from_secs(2);
 /// Held this long, the draw key draws; the overlay goes by the same time.
 const DRAW_HOLD_NS: u64 = 250_000_000;
+/// What happened this close to the start, a pause, a resume or the stop
+/// belongs to neither side: clocks and threads are not that exact.
+const MARGIN_NS: u64 = 2_000_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -46,125 +48,150 @@ pub struct Collected {
     pub windows: Vec<WindowSnapshot>,
 }
 
-/// Spans of monotonic time, the last one perhaps still going.
-#[derive(Default)]
-struct Spans(Vec<(u64, Option<u64>)>);
+/// Open since some moment, or closed. Only what happened clearly after that
+/// moment passes, however late it is read.
+#[derive(Clone, Copy, Default)]
+struct Gate(Option<u64>);
 
-impl Spans {
-    fn open(&mut self, at_ns: u64) {
-        if !matches!(self.0.last(), Some((_, None))) {
-            self.0.push((at_ns, None));
-        }
-    }
-
-    fn close(&mut self, at_ns: u64) {
-        if let Some((_, until @ None)) = self.0.last_mut() {
-            *until = Some(at_ns);
-        }
-    }
-
-    fn contain(&self, at_ns: u64) -> bool {
-        self.0
-            .iter()
-            .any(|&(from, until)| at_ns >= from && until.is_none_or(|until| at_ns < until))
+impl Gate {
+    fn admits(self, at_ns: u64) -> bool {
+        self.0.is_some_and(|since| at_ns >= since + MARGIN_NS)
     }
 }
 
 /// The draw key while it is down.
 struct DrawHold {
+    device: u32,
     since_ns: u64,
     cancelled: bool,
 }
 
-/// Everything is judged by when it happened, not by when it was read: an
-/// event from a pause can be read after it.
+/// Everything recorded and published passes through here, under one lock and
+/// behind the gates.
 struct Core {
     target: Target,
     space: Option<TargetSpace>,
-    keys: KeyDisplay,
     draw_key: DrawKey,
     draw_hold: Option<DrawHold>,
-    paused: Spans,
-    drawing: Spans,
-    ended_ns: Option<u64>,
+    /// Closed in a pause and after the stop.
+    recording: Gate,
+    /// Closed while drawing as well: buttons, wheel and keys are the pen's.
+    listening: Gate,
+    drawing: bool,
+    ended: bool,
+    /// The spans that were recorded, from resume to pause.
+    spans: Vec<(u64, u64)>,
+    /// Counts the times keys had to be forgotten.
+    epoch: u64,
     feed: LiveFeed,
-    /// Where the pointer is, pause or not.
+    warnings: Vec<String>,
+    /// Where the pointer is now; only a sample for the next span.
     here: Option<PointerPosition>,
     pointer: PointerLog,
     shown: KeyLog,
-    /// The windows on the target now, pause or not.
+    /// The windows on the target now; only a sample for the next span.
     current: Vec<WindowEntry>,
     windows: Vec<(u64, Vec<WindowEntry>)>,
-    /// When each window on the target took focus.
-    focused: Vec<(u64, WindowEntry)>,
 }
 
 impl Core {
-    fn new(options: Options, space: Option<TargetSpace>) -> Self {
+    fn new(target: Target, draw_key: DrawKey, space: Option<TargetSpace>) -> Self {
         Self {
-            target: options.target,
+            target,
             space,
-            keys: options.keys,
-            draw_key: options.draw_key,
+            draw_key,
             draw_hold: None,
-            paused: Spans::default(),
-            drawing: Spans::default(),
-            ended_ns: None,
+            recording: Gate::default(),
+            listening: Gate::default(),
+            drawing: false,
+            ended: false,
+            spans: Vec::new(),
+            epoch: 0,
             feed: LiveFeed::default(),
+            warnings: Vec::new(),
             here: None,
             pointer: PointerLog::default(),
             shown: KeyLog::default(),
             current: Vec::new(),
             windows: Vec::new(),
-            focused: Vec::new(),
         }
     }
 
-    fn records(&self, at_ns: u64) -> bool {
-        self.ended_ns.is_none_or(|ended| at_ns < ended) && !self.paused.contain(at_ns)
+    fn warn(&mut self, warning: String) {
+        tracing::warn!("{warning}");
+        self.warnings.push(warning);
     }
 
-    /// Whether buttons, wheel and keys then were meant for an app.
-    fn listens(&self, at_ns: u64) -> bool {
-        self.records(at_ns) && !self.drawing.contain(at_ns)
-    }
-
+    /// Lets go of everything that is under way.
     fn pause(&mut self, at_ns: u64) {
-        self.paused.open(at_ns);
+        let Some(since) = self.recording.0.take() else {
+            return;
+        };
+        self.spans.push((since, at_ns));
+        self.listening = Gate::default();
+        self.epoch += 1;
+        self.forget_draw_key(at_ns);
         self.pointer.forget();
-        self.release_draw_key(at_ns);
         let closed = self.shown.close();
         self.push_item(closed);
     }
 
-    /// Takes stock of what changed unrecorded.
+    /// Opens the next span, with the pointer and the windows as they are now.
     fn resume(&mut self, at_ns: u64) {
-        self.paused.close(at_ns);
-        if let Some(here) = self.here {
-            self.pointer
-                .moved(Some(PointerPosition { at_ns, ..here }), at_ns);
+        if self.recording.0.is_some() || self.ended {
+            return;
         }
-        self.snapshot(at_ns);
+        self.recording = Gate(Some(at_ns));
+        if !self.drawing {
+            self.listening = self.recording;
+        }
+        self.epoch += 1;
+        self.sample_pointer(at_ns + MARGIN_NS);
+        self.feed.push(Live::Pointer(self.here));
+        self.sample_windows(at_ns + MARGIN_NS);
+    }
+
+    fn stop(&mut self, at_ns: u64) {
+        self.pause(at_ns);
+        self.ended = true;
     }
 
     fn set_drawing(&mut self, drawing: bool, at_ns: u64) {
+        if self.drawing == drawing {
+            return;
+        }
+        self.drawing = drawing;
+        self.epoch += 1;
+        self.listening = if drawing || self.recording.0.is_none() {
+            Gate::default()
+        } else {
+            Gate(Some(at_ns))
+        };
         if drawing {
-            self.drawing.open(at_ns);
             self.pointer.abandon_presses();
             let closed = self.shown.close();
             self.push_item(closed);
-        } else {
-            self.drawing.close(at_ns);
         }
+    }
+
+    fn sample_pointer(&mut self, at_ns: u64) {
+        self.pointer.forget();
+        let here = self.here.map(|here| PointerPosition { at_ns, ..here });
+        self.pointer.moved(here, at_ns);
     }
 
     fn pointer_moved(&mut self, pixels: Option<(i32, i32)>, at_ns: u64) {
         let Some(space) = self.space else { return };
         self.here = pixels.map(|(x, y)| space.position(x, y, at_ns));
-        self.feed.push(Live::Pointer(self.here));
-        if !self.records(at_ns) {
+        if !self.recording.admits(at_ns) {
+            // Too close to the start of the span to be a move in it: it only
+            // corrects where the span starts.
+            if let Some(since) = self.recording.0 {
+                self.sample_pointer(since + MARGIN_NS);
+            }
             return;
         }
+        self.feed.push(Live::Pointer(self.here));
         for (button, at) in self.pointer.moved(self.here, at_ns) {
             self.feed.push(Live::Button {
                 button,
@@ -174,13 +201,13 @@ impl Core {
         }
     }
 
-    fn input(&mut self, input: &Input) {
-        match *input {
+    fn input(&mut self, input: Input) {
+        match input {
             Input::Button {
                 button,
                 pressed,
                 at_ns,
-            } if self.listens(at_ns) => {
+            } if self.listening.admits(at_ns) => {
                 let at = if pressed {
                     self.pointer.pressed(button, at_ns)
                 } else {
@@ -194,17 +221,18 @@ impl Core {
                     });
                 }
             }
-            Input::Wheel { dx, dy, at_ns } if self.listens(at_ns) => {
+            Input::Wheel { dx, dy, at_ns } if self.listening.admits(at_ns) => {
                 self.pointer.scrolled(dx, dy, at_ns);
             }
             Input::Key(KeyInput {
+                device,
                 code,
                 motion,
                 at_ns,
-                ..
-            }) if code == self.draw_key.0 && self.records(at_ns) => match motion {
+            }) if code == self.draw_key.0 && self.recording.admits(at_ns) => match motion {
                 Motion::Press if self.draw_hold.is_none() => {
                     self.draw_hold = Some(DrawHold {
+                        device,
                         since_ns: at_ns,
                         cancelled: false,
                     });
@@ -213,14 +241,35 @@ impl Core {
                         at_ns,
                     });
                 }
-                Motion::Release => self.release_draw_key(at_ns),
+                Motion::Release if self.draw_hold.take().is_some() => {
+                    self.feed.push(Live::DrawKey {
+                        pressed: false,
+                        at_ns,
+                    });
+                }
                 _ => {}
             },
             Input::Key(KeyInput {
                 motion: Motion::Press,
                 at_ns,
                 ..
-            }) if self.listens(at_ns) => self.cancel_draw_key(at_ns),
+            })
+            | Input::AnotherKey { at_ns }
+                if self.listening.admits(at_ns) =>
+            {
+                self.cancel_draw_key(at_ns);
+            }
+            Input::Lost { device, at_ns } => {
+                // It may have held a button down.
+                self.pointer.abandon_presses();
+                if self
+                    .draw_hold
+                    .as_ref()
+                    .is_some_and(|hold| hold.device == device)
+                {
+                    self.forget_draw_key(at_ns);
+                }
+            }
             _ => {}
         }
     }
@@ -235,8 +284,13 @@ impl Core {
         }
     }
 
-    fn release_draw_key(&mut self, at_ns: u64) {
-        if self.draw_hold.take().is_some() {
+    /// Its release will not be heard. The cancel keeps a short press from
+    /// being a tap, the release ends a long one.
+    fn forget_draw_key(&mut self, at_ns: u64) {
+        if let Some(hold) = self.draw_hold.take() {
+            if !hold.cancelled {
+                self.feed.push(Live::DrawKeyCancelled { at_ns });
+            }
             self.feed.push(Live::DrawKey {
                 pressed: false,
                 at_ns,
@@ -244,17 +298,12 @@ impl Core {
         }
     }
 
-    /// `Off` whenever a key from then must not be kept, so that it is dropped
-    /// unread.
-    fn key_mode(&self, at_ns: u64) -> KeyDisplay {
-        if self.listens(at_ns) {
-            self.keys
-        } else {
-            KeyDisplay::Off
-        }
-    }
-
-    fn show(&mut self, shown: &Shown, times: u32, at_ns: u64) {
+    fn show(&mut self, decided: Decided) {
+        let Decided {
+            shown,
+            times,
+            at_ns,
+        } = decided;
         for _ in 0..times {
             for item in self.shown.show(shown.clone(), at_ns) {
                 self.feed.push(Live::Keys(item));
@@ -283,20 +332,14 @@ impl Core {
                 })
             })
             .collect();
-        if self.records(at_ns) {
-            self.snapshot(at_ns);
+        if self.recording.admits(at_ns) {
+            self.sample_windows(at_ns);
+        } else if let Some(since) = self.recording.0 {
+            self.sample_windows(since + MARGIN_NS);
         }
     }
 
-    fn snapshot(&mut self, at_ns: u64) {
-        if let Some(focused) = self.current.iter().find(|window| window.focused)
-            && self
-                .focused
-                .last()
-                .is_none_or(|(_, last)| last.id != focused.id)
-        {
-            self.focused.push((at_ns, focused.clone()));
-        }
+    fn sample_windows(&mut self, at_ns: u64) {
         if self
             .windows
             .last()
@@ -307,28 +350,44 @@ impl Core {
     }
 
     fn finish(self, clock: &CaptureClock) -> Collected {
-        let (mut events, cursor) = self.pointer.finish(clock);
-        events.extend(self.shown.events(clock));
-        events.extend(
-            settle(self.focused, clock, |a, b| a.id == b.id)
-                .into_iter()
-                .map(|(t, window)| Event::AppChange {
-                    t,
-                    app: window.app,
-                    title: Some(window.title).filter(|title| !title.is_empty()),
-                }),
-        );
+        let recorded = |at_ns: u64| {
+            self.spans
+                .iter()
+                .any(|&(from, to)| at_ns >= from + MARGIN_NS && at_ns + MARGIN_NS <= to)
+        };
+        let kept = |at_ns: u64| clear_of_pauses(clock, at_ns).filter(|_| recorded(at_ns));
+        let (mut events, cursor) = self.pointer.finish(&kept);
+        events.extend(self.shown.events(&kept));
+        let windows = settle(self.windows, clock.start_ns() + MARGIN_NS, &kept);
+        let mut focused = None;
+        for snapshot in &windows {
+            if let Some(window) = snapshot.windows.iter().find(|window| window.focused)
+                && focused != Some(window.id)
+            {
+                focused = Some(window.id);
+                events.push(Event::AppChange {
+                    t: snapshot.t,
+                    app: window.app.clone(),
+                    title: Some(window.title.clone()).filter(|title| !title.is_empty()),
+                });
+            }
+        }
         events.sort_by_key(Event::time);
-        let windows = settle(self.windows, clock, |a, b| same_windows(a, b))
-            .into_iter()
-            .map(|(t, windows)| WindowSnapshot { t, windows })
-            .collect();
         Collected {
             events,
             cursor,
             windows,
         }
     }
+}
+
+/// Capture time in nanoseconds of a moment the clock counts, with room to
+/// spare on both sides.
+fn clear_of_pauses(clock: &CaptureClock, at_ns: u64) -> Option<u64> {
+    let at = clock.at_ns(at_ns)?;
+    let before = clock.at_ns(at_ns.checked_sub(MARGIN_NS)?)?;
+    let after = clock.at_ns(at_ns + MARGIN_NS)?;
+    (at - before == MARGIN_NS && after - at == MARGIN_NS).then_some(at)
 }
 
 /// Titles are left out: a terminal's spinner changes its title many times a
@@ -341,27 +400,30 @@ fn same_windows(a: &[WindowEntry], b: &[WindowEntry]) -> bool {
         })
 }
 
-/// Unlike an event, a state that began before the recording or in a pause
-/// still holds when recording goes on, so the last such state moves there.
-/// From a pause that never ended nothing is kept.
-fn settle<T>(
-    states: Vec<(u64, T)>,
-    clock: &CaptureClock,
-    same: impl Fn(&T, &T) -> bool,
-) -> Vec<(u64, T)> {
-    let end = clock.elapsed_ms(u64::MAX);
-    let mut settled: Vec<(u64, T)> = Vec::with_capacity(states.len());
-    for (at_ns, state) in states {
-        let t = clock.elapsed_ms(at_ns);
-        let in_last_pause = clock.is_paused() && at_ns >= clock.start_ns() && t == end;
-        if in_last_pause && clock.at_ns(at_ns).is_none() {
+/// Unlike an event, a state from before the movie's first frame still holds at
+/// it, so the last such state moves there.
+fn settle(
+    states: Vec<(u64, Vec<WindowEntry>)>,
+    first_ns: u64,
+    kept: &dyn Fn(u64) -> Option<u64>,
+) -> Vec<WindowSnapshot> {
+    let mut settled: Vec<WindowSnapshot> = Vec::with_capacity(states.len());
+    for (at_ns, windows) in states {
+        let t = if at_ns < first_ns {
+            0
+        } else if let Some(at) = kept(at_ns) {
+            at / 1_000_000
+        } else {
             continue;
-        }
-        if settled.last().is_some_and(|(last, _)| *last == t) {
+        };
+        if settled.last().is_some_and(|last| last.t == t) {
             settled.pop();
         }
-        if settled.last().is_none_or(|(_, last)| !same(last, &state)) {
-            settled.push((t, state));
+        if settled
+            .last()
+            .is_none_or(|last| !same_windows(&last.windows, &windows))
+        {
+            settled.push(WindowSnapshot { t, windows });
         }
     }
     settled
@@ -371,16 +433,10 @@ fn settle<T>(
 /// cannot be shared between threads.
 #[derive(Default)]
 struct DeviceNews {
-    /// Every keymap announced since the last look: the last one can be a
-    /// virtual keyboard's.
-    keymaps: Vec<String>,
-    repeat: Option<RepeatRate>,
-    layouts: Option<Layouts>,
-    /// The layout niri is configured with, once that was looked up.
-    configured: Option<Option<Xkb>>,
-    /// That is being looked up again.
-    doubt: bool,
-    lost: bool,
+    /// How many layouts niri has, and which is active.
+    layout: Option<(usize, u32)>,
+    /// niri may use another keyboard layout by now.
+    layout_in_doubt: bool,
     touchpads_on: Option<bool>,
 }
 
@@ -399,139 +455,148 @@ fn update(core: &Mutex<Core>, change: impl FnOnce(&mut Core)) {
     feed.wake();
 }
 
+/// How to read keys; what a thread needs to make its `Keys`.
+struct KeySetup {
+    display: KeyDisplay,
+    /// The layout niri gives physical keyboards, when that is known.
+    layout: Option<Xkb>,
+    repeat: RepeatRate,
+}
+
+impl KeySetup {
+    fn build(&self) -> Option<Keys> {
+        match self.display {
+            KeyDisplay::Off => None,
+            KeyDisplay::Shortcuts => {
+                let keymap = self.layout.as_ref().and_then(Keymap::compile);
+                Some(Keys::Shortcuts(Shortcuts::new(keymap)))
+            }
+            KeyDisplay::All => {
+                let keymap = self
+                    .layout
+                    .as_ref()
+                    .and_then(Keymap::compile)
+                    .or_else(|| Keymap::compile(&Xkb::default()))?;
+                Some(Keys::All(Box::new(Typing::new(keymap, self.repeat))))
+            }
+        }
+    }
+}
+
 /// Feeds devices into the core, on the thread that reads them.
 struct KeyReader {
-    tracker: KeyTracker,
-    layouts: Layouts,
+    keys: Option<Keys>,
+    epoch: u64,
     touchpads_on: bool,
     news: Arc<Mutex<DeviceNews>>,
     core: Arc<Mutex<Core>>,
 }
 
 impl KeyReader {
-    fn new(news: Arc<Mutex<DeviceNews>>, core: Arc<Mutex<Core>>) -> Self {
+    fn new(keys: Option<Keys>, news: Arc<Mutex<DeviceNews>>, core: Arc<Mutex<Core>>) -> Self {
         Self {
-            tracker: KeyTracker::new(),
-            layouts: Layouts::default(),
+            keys,
+            epoch: 0,
             touchpads_on: true,
             news,
             core,
         }
     }
 
-    fn catch_up(&mut self) {
+    /// Hands a batch in and shows what can be decided, now that nothing up to
+    /// `looked_ns` is missing.
+    fn take(&mut self, batch: &mut Batch, looked_ns: u64) {
         let news = std::mem::take(&mut *lock(&self.news));
-        if let Some(repeat) = news.repeat {
-            self.tracker.set_repeat(repeat);
-        }
         self.touchpads_on = news.touchpads_on.unwrap_or(self.touchpads_on);
-        let mut changed = !news.keymaps.is_empty() || news.configured.is_some();
-        for keymap in news.keymaps {
-            self.tracker.announce(keymap);
-        }
-        if news.doubt {
-            self.tracker.doubt();
-        }
-        if let Some(configured) = news.configured {
-            self.tracker.set_configured(configured);
-        }
-        if news.lost {
-            self.tracker.lose_session();
-        }
-        if let Some(layouts) = news.layouts {
-            self.layouts = layouts;
-            changed = true;
-        }
-        if changed {
-            self.tracker
-                .set_active_layout(&self.layouts.names, self.layouts.current_idx);
-        }
-    }
-
-    fn take(&mut self, batch: &mut Batch) {
-        self.catch_up();
-        let certain = batch.is_certain();
-        let tracker = &mut self.tracker;
+        let (keys, epoch) = (&mut self.keys, &mut self.epoch);
         update(&self.core, |core| {
+            if let Some(keys) = keys.as_mut() {
+                if let Some((count, active)) = news.layout {
+                    keys.set_layout(count, active);
+                }
+                if let Keys::Shortcuts(shortcuts) = keys
+                    && news.layout_in_doubt
+                    && shortcuts.has_keymap()
+                {
+                    shortcuts.distrust();
+                    core.warn(
+                        "niri read its config again, so shortcuts with letters stay hidden \
+                         for the rest of this recording."
+                            .into(),
+                    );
+                }
+                if *epoch != core.epoch {
+                    *epoch = core.epoch;
+                    keys.forget();
+                }
+            }
             batch.take(|input| {
-                core.input(&input);
+                core.input(input);
+                let Some(keys) = keys.as_mut() else {
+                    return;
+                };
                 match input {
-                    Input::Key(key) => {
-                        let showing = Showing {
-                            mode: core.key_mode(key.at_ns),
-                            draw_key: core.draw_key,
-                            certain,
-                        };
-                        if let Some((shown, times)) = tracker.key(key, showing) {
-                            core.show(&shown, times, key.at_ns);
+                    Input::Key(key) if core.listening.admits(key.at_ns) => keys.input(key),
+                    Input::Lost { device, at_ns } => keys.lost(device, at_ns),
+                    Input::Locks { caps, num } => {
+                        if let Keys::All(typing) = keys {
+                            typing.set_locks(caps, num);
                         }
                     }
-                    Input::Locks { caps, num } => tracker.set_locks(caps, num),
                     _ => {}
                 }
             });
-            let closed = core.shown.expire(monotonic_ns());
+            if let Some(keys) = keys.as_mut() {
+                for decided in keys.decide(looked_ns) {
+                    core.show(decided);
+                }
+            }
+            let closed = core.shown.expire(looked_ns);
             core.push_item(closed);
         });
     }
 
-    /// The draw key counts as followed, so that losing its keyboard lets go
-    /// of it.
-    fn followed(&self) -> Vec<u16> {
-        let draw_key = lock(&self.core).draw_key.0;
-        self.tracker.modifier_codes().chain([draw_key]).collect()
-    }
-
-    /// `config` is where niri's settings may be; without it libinput, which
-    /// finds devices by itself, stays out.
+    /// `pointers` are niri's settings, or `None` to leave libinput out.
     fn run(
         mut self,
         directory: &Path,
-        config: Option<&[PathBuf]>,
+        display: KeyDisplay,
+        pointers: Option<InputSettings>,
         stop: &StopSignal,
-        ready: &mpsc::Sender<Vec<String>>,
+        ready: &mpsc::Sender<()>,
     ) {
-        self.catch_up();
-        let mut warnings = Vec::new();
-        let settings = config.map(|paths| {
-            InputSettings::load(paths).unwrap_or_else(|error| {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    warnings.push(
-                        "Could not read niri's input settings, so touchpad taps and \
-                         scrolling follow niri's defaults."
-                            .into(),
-                    );
-                }
-                InputSettings::of_niri()
-            })
-        });
         let mut batch = Batch::default();
-        let followed = self.followed().into_iter();
-        let mut devices = Devices::open(directory, settings, followed, &mut batch);
-        self.take(&mut batch);
-        warnings.extend(devices.warning());
-        let keys = lock(&self.core).keys;
-        if keys != KeyDisplay::Off && !self.tracker.has_layout() {
-            warnings.push("Found no keyboard layout, so this recording shows no keys.".into());
-        } else if keys == KeyDisplay::Shortcuts && !self.tracker.is_confirmed() {
-            warnings.push(
-                "Could not confirm the keyboard layout, so shortcuts with letters stay hidden."
-                    .into(),
-            );
+        let draw_key = lock(&self.core).draw_key;
+        let mut devices = Devices::open(directory, pointers, display, draw_key, &mut batch);
+        {
+            let mut core = lock(&self.core);
+            if let Some(warning) = devices.warning() {
+                core.warn(warning);
+            }
+            if let Some(Keys::Shortcuts(shortcuts)) = &self.keys
+                && !shortcuts.has_keymap()
+            {
+                core.warn(
+                    "Could not tell which keyboard layout niri uses, \
+                     so shortcuts with letters stay hidden."
+                        .into(),
+                );
+            }
         }
-        let _ = ready.send(warnings);
+        let _ = ready.send(());
         loop {
-            let deadline = lock(&self.core).shown.deadline_ns();
-            let timeout =
-                deadline.map(|at| Duration::from_nanos(at.saturating_sub(monotonic_ns())));
-            if !devices.wait(stop.raw(), timeout, &mut batch) {
+            let decide_ns = self.keys.as_mut().and_then(Keys::next_ns);
+            let close_ns = lock(&self.core).shown.deadline_ns();
+            let timeout = decide_ns
+                .into_iter()
+                .chain(close_ns)
+                .min()
+                .map(|at| Duration::from_nanos(at.saturating_sub(monotonic_ns())));
+            let Some(looked_ns) = devices.wait(stop.raw(), timeout, &mut batch) else {
                 return;
-            }
-            self.take(&mut batch);
+            };
+            self.take(&mut batch, looked_ns);
             devices.set_touchpads(self.touchpads_on);
-            if devices.follow(self.followed().into_iter(), &mut batch) {
-                self.take(&mut batch);
-            }
         }
     }
 }
@@ -539,24 +604,22 @@ impl KeyReader {
 /// Where the sources are; tests point these elsewhere.
 struct Places {
     niri: Option<PathBuf>,
-    wayland: Option<UnixStream>,
+    wayland: Option<PathBuf>,
     devices: PathBuf,
-    /// Where niri's config may be; `None` keeps libinput out of tests.
+    /// Where niri's config may be; `None` asks the running niri.
     config: Option<Vec<PathBuf>>,
-    /// Finds out niri's configured layout.
-    layout: LayoutSource,
+    /// libinput finds devices by itself, so tests leave it out.
+    libinput: bool,
 }
-
-type LayoutSource = Box<dyn Fn() -> Option<Xkb> + Send>;
 
 impl Places {
     fn session() -> Self {
         Self {
             niri: niri::socket_path().ok(),
-            wayland: cursor::connect().ok(),
+            wayland: cursor::display_path(),
             devices: "/dev/input".into(),
-            config: Some(settings::config_paths()),
-            layout: Box::new(|| settings::physical_layout(&settings::config_paths())),
+            config: None,
+            libinput: true,
         }
     }
 }
@@ -565,7 +628,6 @@ impl Places {
 pub struct Collector {
     core: Arc<Mutex<Core>>,
     feed: LiveFeed,
-    warnings: Vec<String>,
     threads: Threads,
 }
 
@@ -623,54 +685,77 @@ impl Collector {
                 ));
             })
             .ok();
+        // After connecting: from here on niri tells when its config changes.
+        let config = places
+            .config
+            .unwrap_or_else(|| settings::config_paths(follower.as_ref().and_then(Follower::pid)));
+        let settings = InputSettings::load(&config);
+        if let Err(error) = &settings
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warnings.push(
+                "Could not read niri's config, so touchpad taps and scrolling follow \
+                 niri's defaults."
+                    .into(),
+            );
+        }
+        let layout = settings
+            .as_ref()
+            .ok()
+            .filter(|_| options.keys != KeyDisplay::Off)
+            .filter(|_| follower.as_ref().is_some_and(Follower::config_is_current))
+            .and_then(InputSettings::physical_layout);
+        let settings = settings.unwrap_or_else(|_| InputSettings::of_niri());
+        let keys = KeySetup {
+            display: options.keys,
+            layout,
+            repeat: settings.repeat,
+        };
+
         let output = follower
             .as_ref()
             .and_then(|follower| follower.desktop().output(&options.target.output));
         let space = output
             .map(|output| TargetSpace::new(&options.target, (output.frame.x, output.frame.y)));
         let output_name = options.target.output.clone();
-        let core = Core::new(options, space);
-        let feed = core.feed.clone();
+        let core = Core::new(options.target, options.draw_key, space);
         let mut collector = Self {
+            feed: core.feed.clone(),
             core: Arc::new(Mutex::new(core)),
-            feed,
-            warnings,
             threads: Threads::default(),
         };
-        let news = Arc::new(Mutex::new(DeviceNews {
-            configured: follower.as_ref().map(|_| (places.layout)()),
-            ..DeviceNews::default()
-        }));
+        let news = Arc::new(Mutex::new(DeviceNews::default()));
+        let pointers = places.libinput.then_some(settings);
         let started = [
-            follower.map_or(Ok(()), |follower| {
-                collector.follow_niri(follower, places.layout, &news)
-            }),
+            follower.map_or(Ok(()), |follower| collector.follow_niri(follower, &news)),
             collector.follow_devices(
-                places.wayland,
-                output_name,
-                (places.devices, places.config),
+                (places.wayland, output_name),
+                (places.devices, pointers),
+                keys,
                 news,
             ),
         ];
-        collector
-            .warnings
-            .extend(started.into_iter().filter_map(Result::err));
-        for warning in &collector.warnings {
-            tracing::warn!("{warning}");
-        }
+        warnings.extend(started.into_iter().filter_map(Result::err));
+        update(&collector.core, |core| {
+            for warning in warnings {
+                core.warn(warning);
+            }
+            core.resume(monotonic_ns());
+        });
         collector
     }
 
     fn follow_niri(
         &mut self,
         mut follower: Follower,
-        layout: LayoutSource,
         news: &Arc<Mutex<DeviceNews>>,
     ) -> Result<(), String> {
-        update(&self.core, |core| {
-            core.windows_changed(follower.desktop(), monotonic_ns());
-        });
-        lock(news).layouts = Some(follower.desktop().layouts().clone());
+        let layout = |desktop: &Desktop| {
+            let layouts = desktop.layouts();
+            Some((layouts.names.len(), layouts.current_idx))
+        };
+        lock(&self.core).windows_changed(follower.desktop(), monotonic_ns());
+        lock(news).layout = layout(follower.desktop());
         self.threads.sockets.push(
             follower
                 .stopper()
@@ -683,79 +768,60 @@ impl Collector {
                     Change::Windows => update(&core, |core| {
                         core.windows_changed(follower.desktop(), monotonic_ns());
                     }),
-                    Change::Layouts => {
-                        lock(&news).layouts = Some(follower.desktop().layouts().clone());
-                    }
+                    Change::Layouts => lock(&news).layout = layout(follower.desktop()),
                     Change::Touchpad(on) => lock(&news).touchpads_on = Some(on),
-                    Change::Config => {
-                        {
-                            let mut news = lock(&news);
-                            news.doubt = true;
-                            news.configured = None;
-                        }
-                        let configured = layout();
-                        lock(&news).configured = Some(configured);
-                    }
+                    Change::Config => lock(&news).layout_in_doubt = true,
                     Change::Nothing => {}
                 }
             }
-            lock(&news).lost = true;
+            // Nobody would tell of a new config any more.
+            lock(&news).layout_in_doubt = true;
         })
     }
 
-    /// The Wayland thread goes first: the keymap it finds decides what the
-    /// first key means.
     fn follow_devices(
         &mut self,
-        wayland: Option<UnixStream>,
-        output: String,
-        (directory, config): (PathBuf, Option<Vec<PathBuf>>),
+        (display, output): (Option<PathBuf>, String),
+        (directory, pointers): (PathBuf, Option<InputSettings>),
+        keys: KeySetup,
         news: Arc<Mutex<DeviceNews>>,
     ) -> Result<(), String> {
         let stop = StopSignal::new()
             .map_err(|error| format!("Could not start following input: {error}."))?;
         let stop = Arc::new(stop);
         self.threads.stop = Some(Arc::clone(&stop));
-        if let Err(warning) = self.follow_pointer(wayland, output, &stop, &news) {
-            self.warnings.push(warning);
+        if let Err(warning) = self.follow_pointer(display, output, &stop) {
+            lock(&self.core).warn(warning);
         }
-        let reader_core = Arc::clone(&self.core);
+        let core = Arc::clone(&self.core);
         let (ready, is_ready) = mpsc::channel();
         self.threads.spawn("keys", move || {
-            KeyReader::new(news, reader_core).run(&directory, config.as_deref(), &stop, &ready);
+            let reader = KeyReader::new(keys.build(), news, core);
+            reader.run(&directory, keys.display, pointers, &stop, &ready);
         })?;
-        match is_ready.recv_timeout(START_TIMEOUT) {
-            Ok(warnings) => {
-                self.warnings.extend(warnings);
-                Ok(())
-            }
-            Err(_) => Err("Reading keyboards and mice took too long to start.".into()),
-        }
+        is_ready
+            .recv_timeout(START_TIMEOUT)
+            .map_err(|_| "Reading keyboards and mice took too long to start.".into())
     }
 
     fn follow_pointer(
         &mut self,
-        wayland: Option<UnixStream>,
+        display: Option<PathBuf>,
         output: String,
         stop: &Arc<StopSignal>,
-        news: &Arc<Mutex<DeviceNews>>,
     ) -> Result<(), String> {
         let missing = "Could not connect to the Wayland compositor, \
                        so this recording has no clicks or pointer.";
-        let socket = wayland.ok_or(missing)?;
-        let interrupt = socket.try_clone().map_err(|_| missing)?;
-        let connection = Connection::from_socket(socket).map_err(|_| missing)?;
-        let (core, news, stop) = (Arc::clone(&self.core), Arc::clone(news), Arc::clone(stop));
-        let on_seen: OnSeen = Box::new(move |seen| match seen {
-            Seen::Pointer(pixels) => update(&core, |core| {
-                core.pointer_moved(pixels, monotonic_ns());
-            }),
-            Seen::Keymap(keymap) => lock(&news).keymaps.push(keymap),
-            Seen::Repeat(repeat) => lock(&news).repeat = Some(repeat),
+        let (connection, interrupt) = display
+            .and_then(|path| cursor::connect(&path, START_TIMEOUT).ok())
+            .ok_or(missing)?;
+        let (core, stop) = (Arc::clone(&self.core), Arc::clone(stop));
+        let on_moved: OnMoved = Box::new(move |pixels| {
+            update(&core, |core| core.pointer_moved(pixels, monotonic_ns()));
         });
         let (ready, is_ready) = mpsc::channel();
         self.threads.spawn("pointer", move || {
-            cursor::run(&connection, output, stop.raw(), &ready, on_seen);
+            cursor::run(&connection, output, stop.raw(), &ready, on_moved);
         })?;
         let result = match is_ready.recv_timeout(START_TIMEOUT) {
             Ok(result) => result,
@@ -778,17 +844,19 @@ impl Collector {
         self.feed.clone()
     }
 
-    /// What this recording goes without, ready to show.
-    pub fn warnings(&self) -> &[String] {
-        &self.warnings
+    /// What this recording goes without, ready to show. More can come up
+    /// while it runs.
+    pub fn warnings(&self) -> Vec<String> {
+        lock(&self.core).warnings.clone()
     }
 
-    /// Call with the recording's pause. Nothing that happens until `resume`
-    /// is kept, however late it is read.
+    /// Call before pausing the clock. Nothing that happens until `resume` is
+    /// kept, however late it is read.
     pub fn pause(&self) {
         update(&self.core, |core| core.pause(monotonic_ns()));
     }
 
+    /// Call after resuming the clock.
     pub fn resume(&self) {
         update(&self.core, |core| core.resume(monotonic_ns()));
     }
@@ -801,10 +869,10 @@ impl Collector {
 
     pub fn stop(self, clock: &CaptureClock) -> Collected {
         let Self { core, threads, .. } = self;
-        // Before the threads end: they may still have older input to hand in.
-        lock(&core).ended_ns = Some(monotonic_ns());
+        // Before the threads end: they may still have input to hand in.
+        update(&core, |core| core.stop(monotonic_ns()));
         drop(threads);
-        let empty = Core::new(Options::default(), None);
+        let empty = Core::new(Target::default(), DrawKey::default(), None);
         std::mem::replace(&mut *lock(&core), empty).finish(clock)
     }
 }

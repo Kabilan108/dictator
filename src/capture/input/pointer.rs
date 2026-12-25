@@ -4,7 +4,6 @@
 
 use std::collections::VecDeque;
 
-use crate::capture::clock::CaptureClock;
 use crate::capture::model::{Button, CursorSample, Event};
 
 use super::live::PointerPosition;
@@ -186,7 +185,7 @@ impl PointerLog {
         self.presses.clear();
     }
 
-    /// Forgets where the pointer was, as at a pause.
+    /// Forgets where the pointer was and what is pressed, as at a pause.
     pub(super) fn forget(&mut self) {
         self.history.clear();
         self.presses.clear();
@@ -226,7 +225,11 @@ impl PointerLog {
         }
     }
 
-    pub(super) fn finish(mut self, clock: &CaptureClock) -> (Vec<Event>, Vec<CursorSample>) {
+    /// `kept` gives the capture time of what counts, in nanoseconds.
+    pub(super) fn finish(
+        mut self,
+        kept: &dyn Fn(u64) -> Option<u64>,
+    ) -> (Vec<Event>, Vec<CursorSample>) {
         if let (Some(rest), Some(last)) = (self.waiting.take(), self.samples.last()) {
             let at_ns = rest.at_ns.max(last.at_ns + SAMPLE_NS);
             self.push_sample(PointerPosition { at_ns, ..rest });
@@ -234,12 +237,12 @@ impl PointerLog {
         let events = self
             .gestures
             .iter()
-            .filter_map(|gesture| gesture.event(clock))
+            .filter_map(|gesture| gesture.event(kept))
             .collect();
         let mut samples: Vec<CursorSample> = Vec::with_capacity(self.samples.len());
         let mut last_ns = None;
         for sample in &self.samples {
-            let Some(at) = clock.at_ns(sample.at_ns) else {
+            let Some(at) = kept(sample.at_ns) else {
                 continue;
             };
             // Cutting a pause out can bring two samples together.
@@ -258,17 +261,18 @@ impl PointerLog {
 }
 
 impl Gesture {
-    fn event(&self, clock: &CaptureClock) -> Option<Event> {
+    fn event(&self, kept: &dyn Fn(u64) -> Option<u64>) -> Option<Event> {
+        let ms = |at_ns| Some(kept(at_ns)? / MS);
         Some(match *self {
             Self::Click { at, button } => Event::Click {
-                t: clock.at_ms(at.at_ns)?,
+                t: ms(at.at_ns)?,
                 x: at.fraction.0,
                 y: at.fraction.1,
                 button,
             },
             Self::Drag { from, to, button } => Event::Drag {
-                t: clock.at_ms(from.at_ns)?,
-                t1: clock.at_ms(to.at_ns)?,
+                t: ms(from.at_ns)?,
+                t1: ms(to.at_ns)?,
                 x0: from.fraction.0,
                 y0: from.fraction.1,
                 x1: to.fraction.0.clamp(0.0, 1.0),
@@ -276,7 +280,7 @@ impl Gesture {
                 button,
             },
             Self::Scroll { at, dx, dy, .. } => Event::Scroll {
-                t: clock.at_ms(at.at_ns)?,
+                t: ms(at.at_ns)?,
                 x: at.fraction.0,
                 y: at.fraction.1,
                 dx: dx as f32,
@@ -293,6 +297,7 @@ fn distance(a: PointerPosition, b: PointerPosition) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::clock::CaptureClock;
 
     fn at(ms: u64, x: f64, y: f64) -> PointerPosition {
         PointerPosition {
@@ -306,8 +311,12 @@ mod tests {
         log.moved(Some(to), to.at_ns)
     }
 
+    fn finish(log: PointerLog, clock: &CaptureClock) -> (Vec<Event>, Vec<CursorSample>) {
+        log.finish(&|at_ns| clock.at_ns(at_ns))
+    }
+
     fn events(log: PointerLog) -> Vec<Event> {
-        log.finish(&CaptureClock::new(0)).0
+        finish(log, &CaptureClock::new(0)).0
     }
 
     #[test]
@@ -417,7 +426,7 @@ mod tests {
             log.pressed(Button::Left, ms * MS);
             log.released(Button::Left, (ms + 10) * MS);
         }
-        let times: Vec<_> = log.finish(&clock).0.iter().map(Event::time).collect();
+        let times: Vec<_> = finish(log, &clock).0.iter().map(Event::time).collect();
         assert_eq!(times, [50, 200]);
     }
 
@@ -428,7 +437,7 @@ mod tests {
             step(&mut log, at(ms, 100.0 + ms as f64 / 2.0, 100.0));
         }
         step(&mut log, at(5_000, 100.0, 900.0));
-        let samples = log.finish(&CaptureClock::new(0)).1;
+        let samples = finish(log, &CaptureClock::new(0)).1;
         assert!(samples.len() <= 18, "{}", samples.len());
         assert!(samples.windows(2).all(|p| p[1].t - p[0].t >= 66));
         assert_eq!(samples[samples.len() - 2].x, 0.6);
@@ -442,7 +451,7 @@ mod tests {
         for ms in 0..2_000 {
             step(&mut log, at(ms, 100.0 + (ms % 2) as f64, 100.0));
         }
-        assert_eq!(log.finish(&CaptureClock::new(0)).1.len(), 1);
+        assert_eq!(finish(log, &CaptureClock::new(0)).1.len(), 1);
     }
 
     #[test]
@@ -454,7 +463,7 @@ mod tests {
         for (ms, x) in [(0, 0.0), (100, 50.0), (500, 500.0), (1_120, 100.0)] {
             step(&mut log, at(ms, x, 0.0));
         }
-        let times: Vec<_> = log.finish(&clock).1.iter().map(|s| s.t).collect();
+        let times: Vec<_> = finish(log, &clock).1.iter().map(|s| s.t).collect();
         assert_eq!(times, [0, 100]);
     }
 }

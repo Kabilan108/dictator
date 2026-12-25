@@ -5,7 +5,9 @@
 //! `include` counts where it stands. Only the input sections are kept, and
 //! nothing from the file is ever logged.
 
+use std::ffi::OsStr;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,6 +17,22 @@ use kdl::{KdlDocument, KdlNode, KdlValue};
 const INCLUDE_DEPTH: usize = 10;
 const SIZE_LIMIT: u64 = 4 << 20;
 const LOCALE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How niri repeats a held key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RepeatRate {
+    pub(super) delay_ms: u32,
+    pub(super) per_second: u32,
+}
+
+impl Default for RepeatRate {
+    fn default() -> Self {
+        Self {
+            delay_ms: 600,
+            per_second: 25,
+        }
+    }
+}
 
 /// The layout niri gives physical keyboards.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,6 +69,7 @@ pub(super) struct Section {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct InputSettings {
     pub(super) xkb: Xkb,
+    pub(super) repeat: RepeatRate,
     pub(super) touchpad: Section,
     pub(super) mouse: Section,
     pub(super) trackpoint: Section,
@@ -117,8 +136,18 @@ impl InputSettings {
         for node in children(input) {
             let section = match node.name().value() {
                 "keyboard" => {
-                    for node in children(node).filter(|node| node.name().value() == "xkb") {
-                        self.xkb = Xkb::read(node, from)?;
+                    for node in children(node) {
+                        let number = || value(node)?.as_i64()?.try_into().ok();
+                        match node.name().value() {
+                            "xkb" => self.xkb = Xkb::read(node, from)?,
+                            "repeat-delay" => {
+                                self.repeat.delay_ms = number().unwrap_or(self.repeat.delay_ms);
+                            }
+                            "repeat-rate" => {
+                                self.repeat.per_second = number().unwrap_or(self.repeat.per_second);
+                            }
+                            _ => {}
+                        }
                     }
                     continue;
                 }
@@ -215,45 +244,59 @@ impl Section {
     }
 }
 
-/// The session's physical layout: niri's config, or the system's own where
-/// that says nothing, as niri does it. `None` when it cannot be known.
-pub(super) fn physical_layout(paths: &[PathBuf]) -> Option<Xkb> {
-    let xkb = InputSettings::load(paths).ok()?.xkb;
-    Some(if xkb == Xkb::default() {
-        system_layout().unwrap_or_default()
-    } else {
-        xkb
-    })
+impl InputSettings {
+    /// The layout niri gives physical keyboards, or `None` when that depends
+    /// on something that cannot be known here.
+    pub(super) fn physical_layout(&self) -> Option<Xkb> {
+        let xkb = if self.xkb == Xkb::default() {
+            system_layout()?
+        } else {
+            self.xkb.clone()
+        };
+        // xkbcommon fills gaps from these, and niri's may differ from ours.
+        let guesses = ["RULES", "MODEL", "LAYOUT", "VARIANT", "OPTIONS"]
+            .iter()
+            .any(|name| std::env::var_os(format!("XKB_DEFAULT_{name}")).is_some());
+        (xkb.keymap.is_some() || !guesses).then_some(xkb)
+    }
 }
 
-/// What `org.freedesktop.locale1` has, which niri reads as well.
+/// What `org.freedesktop.locale1` has, which niri uses when its config says
+/// nothing.
 fn system_layout() -> Option<Xkb> {
-    let ask = async {
-        let connection = zbus::Connection::system().await.ok()?;
-        let proxy = zbus::Proxy::new(
-            &connection,
-            "org.freedesktop.locale1",
-            "/org/freedesktop/locale1",
-            "org.freedesktop.locale1",
-        )
-        .await
-        .ok()?;
-        let get = async |name: &str| proxy.get_property::<String>(name).await.ok();
-        Some(Xkb {
-            model: get("X11Model").await?,
-            layout: get("X11Layout").await?,
-            variant: get("X11Variant").await?,
-            options: get("X11Options")
-                .await
-                .filter(|options| !options.is_empty()),
-            ..Xkb::default()
-        })
-    };
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?
-        .block_on(async { tokio::time::timeout(LOCALE_TIMEOUT, ask).await.ok()? })
+    // On a thread of its own: the caller may already be inside a runtime.
+    let asking = std::thread::Builder::new().spawn(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?
+            .block_on(async {
+                tokio::time::timeout(LOCALE_TIMEOUT, ask_locale1())
+                    .await
+                    .ok()?
+            })
+    });
+    asking.ok()?.join().ok()?
+}
+
+async fn ask_locale1() -> Option<Xkb> {
+    let connection = zbus::Connection::system().await.ok()?;
+    let proxy = zbus::Proxy::new(
+        &connection,
+        "org.freedesktop.locale1",
+        "/org/freedesktop/locale1",
+        "org.freedesktop.locale1",
+    )
+    .await
+    .ok()?;
+    let get = async |name: &str| proxy.get_property::<String>(name).await.ok();
+    Some(Xkb {
+        model: get("X11Model").await?,
+        layout: get("X11Layout").await?,
+        variant: get("X11Variant").await?,
+        options: Some(get("X11Options").await?).filter(|options| !options.is_empty()),
+        ..Xkb::default()
+    })
 }
 
 fn read_text(path: &Path) -> io::Result<String> {
@@ -283,8 +326,18 @@ fn resolve(name: &str, from: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Where niri looks when it is started without `--config`.
-pub(super) fn config_paths() -> Vec<PathBuf> {
+/// The config of the niri with this process id: what it was started with, or
+/// else the places it looks in.
+pub(super) fn config_paths(niri: Option<i32>) -> Vec<PathBuf> {
+    let given = niri.and_then(|pid| {
+        let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let path = config_argument(&line)?;
+        // Relative to where niri was started.
+        Some(PathBuf::from(format!("/proc/{pid}/cwd")).join(path))
+    });
+    if let Some(path) = given {
+        return vec![path];
+    }
     let home = || Some(PathBuf::from(std::env::var_os("HOME")?).join(".config"));
     let user = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -294,6 +347,21 @@ pub(super) fn config_paths() -> Vec<PathBuf> {
         .chain(["/etc".into()])
         .map(|directory| directory.join("niri/config.kdl"))
         .collect()
+}
+
+fn config_argument(line: &[u8]) -> Option<PathBuf> {
+    let mut arguments = line.split(|&byte| byte == 0);
+    while let Some(argument) = arguments.next() {
+        let path = match argument {
+            b"-c" | b"--config" => arguments.next()?,
+            _ => match argument.strip_prefix(b"--config=") {
+                Some(path) => path,
+                None => continue,
+            },
+        };
+        return Some(PathBuf::from(OsStr::from_bytes(path)));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -332,6 +400,34 @@ mod tests {
             xkb.options.as_deref(),
             Some("ctrl:swapcaps,grp:win_space_toggle")
         );
+    }
+
+    #[test]
+    fn repeat_settings_are_read_and_kept_apart() {
+        let config = "input { keyboard { repeat-delay 300; }; }";
+        let repeat = load(&[("config.kdl", config)]).unwrap().repeat;
+        assert_eq!((repeat.delay_ms, repeat.per_second), (300, 25));
+    }
+
+    #[test]
+    fn a_config_niri_was_started_with_is_found() {
+        let given = |line: &[u8]| config_argument(line);
+        let expected = Some(PathBuf::from("/tmp/x.kdl"));
+        assert_eq!(given(b"niri\0--session\0-c\0/tmp/x.kdl\0"), expected);
+        assert_eq!(given(b"niri\0--config=/tmp/x.kdl\0"), expected);
+        assert_eq!(given(b"niri\0--session\0"), None);
+    }
+
+    #[test]
+    fn asking_for_the_system_layout_works_inside_a_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Whatever it says, it says so without a panic.
+            let _ = InputSettings::default().physical_layout();
+        });
     }
 
     #[test]

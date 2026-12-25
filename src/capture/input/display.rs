@@ -3,7 +3,6 @@
 
 use std::fmt;
 
-use crate::capture::clock::CaptureClock;
 use crate::capture::model::Event;
 
 use super::keys::Shown;
@@ -108,18 +107,19 @@ impl Entry {
         }
     }
 
-    /// Each press is checked against the clock, so a run that spans a pause
-    /// keeps only what was typed outside it.
-    fn event(&self, clock: &CaptureClock) -> Option<Event> {
+    /// Each press is checked by itself, so a run that spans a pause keeps
+    /// only what was typed outside it.
+    fn event(&self, kept: &dyn Fn(u64) -> Option<u64>) -> Option<Event> {
+        let ms = |at_ns| Some(kept(at_ns)? / MS);
         let (times, text): (Vec<u64>, String) = match &self.content {
             Content::Chord(label, times) => {
-                let kept: Vec<u64> = times.iter().filter_map(|&at| clock.at_ms(at)).collect();
+                let kept: Vec<u64> = times.iter().filter_map(|&at| ms(at)).collect();
                 let text = labelled(label, kept.len());
                 (kept, text)
             }
             Content::Text(steps) => steps
                 .iter()
-                .filter_map(|(at, text)| Some((clock.at_ms(*at)?, text.as_str())))
+                .filter_map(|(at, text)| Some((ms(*at)?, text.as_str())))
                 .unzip(),
         };
         Some(Event::Keys {
@@ -231,10 +231,11 @@ impl KeyLog {
         self.close()
     }
 
-    pub(super) fn events(&self, clock: &CaptureClock) -> Vec<Event> {
+    /// `kept` gives the capture time of what counts, in nanoseconds.
+    pub(super) fn events(&self, kept: &dyn Fn(u64) -> Option<u64>) -> Vec<Event> {
         self.entries
             .iter()
-            .filter_map(|entry| entry.event(clock))
+            .filter_map(|entry| entry.event(kept))
             .collect()
     }
 }
@@ -242,6 +243,7 @@ impl KeyLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::clock::CaptureClock;
 
     fn chord(label: &str) -> Shown {
         Shown::Chord(label.into())
@@ -254,7 +256,7 @@ mod tests {
     }
 
     fn texts(log: &KeyLog, clock: &CaptureClock) -> Vec<(u64, u64, String)> {
-        log.events(clock)
+        log.events(&|at_ns| clock.at_ns(at_ns))
             .into_iter()
             .map(|event| match event {
                 Event::Keys { t, t1, text } => (t, t1, text),

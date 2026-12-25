@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use crate::capture::clock::monotonic_ns;
 use crate::capture::model::Button;
+use crate::capture::protocol::KeyDisplay;
 
-use super::keys::{KeyInput, Motion, is_typing};
+use super::keys::{DrawKey, KeyInput, Motion};
 use super::pointers::Pointers;
 use super::settings::InputSettings;
 
@@ -41,13 +42,14 @@ const LED_NUML: usize = 0;
 const LED_CAPSL: usize = 1;
 /// One notch in high-resolution wheel units.
 pub(super) const NOTCH: f64 = 120.0;
-/// How often one wait goes back for events that came in meanwhile.
-const ROUNDS: usize = 16;
-
 /// What a device did. No `Debug`: it holds the key.
 #[derive(Clone, Copy)]
 pub(super) enum Input {
     Key(KeyInput),
+    /// Some key other than the draw key went down, in `KeyDisplay::Off`.
+    AnotherKey {
+        at_ns: u64,
+    },
     Button {
         button: Button,
         pressed: bool,
@@ -59,6 +61,11 @@ pub(super) enum Input {
         dy: f64,
         at_ns: u64,
     },
+    /// The device went away or lost events: what it had down is not known.
+    Lost {
+        device: u32,
+        at_ns: u64,
+    },
     /// A keyboard's Caps Lock and Num Lock lights when it was opened.
     Locks {
         caps: bool,
@@ -67,11 +74,13 @@ pub(super) enum Input {
 }
 
 impl Input {
-    fn at_ns(&self) -> u64 {
+    pub(super) fn at_ns(&self) -> u64 {
         match *self {
             Self::Key(KeyInput { at_ns, .. })
+            | Self::AnotherKey { at_ns }
             | Self::Button { at_ns, .. }
-            | Self::Wheel { at_ns, .. } => at_ns,
+            | Self::Wheel { at_ns, .. }
+            | Self::Lost { at_ns, .. } => at_ns,
             Self::Locks { .. } => 0,
         }
     }
@@ -81,9 +90,6 @@ impl Input {
 #[derive(Default)]
 pub(super) struct Batch {
     inputs: Vec<Input>,
-    /// A device lost events or went away, so for this batch it is not known
-    /// which modifiers were down when.
-    uncertain: bool,
     /// When a key other than a modifier last went down, not which. It stays
     /// from batch to batch.
     typed_ns: Option<u64>,
@@ -91,16 +97,6 @@ pub(super) struct Batch {
 
 impl Batch {
     pub(super) fn push(&mut self, input: Input) {
-        if let Input::Key(KeyInput {
-            code,
-            motion: Motion::Press | Motion::Repeat,
-            at_ns,
-            ..
-        }) = input
-            && is_typing(code)
-        {
-            self.typed_ns = self.typed_ns.max(Some(at_ns));
-        }
         self.inputs.push(input);
     }
 
@@ -108,49 +104,31 @@ impl Batch {
         self.typed_ns
     }
 
-    pub(super) fn is_certain(&self) -> bool {
-        !self.uncertain
-    }
-
     /// Hands out the inputs, oldest first, and wipes them.
     pub(super) fn take(&mut self, mut each: impl FnMut(Input)) {
         self.inputs.sort_by_key(Input::at_ns);
         for input in &mut self.inputs {
-            each(std::mem::replace(
-                input,
-                Input::Locks {
-                    caps: false,
-                    num: false,
-                },
-            ));
+            each(std::mem::replace(input, Input::AnotherKey { at_ns: 0 }));
         }
         std::hint::black_box(&self.inputs);
         self.inputs.clear();
-        self.uncertain = false;
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+/// Whether a key counts as typing to libinput, which lets modifiers pass.
+fn is_typing(code: u16) -> bool {
+    !matches!(code, 29 | 42 | 54 | 56 | 58 | 97 | 100 | 125 | 126 | 464)
+}
+
+/// The keys a node says it has.
+#[derive(Clone, Copy, Default)]
 struct Bits([u64; KEY_COUNT / 64]);
 
 impl Bits {
-    fn and(mut self, other: &Self) -> Self {
-        for (word, other) in self.0.iter_mut().zip(other.0) {
-            *word &= other;
-        }
-        self
-    }
-
     fn has(&self, code: u16) -> bool {
         self.0
             .get(usize::from(code) / 64)
             .is_some_and(|word| word >> (code % 64) & 1 == 1)
-    }
-
-    fn set(&mut self, code: u16, on: bool) {
-        if let Some(word) = self.0.get_mut(usize::from(code) / 64) {
-            *word = *word & !(1 << (code % 64)) | u64::from(on) << (code % 64);
-        }
     }
 
     fn codes(self) -> impl Iterator<Item = u16> {
@@ -166,19 +144,13 @@ struct RawInput {
     at_ns: u64,
 }
 
-/// One device's protocol state, apart from its file.
+/// One device's protocol state, apart from its file. It keeps no key.
 #[derive(Default)]
 struct Decoder {
     id: u32,
-    /// The keys and buttons whose being down matters later. Of the others
-    /// nothing is kept.
-    watched: Bits,
-    /// Which of those are down, so an unplugged keyboard cannot leave Ctrl
-    /// stuck.
-    down: Bits,
     fine_wheel: (bool, bool),
     dropping: bool,
-    mouse: MouseSettings,
+    scope: Scope,
 }
 
 /// niri's `mouse` section, as far as it matters without libinput.
@@ -189,121 +161,97 @@ pub(super) struct MouseSettings {
     pub(super) natural_scroll: bool,
 }
 
-/// Which devices to read, and how.
+/// Which devices to read, and what of them.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Scope {
+    /// In `Off` no key but the draw key gets past the decoder.
+    pub(super) keys: KeyDisplay,
+    pub(super) draw_key: DrawKey,
     /// Also those that only point, for want of libinput.
     pub(super) all_pointers: bool,
     pub(super) mouse: MouseSettings,
 }
 
 impl Decoder {
-    /// Decodes what one read returned. After lost events the kernel's own
-    /// idea of what is down replaces the rest: it already includes it.
-    /// `held` asks for that.
-    fn decode(
-        &mut self,
-        events: impl Iterator<Item = RawInput>,
-        held: impl FnOnce() -> Option<Bits>,
-        batch: &mut Batch,
-    ) {
-        for event in events {
-            let RawInput {
-                kind,
-                code,
-                value,
-                at_ns,
-            } = event;
-            match (kind, code) {
-                (EV_SYN, SYN_DROPPED) => self.dropping = true,
-                (EV_SYN, SYN_REPORT) if self.dropping => {
-                    self.dropping = false;
-                    batch.uncertain = true;
-                    self.resync(held().unwrap_or_default(), at_ns, batch);
-                    return;
-                }
-                _ if self.dropping => {}
-                (EV_KEY, _) => self.key(code, value, at_ns, batch),
-                (EV_REL, REL_WHEEL) if !self.fine_wheel.1 => {
-                    self.wheel(0.0, -f64::from(value), at_ns, batch);
-                }
-                (EV_REL, REL_HWHEEL) if !self.fine_wheel.0 => {
-                    self.wheel(f64::from(value), 0.0, at_ns, batch);
-                }
-                (EV_REL, REL_WHEEL_HI_RES) => {
-                    self.wheel(0.0, -f64::from(value) / NOTCH, at_ns, batch);
-                }
-                (EV_REL, REL_HWHEEL_HI_RES) => {
-                    self.wheel(f64::from(value) / NOTCH, 0.0, at_ns, batch);
-                }
-                _ => {}
+    fn decode(&mut self, event: RawInput, batch: &mut Batch) {
+        let RawInput {
+            kind,
+            code,
+            value,
+            at_ns,
+        } = event;
+        let value_f = f64::from(value);
+        match (kind, code) {
+            (EV_SYN, SYN_DROPPED) => {
+                self.dropping = true;
+                batch.push(Input::Lost {
+                    device: self.id,
+                    at_ns: monotonic_ns(),
+                });
             }
+            (EV_SYN, SYN_REPORT) => self.dropping = false,
+            _ if self.dropping => {}
+            (EV_KEY, _) => self.key(code, value, at_ns, batch),
+            (EV_REL, REL_WHEEL) if !self.fine_wheel.1 => self.wheel(0.0, -value_f, at_ns, batch),
+            (EV_REL, REL_HWHEEL) if !self.fine_wheel.0 => self.wheel(value_f, 0.0, at_ns, batch),
+            (EV_REL, REL_WHEEL_HI_RES) => self.wheel(0.0, -value_f / NOTCH, at_ns, batch),
+            (EV_REL, REL_HWHEEL_HI_RES) => self.wheel(value_f / NOTCH, 0.0, at_ns, batch),
+            _ => {}
         }
-        batch.uncertain |= self.dropping;
     }
 
-    fn key(&mut self, code: u16, value: i32, at_ns: u64, batch: &mut Batch) {
+    fn key(&self, code: u16, value: i32, at_ns: u64, batch: &mut Batch) {
         let motion = match value {
             0 => Motion::Release,
             1 => Motion::Press,
             _ => Motion::Repeat,
         };
-        if motion != Motion::Repeat && self.watched.has(code) {
-            self.down.set(code, motion == Motion::Press);
-        }
-        match (code, motion) {
-            (BTN_LEFT | BTN_RIGHT | BTN_MIDDLE, Motion::Press | Motion::Release) => {
-                let button = match button(code) {
-                    Some(Button::Left) if self.mouse.left_handed => Some(Button::Right),
-                    Some(Button::Right) if self.mouse.left_handed => Some(Button::Left),
-                    button => button,
-                };
-                if let Some(button) = button.filter(|_| !self.mouse.off) {
-                    batch.push(Input::Button {
-                        button,
-                        pressed: motion == Motion::Press,
-                        at_ns,
-                    });
-                }
+        if (BTN_MISC..KEY_OK).contains(&code) {
+            if motion != Motion::Repeat {
+                self.button(code, motion == Motion::Press, at_ns, batch);
             }
-            (BTN_MISC..KEY_OK, _) => {}
-            _ => batch.push(self.key_input(code, motion, at_ns)),
+            return;
+        }
+        if motion != Motion::Release && is_typing(code) {
+            batch.typed_ns = batch.typed_ns.max(Some(at_ns));
+        }
+        if self.scope.keys != KeyDisplay::Off || code == self.scope.draw_key.0 {
+            batch.push(Input::Key(KeyInput {
+                device: self.id,
+                code,
+                motion,
+                at_ns,
+            }));
+        } else if motion == Motion::Press {
+            batch.push(Input::AnotherKey { at_ns });
         }
     }
 
-    fn key_input(&self, code: u16, motion: Motion, at_ns: u64) -> Input {
-        Input::Key(KeyInput {
-            device: self.id,
-            code,
-            motion,
-            at_ns,
-        })
-    }
-
-    fn wheel(&self, dx: f64, dy: f64, at_ns: u64, batch: &mut Batch) {
-        let sign = if self.mouse.natural_scroll { -1.0 } else { 1.0 };
-        if (dx != 0.0 || dy != 0.0) && !self.mouse.off {
-            batch.push(Input::Wheel {
-                dx: dx * sign,
-                dy: dy * sign,
+    fn button(&self, code: u16, pressed: bool, at_ns: u64, batch: &mut Batch) {
+        let mouse = self.scope.mouse;
+        let button = match button(code) {
+            Some(Button::Left) if mouse.left_handed => Some(Button::Right),
+            Some(Button::Right) if mouse.left_handed => Some(Button::Left),
+            button => button,
+        };
+        if let Some(button) = button.filter(|_| !mouse.off) {
+            batch.push(Input::Button {
+                button,
+                pressed,
                 at_ns,
             });
         }
     }
 
-    /// Lets go of what came up unseen, then reports what went down unseen as
-    /// already down: which came first is not known.
-    fn resync(&mut self, now: Bits, at_ns: u64, batch: &mut Batch) {
-        let now = now.and(&self.watched);
-        let before = self.down;
-        for code in before.codes().filter(|&code| !now.has(code)) {
-            self.key(code, 0, at_ns, batch);
-        }
-        for code in now.codes().filter(|&code| !before.has(code)) {
-            self.down.set(code, true);
-            if !(BTN_MISC..KEY_OK).contains(&code) {
-                batch.push(self.key_input(code, Motion::AlreadyDown, at_ns));
-            }
+    fn wheel(&self, dx: f64, dy: f64, at_ns: u64, batch: &mut Batch) {
+        let mouse = self.scope.mouse;
+        let sign = if mouse.natural_scroll { -1.0 } else { 1.0 };
+        if (dx != 0.0 || dy != 0.0) && !mouse.off {
+            batch.push(Input::Wheel {
+                dx: dx * sign,
+                dy: dy * sign,
+                at_ns,
+            });
         }
     }
 }
@@ -321,8 +269,6 @@ pub(super) fn button(code: u16) -> Option<Button> {
 struct Device {
     file: File,
     decoder: Decoder,
-    /// The kernel stamps events with the monotonic clock.
-    monotonic: bool,
     kinds: Kinds,
 }
 
@@ -363,7 +309,7 @@ enum Opened {
 }
 
 impl Device {
-    fn open(path: &Path, id: u32, watched: Bits, scope: Scope, batch: &mut Batch) -> Opened {
+    fn open(path: &Path, id: u32, scope: Scope, batch: &mut Batch) -> Opened {
         let file = match open_node(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
@@ -380,22 +326,12 @@ impl Device {
         }
         let clock = libc::CLOCK_MONOTONIC;
         // SAFETY: EVIOCSCLOCKID reads one int through a valid pointer.
-        let monotonic = unsafe { libc::ioctl(fd, EVIOCSCLOCKID, &raw const clock) } == 0;
-        let mut device = Self {
-            file,
-            decoder: Decoder {
-                id,
-                watched,
-                fine_wheel: (moves(fd, REL_HWHEEL_HI_RES), moves(fd, REL_WHEEL_HI_RES)),
-                mouse: scope.mouse,
-                ..Decoder::default()
-            },
-            monotonic,
-            kinds,
-        };
-        if kinds.keyboard {
-            let mut lights = [0_u64; 1];
-            let mut has_lights = [0_u64; 1];
+        if unsafe { libc::ioctl(fd, EVIOCSCLOCKID, &raw const clock) } != 0 {
+            // Without the right times nothing it says can be placed.
+            return Opened::Other;
+        }
+        if kinds.keyboard && scope.keys == KeyDisplay::All {
+            let (mut has_lights, mut lights) = ([0_u64; 1], [0_u64; 1]);
             read_bits(fd, event_bits(EV_LED), &mut has_lights);
             if has_lights[0] >> LED_CAPSL & 1 == 1 && read_bits(fd, EVIOCGLED_NR, &mut lights) {
                 batch.push(Input::Locks {
@@ -404,12 +340,19 @@ impl Device {
                 });
             }
         }
-        let held = held_keys(fd, &watched).unwrap_or_default();
-        device.decoder.resync(held, monotonic_ns(), batch);
-        Opened::Device(Box::new(device))
+        Opened::Device(Box::new(Self {
+            decoder: Decoder {
+                id,
+                fine_wheel: (moves(fd, REL_HWHEEL_HI_RES), moves(fd, REL_WHEEL_HI_RES)),
+                dropping: false,
+                scope,
+            },
+            file,
+            kinds,
+        }))
     }
 
-    /// False once the device is gone.
+    /// Reads everything there is. False once the device is gone.
     fn read(&mut self, batch: &mut Batch) -> bool {
         const SIZE: usize = size_of::<libc::input_event>();
         let mut buffer = [0_u8; SIZE * 64];
@@ -420,26 +363,18 @@ impl Device {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => break error.kind() == io::ErrorKind::WouldBlock,
             };
-            let monotonic = self.monotonic;
-            let events = buffer[..length].as_chunks::<SIZE>().0.iter().map(|bytes| {
+            for bytes in buffer[..length].as_chunks::<SIZE>().0 {
                 // SAFETY: `bytes` holds one whole input_event, a plain C
                 // struct for which every bit pattern is valid.
                 let raw = unsafe { bytes.as_ptr().cast::<libc::input_event>().read_unaligned() };
-                RawInput {
+                let event = RawInput {
                     kind: raw.type_,
                     code: raw.code,
                     value: raw.value,
-                    at_ns: if monotonic {
-                        raw.time.tv_sec as u64 * 1_000_000_000 + raw.time.tv_usec as u64 * 1_000
-                    } else {
-                        monotonic_ns()
-                    },
-                }
-            });
-            let fd = self.file.as_raw_fd();
-            let watched = self.decoder.watched;
-            self.decoder
-                .decode(events, || held_keys(fd, &watched), batch);
+                    at_ns: raw.time.tv_sec as u64 * 1_000_000_000 + raw.time.tv_usec as u64 * 1_000,
+                };
+                self.decoder.decode(event, batch);
+            }
         };
         // The keys just read must not stay on the stack.
         buffer.fill(0);
@@ -464,17 +399,16 @@ pub(super) struct Devices {
     notices: Option<File>,
     open: HashMap<PathBuf, Device>,
     opened: u32,
-    watched: Bits,
     denied: bool,
 }
 
 impl Devices {
-    /// `keys` are the ones to follow while they are down, besides buttons.
     /// Without `settings` libinput stays out of it.
     pub(super) fn open(
         directory: &Path,
         settings: Option<InputSettings>,
-        keys: impl Iterator<Item = u16>,
+        keys: KeyDisplay,
+        draw_key: DrawKey,
         batch: &mut Batch,
     ) -> Self {
         let mouse = settings.as_ref().map(|settings| MouseSettings {
@@ -492,6 +426,8 @@ impl Devices {
         let mut devices = Self {
             directory: directory.to_owned(),
             scope: Scope {
+                keys,
+                draw_key,
                 all_pointers: pointers.is_none(),
                 mouse: mouse.unwrap_or_default(),
             },
@@ -500,7 +436,6 @@ impl Devices {
             notices: watch(directory).ok(),
             open: HashMap::new(),
             opened: 0,
-            watched: watched(keys),
             denied: false,
         };
         let names: Vec<PathBuf> = std::fs::read_dir(directory)
@@ -513,24 +448,6 @@ impl Devices {
             devices.add(path, batch);
         }
         devices
-    }
-
-    /// Follows these keys from now on; true when they are others than before,
-    /// as after a change of layout.
-    pub(super) fn follow(&mut self, keys: impl Iterator<Item = u16>, batch: &mut Batch) -> bool {
-        let watched = watched(keys);
-        if watched == self.watched {
-            return false;
-        }
-        self.watched = watched;
-        batch.uncertain = true;
-        for device in self.open.values_mut() {
-            device.decoder.watched = watched;
-            device.decoder.down = device.decoder.down.and(&watched);
-            let held = held_keys(device.file.as_raw_fd(), &watched).unwrap_or_default();
-            device.decoder.resync(held, monotonic_ns(), batch);
-        }
-        true
     }
 
     /// Follows niri's `toggle-touchpad`.
@@ -576,7 +493,7 @@ impl Devices {
             return;
         }
         self.opened += 1;
-        match Device::open(&path, self.opened, self.watched, self.scope, batch) {
+        match Device::open(&path, self.opened, self.scope, batch) {
             Opened::Device(device) => {
                 self.open.insert(path, *device);
             }
@@ -586,32 +503,26 @@ impl Devices {
     }
 
     /// Waits for input, `stop` or `timeout`, then collects what is there.
-    /// False once `stop` is readable.
-    ///
-    /// It goes back until a look at every device finds nothing. An event that
-    /// happened before one already collected was queued before it too, so by
-    /// then none is missing, and the batch can be put in order.
+    /// `None` once `stop` is readable, or else a time up to which nothing is
+    /// missing: the start of a look at every device that did not wait.
     pub(super) fn wait(
         &mut self,
         stop: RawFd,
         timeout: Option<Duration>,
         batch: &mut Batch,
-    ) -> bool {
-        let mut timeout_ms = timeout.map_or(-1, |timeout| {
+    ) -> Option<u64> {
+        let timeout_ms = timeout.map_or(-1, |timeout| {
             timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
         });
-        for _ in 0..ROUNDS {
-            match self.collect(stop, timeout_ms, batch) {
-                Look::Found => timeout_ms = 0,
-                Look::Nothing => return true,
-                Look::Stopped => return false,
-            }
+        if !self.collect(stop, timeout_ms, batch) {
+            return None;
         }
-        batch.uncertain = true;
-        true
+        let looked_ns = monotonic_ns();
+        self.collect(stop, 0, batch).then_some(looked_ns)
     }
 
-    fn collect(&mut self, stop: RawFd, timeout_ms: i32, batch: &mut Batch) -> Look {
+    /// False to stop.
+    fn collect(&mut self, stop: RawFd, timeout_ms: i32, batch: &mut Batch) -> bool {
         let paths: Vec<PathBuf> = self.open.keys().cloned().collect();
         let notices = self.notices.as_ref().map_or(-1, AsRawFd::as_raw_fd);
         let pointers = self.pointers.as_ref().map_or(-1, Pointers::raw_fd);
@@ -633,24 +544,21 @@ impl Devices {
             )
         };
         if ready < 0 {
-            return match io::Error::last_os_error().kind() {
-                io::ErrorKind::Interrupted => Look::Found,
-                _ => Look::Stopped,
-            };
+            return io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
         }
         if polled[0].revents != 0 {
-            return Look::Stopped;
+            return false;
         }
         for (path, polled) in paths.iter().zip(&polled[3..]) {
             if polled.revents != 0
                 && let Some(device) = self.open.get_mut(path)
                 && !device.read(batch)
-                && let Some(mut device) = self.open.remove(path)
+                && let Some(device) = self.open.remove(path)
             {
-                batch.uncertain = true;
-                device
-                    .decoder
-                    .resync(Bits::default(), monotonic_ns(), batch);
+                batch.push(Input::Lost {
+                    device: device.decoder.id,
+                    at_ns: monotonic_ns(),
+                });
             }
         }
         if polled[1].revents != 0 {
@@ -671,11 +579,7 @@ impl Devices {
             tracing::warn!("libinput stopped, and clicks with it: {error}");
             self.pointers = None;
         }
-        if ready == 0 {
-            Look::Nothing
-        } else {
-            Look::Found
-        }
+        true
     }
 
     fn appeared(&mut self) -> Vec<PathBuf> {
@@ -702,20 +606,6 @@ impl Devices {
     }
 }
 
-enum Look {
-    Found,
-    Nothing,
-    Stopped,
-}
-
-fn watched(keys: impl Iterator<Item = u16>) -> Bits {
-    let mut watched = Bits::default();
-    for code in keys.chain([BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]) {
-        watched.set(code, true);
-    }
-    watched
-}
-
 /// udev sets the group just after the node appears, so attribute changes count
 /// as well.
 fn watch(directory: &Path) -> io::Result<File> {
@@ -738,7 +628,6 @@ fn watch(directory: &Path) -> io::Result<File> {
 const EV_LED: u16 = 0x11;
 /// `_IOW('E', 0xa0, int)`.
 const EVIOCSCLOCKID: libc::c_ulong = 0x4004_45a0;
-const EVIOCGKEY_NR: u16 = 0x18;
 const EVIOCGLED_NR: u16 = 0x19;
 
 fn event_bits(kind: u16) -> u16 {
@@ -753,22 +642,9 @@ fn read_bits(fd: RawFd, nr: u16, words: &mut [u64]) -> bool {
     unsafe { libc::ioctl(fd, request, words.as_mut_ptr()) >= 0 }
 }
 
-/// Which of `watched` are down. The kernel tells of every key; the others are
-/// wiped here.
-fn held_keys(fd: RawFd, watched: &Bits) -> Option<Bits> {
-    let mut all = Bits::default();
-    let held = read_bits(fd, EVIOCGKEY_NR, &mut all.0).then(|| all.and(watched));
-    all.0.fill(0);
-    std::hint::black_box(&all);
-    held
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::keys::tests::confirmed;
-    use super::super::keys::{DrawKey, KeyTracker, Showing, Shown};
     use super::*;
-    use crate::capture::protocol::KeyDisplay;
 
     const CTRL: u16 = 29;
     const A: u16 = 30;
@@ -778,24 +654,21 @@ mod tests {
             kind,
             code,
             value,
-            at_ns: 5,
+            at_ns: 5_000,
         }
     }
 
-    fn keys(codes: &[u16]) -> Bits {
-        watched(codes.iter().copied())
-    }
-
-    fn decoder() -> Decoder {
+    fn shortcuts() -> Decoder {
         Decoder {
-            watched: keys(&[CTRL]),
+            scope: Scope {
+                keys: KeyDisplay::Shortcuts,
+                ..Scope::default()
+            },
             ..Decoder::default()
         }
     }
 
-    fn run(decoder: &mut Decoder, events: &[RawInput], held: Bits) -> Vec<String> {
-        let mut batch = Batch::default();
-        decoder.decode(events.iter().copied(), || Some(held), &mut batch);
+    fn told(batch: &mut Batch) -> Vec<String> {
         let mut out = Vec::new();
         batch.take(|input| {
             out.push(match input {
@@ -804,19 +677,28 @@ mod tests {
                         Motion::Press => "down",
                         Motion::Repeat => "repeat",
                         Motion::Release => "up",
-                        Motion::AlreadyDown => "already",
                     };
                     format!("{motion} {code}")
                 }
+                Input::AnotherKey { .. } => "another key".into(),
                 Input::Button {
                     button, pressed, ..
                 } => format!("{button:?} {pressed}"),
                 // Adding zero turns -0 into 0.
                 Input::Wheel { dx, dy, .. } => format!("wheel {} {}", dx + 0.0, dy + 0.0),
+                Input::Lost { .. } => "lost".into(),
                 Input::Locks { .. } => "locks".into(),
             });
         });
         out
+    }
+
+    fn run(mut decoder: Decoder, events: &[RawInput]) -> Vec<String> {
+        let mut batch = Batch::default();
+        for &event in events {
+            decoder.decode(event, &mut batch);
+        }
+        told(&mut batch)
     }
 
     #[test]
@@ -831,16 +713,37 @@ mod tests {
             raw(EV_REL, REL_WHEEL, -1),
             raw(EV_REL, REL_HWHEEL, 1),
         ];
+        let expected = [
+            "down 30",
+            "repeat 30",
+            "up 30",
+            "Right true",
+            "wheel 0 1",
+            "wheel 1 0",
+        ];
+        assert_eq!(run(shortcuts(), &events), expected);
+    }
+
+    #[test]
+    fn with_keys_off_only_the_draw_key_gets_past_the_decoder() {
+        let events = [
+            raw(EV_KEY, A, 1),
+            raw(EV_KEY, A, 2),
+            raw(EV_KEY, A, 0),
+            raw(EV_KEY, CTRL, 1),
+            raw(EV_KEY, DrawKey::default().0, 1),
+            raw(EV_KEY, BTN_LEFT, 1),
+        ];
+        let off = Decoder {
+            scope: Scope {
+                keys: KeyDisplay::Off,
+                ..Scope::default()
+            },
+            ..Decoder::default()
+        };
         assert_eq!(
-            run(&mut decoder(), &events, Bits::default()),
-            [
-                "down 30",
-                "repeat 30",
-                "up 30",
-                "Right true",
-                "wheel 0 1",
-                "wheel 1 0"
-            ]
+            run(off, &events),
+            ["another key", "another key", "down 97", "Left true"]
         );
     }
 
@@ -848,8 +751,9 @@ mod tests {
     fn a_mouse_that_can_type_still_follows_niris_mouse_settings() {
         let events = [raw(EV_KEY, BTN_RIGHT, 1), raw(EV_REL, REL_WHEEL, -1)];
         let run_with = |mouse| {
-            let mut decoder = Decoder { mouse, ..decoder() };
-            run(&mut decoder, &events, Bits::default())
+            let mut decoder = shortcuts();
+            decoder.scope.mouse = mouse;
+            run(decoder, &events)
         };
         let swapped = MouseSettings {
             left_handed: true,
@@ -866,194 +770,63 @@ mod tests {
 
     #[test]
     fn a_fine_wheel_is_not_counted_twice() {
-        let mut decoder = Decoder {
+        let decoder = Decoder {
             fine_wheel: (false, true),
-            ..decoder()
+            ..shortcuts()
         };
         let events = [
             raw(EV_REL, REL_WHEEL_HI_RES, 60),
             raw(EV_REL, REL_WHEEL_HI_RES, 60),
             raw(EV_REL, REL_WHEEL, 1),
         ];
-        assert_eq!(
-            run(&mut decoder, &events, Bits::default()),
-            ["wheel 0 -0.5", "wheel 0 -0.5"]
-        );
+        assert_eq!(run(decoder, &events), ["wheel 0 -0.5", "wheel 0 -0.5"]);
     }
 
     #[test]
-    fn lost_events_let_go_of_ctrl_and_never_replay_typing() {
-        let mut decoder = decoder();
-        run(&mut decoder, &[raw(EV_KEY, CTRL, 1)], Bits::default());
+    fn lost_events_are_reported_and_the_broken_packet_skipped() {
         let events = [
             raw(EV_SYN, SYN_DROPPED, 0),
-            raw(EV_KEY, 31, 1),
+            raw(EV_KEY, A, 1),
             raw(EV_SYN, SYN_REPORT, 0),
-            raw(EV_KEY, A, 0),
+            raw(EV_KEY, CTRL, 1),
         ];
-        assert_eq!(run(&mut decoder, &events, keys(&[A])), ["up 29"]);
+        let mut told = run(shortcuts(), &events);
+        told.sort();
+        assert_eq!(told, ["down 29", "lost"]);
     }
 
-    const C: u16 = 46;
-    const ENTER: u16 = 28;
-
-    /// The chords `Shortcuts` shows for a batch.
-    fn chords(tracker: &mut KeyTracker, batch: &mut Batch) -> Vec<String> {
-        let showing = Showing {
-            mode: KeyDisplay::Shortcuts,
-            draw_key: DrawKey::default(),
-            certain: batch.is_certain(),
-        };
-        let mut seen = Vec::new();
-        batch.take(|input| {
-            if let Input::Key(input) = input
-                && let Some((Shown::Chord(label), _)) = tracker.key(input, showing)
-            {
-                seen.push(label);
-            }
-        });
-        seen
-    }
-
-    /// A device whose events come down a pipe.
-    fn piped(events: &[RawInput]) -> (Device, File) {
-        use std::io::Write;
+    #[test]
+    fn a_device_that_goes_away_is_lost() {
         let mut ends = [0; 2];
         // SAFETY: `ends` holds two descriptors, owned from here on.
-        let (read, mut write) = unsafe {
+        let (file, writer) = unsafe {
             assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK), 0);
             (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1]))
         };
-        for event in events {
-            let raw = libc::input_event {
-                time: libc::timeval {
-                    tv_sec: 0,
-                    tv_usec: (event.at_ns / 1_000) as i64,
-                },
-                type_: event.kind,
-                code: event.code,
-                value: event.value,
-            };
-            // SAFETY: input_event is plain data without padding.
-            let bytes = unsafe {
-                std::slice::from_raw_parts((&raw const raw).cast::<u8>(), size_of_val(&raw))
-            };
-            write.write_all(bytes).unwrap();
-        }
-        let device = Device {
-            file: read,
-            decoder: decoder(),
-            monotonic: true,
-            kinds: Kinds::default(),
-        };
-        (device, write)
-    }
-
-    fn at(code: u16, value: i32, us: u64) -> RawInput {
-        RawInput {
-            kind: EV_KEY,
-            code,
-            value,
-            at_ns: us * 1_000,
-        }
-    }
-
-    fn plugged(keyboards: Vec<Device>) -> Devices {
-        let mut devices = Devices {
-            directory: PathBuf::new(),
-            scope: Scope::default(),
-            pointers: None,
-            notices: None,
-            open: HashMap::new(),
-            opened: 0,
-            watched: keys(&[CTRL]),
-            denied: false,
-        };
-        for mut keyboard in keyboards {
-            devices.opened += 1;
-            keyboard.decoder.id = devices.opened;
-            let name = format!("keyboard {}", devices.opened);
-            devices.open.insert(name.into(), keyboard);
-        }
-        devices
-    }
-
-    #[test]
-    fn a_press_from_before_a_resync_is_not_counted_twice() {
-        let mut tracker = confirmed("us", "");
-        let mut decoder = decoder();
+        let directory = tempfile::tempdir().unwrap();
         let mut batch = Batch::default();
-        let stale = [
-            raw(EV_SYN, SYN_DROPPED, 0),
-            raw(EV_SYN, SYN_REPORT, 0),
-            raw(EV_KEY, CTRL, 1),
-            raw(EV_SYN, SYN_REPORT, 0),
-        ];
-        decoder.decode(stale.into_iter(), || Some(keys(&[CTRL])), &mut batch);
-        assert!(chords(&mut tracker, &mut batch).is_empty());
-        let later = [raw(EV_KEY, C, 1), raw(EV_KEY, C, 0), raw(EV_KEY, CTRL, 0)];
-        decoder.decode(later.into_iter(), || None, &mut batch);
-        assert_eq!(chords(&mut tracker, &mut batch), ["Ctrl+C"]);
-        decoder.decode([raw(EV_KEY, C, 1)].into_iter(), || None, &mut batch);
-        assert!(chords(&mut tracker, &mut batch).is_empty());
-    }
-
-    #[test]
-    fn two_keyboards_are_read_in_the_order_of_their_events() {
-        for _ in 0..20 {
-            let (first, _first) = piped(&[at(CTRL, 1, 10), at(CTRL, 0, 20)]);
-            let (second, _second) = piped(&[at(C, 1, 30)]);
-            let mut devices = plugged(vec![first, second]);
-            let mut batch = Batch::default();
-            assert!(devices.wait(-1, Some(Duration::ZERO), &mut batch));
-            assert!(batch.is_certain());
-            assert!(chords(&mut confirmed("us", ""), &mut batch).is_empty());
-        }
-    }
-
-    #[test]
-    fn a_chord_across_two_keyboards_shows() {
-        let (first, _first) = piped(&[at(CTRL, 1, 10)]);
-        let (second, _second) = piped(&[at(C, 1, 30)]);
-        let mut batch = Batch::default();
-        plugged(vec![first, second]).wait(-1, Some(Duration::ZERO), &mut batch);
-        assert_eq!(chords(&mut confirmed("us", ""), &mut batch), ["Ctrl+C"]);
-    }
-
-    /// Its Ctrl may have come up before or after the other keyboard's `c`.
-    #[test]
-    fn chords_are_not_guessed_while_a_keyboard_is_lost_or_catching_up() {
-        let lost = [raw(EV_SYN, SYN_DROPPED, 0)];
-        for unplugged in [false, true] {
-            let mut tracker = confirmed("us", "");
-            let mut batch = Batch::default();
-            let (first, kept) = piped(&[at(CTRL, 1, 10)]);
-            let mut devices = plugged(vec![first]);
-            devices.wait(-1, Some(Duration::ZERO), &mut batch);
-            assert!(chords(&mut tracker, &mut batch).is_empty());
-            let (second, _second) = piped(&[at(C, 1, 30), at(ENTER, 1, 40)]);
-            devices.open.insert("second".into(), second);
-            if unplugged {
-                drop(kept);
-            } else {
-                let first = devices.open.get_mut(Path::new("keyboard 1")).unwrap();
-                first.decoder.decode(lost.into_iter(), || None, &mut batch);
-            }
-            devices.wait(-1, Some(Duration::ZERO), &mut batch);
-            assert_eq!(chords(&mut tracker, &mut batch), ["Ctrl+Enter"]);
-        }
-    }
-
-    #[test]
-    fn a_hidden_key_is_not_remembered_as_down() {
-        let mut decoder = decoder();
-        run(
-            &mut decoder,
-            &[raw(EV_KEY, A, 1), raw(EV_KEY, CTRL, 1)],
-            Bits::default(),
+        let mut devices = open(directory.path(), &mut batch);
+        devices.open.insert(
+            "event7".into(),
+            Device {
+                file,
+                decoder: shortcuts(),
+                kinds: Kinds::default(),
+            },
         );
-        assert!(!decoder.down.has(A));
-        assert!(decoder.down.has(CTRL));
+        let before = monotonic_ns();
+        let looked = devices.wait(-1, Some(Duration::ZERO), &mut batch);
+        assert!(looked.is_some_and(|looked| looked >= before));
+        assert!(told(&mut batch).is_empty());
+        drop(writer);
+        devices.wait(-1, Some(Duration::from_secs(5)), &mut batch);
+        assert_eq!(told(&mut batch), ["lost"]);
+        assert!(devices.open.is_empty());
+    }
+
+    fn open(directory: &Path, batch: &mut Batch) -> Devices {
+        let draw_key = DrawKey::default();
+        Devices::open(directory, None, KeyDisplay::Shortcuts, draw_key, batch)
     }
 
     #[test]
@@ -1061,12 +834,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("event0"), b"not a device").unwrap();
         let mut batch = Batch::default();
-        let mut devices = Devices::open(directory.path(), None, std::iter::empty(), &mut batch);
+        let mut devices = open(directory.path(), &mut batch);
         assert!(devices.warning().unwrap().contains("no clicks"));
         std::fs::write(directory.path().join("event1"), b"").unwrap();
-        assert!(devices.wait(-1, Some(Duration::from_secs(5)), &mut batch));
-        assert!(devices.open.is_empty());
-        assert!(batch.inputs.is_empty());
+        let looked = devices.wait(-1, Some(Duration::from_secs(5)), &mut batch);
+        assert!(looked.is_some() && devices.open.is_empty());
+        assert!(told(&mut batch).is_empty());
     }
 
     #[test]
@@ -1079,12 +852,7 @@ mod tests {
         if File::open(&node).is_ok() {
             return;
         }
-        let devices = Devices::open(
-            directory.path(),
-            None,
-            std::iter::empty(),
-            &mut Batch::default(),
-        );
+        let devices = open(directory.path(), &mut Batch::default());
         assert!(devices.warning().unwrap().contains("\"input\" group"));
     }
 }

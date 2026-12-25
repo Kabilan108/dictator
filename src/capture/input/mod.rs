@@ -7,12 +7,14 @@ mod collector;
 mod cursor;
 mod devices;
 mod display;
+mod keymap;
 mod keys;
 mod live;
 mod niri;
 mod pointer;
 mod pointers;
 mod settings;
+mod socket;
 mod space;
 
 pub use collector::{Collected, Collector, Options};

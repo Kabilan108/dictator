@@ -116,7 +116,9 @@ impl Keymap {
                 self.active(&state, key)
             });
         let first = readings.next()??;
-        readings.all(|reading| reading == Some(first)).then_some(first)
+        readings
+            .all(|reading| reading == Some(first))
+            .then_some(first)
     }
 
     pub(super) fn active(&self, state: &xkb::State, key: Keycode) -> Option<Mods> {
