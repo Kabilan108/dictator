@@ -401,6 +401,7 @@ fn no_order_of_events_makes_actions_lie() {
             assert_eq!(state.actions, machine.actions());
             assert_eq!(state.result.is_some(), state.phase == Phase::Done);
             assert_eq!(state.error.is_some(), state.phase == Phase::Error);
+            assert!(!machine.clock().is_some_and(CaptureClock::is_paused) || !state.drawing);
             assert_eq!(state.progress.is_some(), state.phase == Phase::Processing);
             assert!(!state.drawing || state.phase == Phase::Recording);
             assert!(!machine.away() || state.phase != Phase::Recording);

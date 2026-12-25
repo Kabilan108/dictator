@@ -31,6 +31,7 @@ type PickReply = Reply<Result<Option<Picked>, String>>;
 
 /// A pick the user has not finished.
 struct Picking {
+    id: u64,
     choice: oneshot::Receiver<Choice>,
     reply: PickReply,
     /// Every output's name and rectangle when the picker opened.
@@ -80,12 +81,17 @@ pub fn serve(options: Options) -> Result<()> {
     let bridged = bridge
         .join()
         .map_err(|_| anyhow!("the bridge to the overlay failed"));
-    ended.and(bridged)?;
+    let ended = ended.and(bridged);
+    if let Err(error) = &ended {
+        eprintln!("{error:#}");
+    }
     // Rune may still be building pipelines on its threads, and the graphics
     // driver crashes when its exit handlers run under them. Everything worth
     // keeping is on disk by now.
+    // A failure makes systemd start the service again, which recovers what this
+    // one could not finish.
     // SAFETY: ends the process at once; nothing after it runs.
-    unsafe { libc::_exit(0) }
+    unsafe { libc::_exit(ended.is_err().into()) }
 }
 
 struct QuitOnDrop(AppHandle<()>);
@@ -169,10 +175,12 @@ impl Bridge {
 
     fn request(&mut self, request: UiRequest) {
         match request {
-            UiRequest::Pick { request, reply } => self.pick(&request, reply),
-            UiRequest::StopPicking => {
-                self.picking = None;
-                self.picker.cancel();
+            UiRequest::Pick { id, request, reply } => self.pick(id, &request, reply),
+            UiRequest::StopPicking { id } => {
+                // It may have been answered, and another one opened since.
+                if self.picking.take_if(|picking| picking.id == id).is_some() {
+                    self.picker.cancel();
+                }
             }
             UiRequest::Show {
                 setup,
@@ -210,7 +218,7 @@ impl Bridge {
         }
     }
 
-    fn pick(&mut self, request: &PickRequest, reply: PickReply) {
+    fn pick(&mut self, id: u64, request: &PickRequest, reply: PickReply) {
         let desktop = match Desktop::read() {
             Ok(desktop) => desktop,
             Err(error) => {
@@ -241,6 +249,7 @@ impl Bridge {
             focused_output,
         });
         self.picking = Some(Picking {
+            id,
             choice,
             reply,
             outputs: desktop

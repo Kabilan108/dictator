@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ use crate::utils::create_private_dir;
 const JOURNAL: &str = "journal.json";
 const ABANDONED: &str = "abandoned.json";
 const NARRATION: &str = "narration.wav";
+const UNREADABLE_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +70,45 @@ pub struct Journal {
     /// The movie to delete, once `reached` is `Discarded`.
     #[serde(default)]
     pub discarded: Option<FileId>,
+    /// The bundle's folder, from before anything was put in it.
+    #[serde(default)]
+    pub bundle: Option<PathBuf>,
+    /// The device the movie's folder is on, to tell a drive that is away from
+    /// a movie that is gone.
+    #[serde(default)]
+    pub device: Option<u64>,
+}
+
+/// What is left of a recording's movie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Content {
+    Some,
+    /// Empty, or deleted from a folder that is there.
+    None,
+    /// The drive it is on is not mounted, or cannot be read.
+    Unreachable,
+}
+
+impl Journal {
+    pub fn content(&self) -> Content {
+        match fs::metadata(&self.spec.movie) {
+            Ok(file) if file.len() > 0 => Content::Some,
+            Ok(_) => Content::None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let folder = device_of(&self.spec.movie);
+                if folder.is_some() && (self.device.is_none() || folder == self.device) {
+                    Content::None
+                } else {
+                    Content::Unreachable
+                }
+            }
+            Err(_) => Content::Unreachable,
+        }
+    }
+}
+
+fn device_of(movie: &Path) -> Option<u64> {
+    Some(fs::metadata(movie.parent()?).ok()?.dev())
 }
 
 pub struct Entry {
@@ -76,14 +117,24 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Survives this process, whatever ends it. It does not wait for the disk,
+    /// which can take many seconds on a busy machine, and the engine has to
+    /// hear of a lock meanwhile; see [`Entry::sync`].
     pub fn save(&self) -> Result<()> {
         let temporary = self.folder.join(format!(".{JOURNAL}.tmp"));
         let mut file = private_file(&temporary)?;
         serde_json::to_writer(&mut file, &self.journal)
             .context("failed to encode the recording's journal")?;
         file.flush()
-            .and_then(|()| file.get_ref().sync_all())
             .and_then(|()| fs::rename(&temporary, self.folder.join(JOURNAL)))
+            .with_context(|| format!("failed to write {}", self.folder.display()))
+    }
+
+    /// Makes the last save survive a power cut as well. Not for the engine's
+    /// thread.
+    pub fn sync(&self) -> Result<()> {
+        File::open(self.folder.join(JOURNAL))
+            .and_then(|file| file.sync_all())
             .and_then(|()| File::open(&self.folder)?.sync_all())
             .with_context(|| format!("failed to write {}", self.folder.display()))
     }
@@ -111,6 +162,9 @@ impl Entry {
 
     /// Finishes a cancel that a crash interrupted.
     pub fn finish_discard(self) {
+        if self.journal.content() == Content::Unreachable {
+            return;
+        }
         let movie = &self.journal.spec.movie;
         if self.journal.discarded.is_some()
             && FileId::of(movie) == self.journal.discarded
@@ -128,11 +182,26 @@ impl Entry {
         }
     }
 
-    /// Stops trying to recover this one, keeping what there is.
-    pub fn abandon(self) {
-        let from = self.folder.join(JOURNAL);
-        if let Err(error) = fs::rename(&from, self.folder.join(ABANDONED)) {
-            warn!(%error, path = %from.display(), "failed to set a journal aside");
+    /// Stops trying to recover this one. The journal stays to say where the
+    /// movie is, without the keys and the voice, which nobody will use.
+    pub fn abandon(mut self) {
+        self.journal.collected = None;
+        let stripped = self.save().and_then(|()| {
+            Ok(fs::rename(
+                self.folder.join(JOURNAL),
+                self.folder.join(ABANDONED),
+            )?)
+        });
+        if let Err(error) = stripped {
+            warn!(error = %format!("{error:#}"), folder = %self.folder.display(), "removing a journal that could not be set aside");
+            self.remove();
+            return;
+        }
+        match fs::remove_file(self.folder.join(NARRATION)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                warn!(%error, folder = %self.folder.display(), "failed to delete a narration");
+            }
+            _ => {}
         }
     }
 }
@@ -156,6 +225,7 @@ impl Journals {
         create_private_dir(&self.root)
             .and_then(|()| create_private_dir(&folder))
             .with_context(|| format!("failed to create {}", folder.display()))?;
+        let device = device_of(&spec.movie);
         let entry = Entry {
             folder,
             journal: Journal {
@@ -168,6 +238,8 @@ impl Journals {
                 strokes: Vec::new(),
                 collected: None,
                 discarded: None,
+                bundle: None,
+                device,
             },
         };
         entry.save()?;
@@ -183,12 +255,29 @@ impl Journals {
         let mut found: Vec<Entry> = folders
             .filter_map(|folder| {
                 let folder = folder.ok()?.path();
-                let journal = read(&folder.join(JOURNAL))?;
+                let Some(journal) = read(&folder.join(JOURNAL)) else {
+                    forget_unreadable(&folder);
+                    return None;
+                };
                 Some(Entry { folder, journal })
             })
             .collect();
         found.sort_by_key(|entry| entry.journal.spec.created_at_ms);
         found
+    }
+}
+
+/// A journal from another version may still be read after going back to it,
+/// but what it holds is not kept for ever.
+fn forget_unreadable(folder: &Path) {
+    let age = fs::metadata(folder.join(JOURNAL))
+        .and_then(|file| file.modified())
+        .ok()
+        .and_then(|written| written.elapsed().ok());
+    if age.is_some_and(|age| age > UNREADABLE_KEPT)
+        && let Err(error) = fs::remove_dir_all(folder)
+    {
+        warn!(%error, folder = %folder.display(), "failed to delete an old journal");
     }
 }
 
@@ -211,4 +300,27 @@ fn private_file(path: &Path) -> Result<std::io::BufWriter<File>> {
         .open(path)
         .map(std::io::BufWriter::new)
         .with_context(|| format!("failed to create {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::*;
+
+    #[test]
+    fn an_unreadable_journal_is_kept_for_a_week() {
+        let root = tempfile::tempdir().unwrap();
+        let journals = Journals::new(root.path().to_path_buf());
+        for (name, days) in [("new", 1), ("old", 8)] {
+            let folder = root.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            let file = File::create(folder.join(JOURNAL)).unwrap();
+            let written = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+            file.set_modified(written).unwrap();
+        }
+        assert!(journals.unfinished().is_empty());
+        assert!(root.path().join("new").exists());
+        assert!(!root.path().join("old").exists());
+    }
 }

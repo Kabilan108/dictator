@@ -6,6 +6,7 @@
 //! poll handles [`UiInbox::next`] until it is `None`. `docs/capture-service.md`
 //! says what each request needs.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -38,11 +39,16 @@ pub enum UiRequest {
     /// Open the picker and answer with the choice, `Ok(None)` when the user
     /// backs out.
     Pick {
+        /// Names this pick for `StopPicking`.
+        id: u64,
         request: PickRequest,
         reply: Reply<Result<Option<Picked>, String>>,
     },
-    /// Close the picker; its answer is no longer wanted.
-    StopPicking,
+    /// Close the picker if it still shows this pick; its answer is no longer
+    /// wanted. A newer pick may be open by the time this is read.
+    StopPicking {
+        id: u64,
+    },
     /// Open the overlay and answer once it is up. Keep `service` for strokes,
     /// the pen and the capsule's buttons until `Finish`.
     Show {
@@ -74,6 +80,7 @@ pub fn ui_channel() -> (UiPort, UiInbox) {
         UiPort {
             requests,
             wake: Arc::clone(&wake),
+            picks: Arc::default(),
         },
         UiInbox { inbox, wake },
     )
@@ -103,6 +110,7 @@ impl UiInbox {
 pub struct UiPort {
     requests: Sender<UiRequest>,
     wake: Arc<Mutex<Option<Wake>>>,
+    picks: Arc<AtomicU64>,
 }
 
 impl UiPort {
@@ -133,7 +141,9 @@ impl Picker for UiPort {
         cancel: &CancellationToken,
     ) -> Result<Option<Picked>, String> {
         let (reply, answer) = channel();
+        let id = self.picks.fetch_add(1, Ordering::Relaxed);
         self.ask(UiRequest::Pick {
+            id,
             request: request.clone(),
             reply: Reply(reply),
         });
@@ -142,7 +152,7 @@ impl Picker for UiPort {
                 Ok(answer) => return answer,
                 Err(RecvTimeoutError::Timeout) if !cancel.is_cancelled() => {}
                 Err(RecvTimeoutError::Timeout) => {
-                    self.ask(UiRequest::StopPicking);
+                    self.ask(UiRequest::StopPicking { id });
                     return Ok(None);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -193,7 +203,7 @@ impl Overlay for UiPort {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 
@@ -225,11 +235,14 @@ mod tests {
             }
             std::thread::yield_now();
         };
-        let UiRequest::Pick { reply, .. } = next() else {
+        let UiRequest::Pick {
+            id: first, reply, ..
+        } = next()
+        else {
             panic!("expected a pick");
         };
         cancel.cancel();
-        assert!(matches!(next(), UiRequest::StopPicking));
+        assert!(matches!(next(), UiRequest::StopPicking { id } if id == first));
         assert_eq!(picking.join().unwrap(), Ok(None));
         reply.send(Ok(None));
         assert!(woken.load(Ordering::Relaxed) >= 3);
@@ -238,7 +251,9 @@ mod tests {
             let port = port.clone();
             move || port.pick(&request(), &CancellationToken::new())
         });
-        drop(next());
+        let second = next();
+        assert!(matches!(second, UiRequest::Pick { id, .. } if id != first));
+        drop(second);
         assert!(picking.join().unwrap().is_err());
 
         drop(inbox);

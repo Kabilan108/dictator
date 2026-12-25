@@ -338,7 +338,10 @@ fn print_json(message: &Message, out: &mut dyn Write) -> Result<()> {
 
 fn describe(state: &State) -> String {
     let phase = match state.phase {
-        Phase::Idle => return "idle\n".to_string(),
+        Phase::Idle => {
+            let notice = state.error.as_ref();
+            return notice.map_or("idle\n".into(), |notice| format!("idle  {notice}\n"));
+        }
         Phase::Selecting => "choosing what to record",
         Phase::Recording => "recording",
         Phase::Paused => "paused",

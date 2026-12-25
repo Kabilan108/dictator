@@ -50,8 +50,8 @@ pub struct Request<'a> {
 
 pub struct Tools<'a> {
     pub movie: &'a dyn Movie,
-    /// `None` uses the provider dictation uses.
-    pub narrator: Option<&'a Narrator>,
+    /// Who transcribes, or why nobody can, which the summary repeats.
+    pub narrator: Result<&'a Narrator, &'a str>,
 }
 
 /// A published bundle.
@@ -241,20 +241,13 @@ fn keep<T>(result: Result<T>, what: &str, warnings: &mut Vec<String>) -> Option<
 
 fn transcribe(
     wav: &Path,
-    narrator: Option<&Narrator>,
+    narrator: Result<&Narrator, &str>,
     cancel: &CancellationToken,
     progress: &(dyn Fn(f32) + Sync),
 ) -> Transcript {
-    let active;
     let narrator = match narrator {
-        Some(narrator) => narrator,
-        None => match Narrator::active() {
-            Ok(narrator) => {
-                active = narrator;
-                &active
-            }
-            Err(error) => return missing("", format!("{error:#}")),
-        },
+        Ok(narrator) => narrator,
+        Err(reason) => return missing("", reason.to_string()),
     };
     // A runtime of its own: the caller may be on another runtime's thread,
     // where blocking on one is not allowed.
@@ -637,7 +630,7 @@ mod tests {
                 },
                 &Tools {
                     movie: movie_tool,
-                    narrator: Some(&provider.narrator()),
+                    narrator: Ok(&provider.narrator()),
                 },
                 &CancellationToken::new(),
                 &|progress| steps.lock().unwrap().push(progress.step),
@@ -706,7 +699,7 @@ mod tests {
                 },
                 &Tools {
                     movie: movie_tool,
-                    narrator: None,
+                    narrator: Err("nobody transcribes"),
                 },
                 &cancel,
                 &|progress| {
@@ -737,7 +730,7 @@ mod tests {
             },
             &Tools {
                 movie: &Screen,
-                narrator: None,
+                narrator: Err("nobody transcribes"),
             },
             &cancel,
             &|_| {},

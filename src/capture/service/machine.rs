@@ -117,6 +117,8 @@ pub enum Effect {
     /// Close the overlay and delete what was recorded.
     Discard,
     Analyse,
+    /// Remember across a restart that no bundle is wanted.
+    SkipBundle,
     /// The result is safe, so nothing is left to recover.
     Settle,
     Job {
@@ -224,6 +226,8 @@ pub struct Machine {
     settings: CaptureSettings,
     locked: bool,
     asleep: bool,
+    /// Why the last recording left nothing, while idle.
+    notice: Option<String>,
     /// The session was locked while a recording was starting.
     hold_at_start: bool,
 }
@@ -269,6 +273,12 @@ impl Machine {
             Stage::Recording { clock, .. } => Some(clock),
             _ => None,
         }
+    }
+
+    /// When the first picture was taken, rather than when it was asked for:
+    /// choosing a target can take a while.
+    pub fn set_began(&mut self, created_at_ms: u64) {
+        self.info.created_at_ms = created_at_ms;
     }
 
     pub fn can_draw(&self) -> bool {
@@ -469,6 +479,7 @@ impl Machine {
         self.stage = Stage::Idle;
         self.info = Info::default();
         self.warnings.clear();
+        self.notice = None;
     }
 
     fn start(&mut self, request: StartRequest, now: Now) -> Vec<Effect> {
@@ -556,11 +567,11 @@ impl Machine {
             Stage::Stopping { after, .. } => {
                 *after = After::Keep;
                 self.warn(BUNDLE_CANCELLED.to_string());
-                Vec::new()
+                vec![Effect::SkipBundle]
             }
             Stage::Analysing { cancelled, .. } => {
                 *cancelled = true;
-                vec![Effect::Interrupt]
+                vec![Effect::SkipBundle, Effect::Interrupt]
             }
             Stage::Idle | Stage::Done(_) | Stage::Failed(_) => Vec::new(),
         }
@@ -704,6 +715,18 @@ impl Machine {
             Stage::Recording { .. } => self.finish(After::preset(self.info.preset), None, at_ns),
             Stage::Idle | Stage::Stopping { .. } | Stage::Done(_) | Stage::Failed(_) => Vec::new(),
         }
+    }
+
+    /// A recording that was paused all along ends as if it had been
+    /// cancelled.
+    pub fn nothing_recorded(&mut self, run: Run) {
+        if run != self.run || !matches!(self.stage, Stage::Stopping { .. }) {
+            return;
+        }
+        self.reset();
+        self.notice = Some(
+            "Nothing was kept, because the recording was paused from beginning to end".to_string(),
+        );
     }
 
     /// What was to happen after the movie being finished now.
@@ -1011,7 +1034,8 @@ impl Machine {
             ..State::default()
         };
         match &self.stage {
-            Stage::Idle | Stage::Selecting | Stage::Starting => {}
+            Stage::Idle => state.error = self.notice.clone(),
+            Stage::Selecting | Stage::Starting => {}
             Stage::Recording { clock, .. } => state.elapsed_ms = clock.elapsed_ms(now_ns),
             Stage::Stopping { elapsed_ms, .. } => {
                 state.elapsed_ms = *elapsed_ms;

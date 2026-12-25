@@ -95,7 +95,14 @@ mod tests {
             &format!("cat > '{}'\nsleep 3 &\nexit 0", out.display()),
         );
         let started = Instant::now();
-        copy_with(&program, "héllo", Duration::from_secs(2)).unwrap();
+        // A process another test is forking can still have the script open.
+        let copied = loop {
+            match copy_with(&program, "héllo", Duration::from_secs(2)) {
+                Err(error) if error.contains("Text file busy") => {}
+                copied => break copied,
+            }
+        };
+        copied.unwrap();
         assert_eq!(std::fs::read_to_string(out).unwrap(), "héllo");
         assert!(started.elapsed() < Duration::from_secs(2));
 
