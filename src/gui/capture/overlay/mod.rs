@@ -27,7 +27,7 @@ pub mod scenes;
 mod spring;
 mod stage;
 
-use std::sync::mpsc;
+use std::sync::{Arc, PoisonError, mpsc};
 use std::time::Duration;
 
 use rune::{
@@ -42,7 +42,7 @@ use crate::capture::protocol::{KeyDisplay, State};
 
 pub use keys::KeyLabel;
 use opening::{Gone, Opened};
-use stage::{Stage, Surface};
+use stage::{Ledger, Stage, Surface};
 
 /// How long a show may take before it counts as failed. An output that is
 /// asleep shows nothing and says nothing.
@@ -50,10 +50,9 @@ const OPEN_WAIT: Duration = Duration::from_millis(3_500);
 /// How often Rune may drop a first frame, as when the surface is made anew
 /// for another output, before only the wait counts.
 const OPEN_TRIES: u8 = 8;
-/// How long [`CaptureOverlay::finish`] waits for the UI thread, first for the
-/// input that already arrived to come through and then for what there is.
-const SETTLE_WAIT: Duration = Duration::from_millis(400);
-const FINISH_WAIT: Duration = Duration::from_millis(1_600);
+/// How long [`CaptureOverlay::finish`] waits for the UI thread and the input
+/// that has already arrived there.
+const FINISH_WAIT: Duration = Duration::from_secs(2);
 
 /// One recording, as the overlay needs to know it.
 #[derive(Clone, Debug)]
@@ -135,6 +134,7 @@ pub enum Output {
 #[derive(Clone)]
 pub struct CaptureOverlay {
     handle: OverlayHandle<Stage>,
+    ledger: Ledger,
 }
 
 /// The stage's surface and listener.
@@ -148,7 +148,10 @@ impl CaptureOverlay {
     ///
     /// `opened` is called once, on the UI thread, and must not block: `Ok`
     /// when the first frame is on the screen, or a sentence saying why it will
-    /// not be, within about four seconds. After an error nothing is shown. If
+    /// not be, within about four seconds. Any end of the recording before that
+    /// frame is such an error. After one, nothing of the recording is shown but
+    /// how it ends: [`Input::State`] with `Processing`, `Done` or `Error` still
+    /// brings up the capsule's message, and `opened` hears nothing of it. If
     /// the app ends first it is called with an error, on whatever thread that
     /// happens.
     pub fn show(&self, setup: Setup, opened: impl FnOnce(Result<(), String>) + Send + 'static) {
@@ -160,12 +163,18 @@ impl CaptureOverlay {
             match display_named(&output) {
                 Ok(display) => {
                     overlay.handle.set_display(display);
-                    overlay.handle.show();
+                    stage.surface.push(Surface::Show);
+                    carry_out(stage);
                     overlay.await_first_frame(show, OPEN_TRIES);
-                    overlay.limit(show, output);
+                    if let Err(error) = overlay.limit(show, output) {
+                        let why = format!("The capture overlay could not be timed: {error}");
+                        give_up(stage, show, why);
+                    }
                 }
                 Err(why) => {
-                    overlay.give_up(stage, show, why);
+                    give_up(stage, show, why);
+                    // There is no output to show its ending on either.
+                    stage.forget();
                 }
             }
             tx.request_poll();
@@ -182,7 +191,7 @@ impl CaptureOverlay {
         let overlay = self.clone();
         self.handle.update(move |stage, tx| {
             stage.clear(monotonic_ns());
-            overlay.handle.hide();
+            carry_out(stage);
             overlay.handle.after_hidden(move |_, _| drop(gone));
             tx.request_poll();
         });
@@ -216,20 +225,17 @@ impl CaptureOverlay {
 
     /// Ends the wait for `show` after [`OPEN_WAIT`]. A thread, because an
     /// overlay that gets no frames may not be polled either.
-    fn limit(&self, show: u64, output: String) {
+    fn limit(&self, show: u64, output: String) -> std::io::Result<()> {
         let overlay = self.clone();
         let timer = std::thread::Builder::new().name("capture-overlay-open".into());
-        let started = timer.spawn(move || {
+        timer.spawn(move || {
             std::thread::sleep(OPEN_WAIT);
-            let handle = overlay.handle.clone();
-            handle.update_if(move |stage, _| {
+            overlay.handle.update_if(move |stage, _| {
                 let why = format!("{output} showed nothing of the overlay. Is it asleep?");
-                overlay.give_up(stage, show, why)
+                give_up(stage, show, why)
             });
-        });
-        if let Err(error) = started {
-            tracing::warn!(%error, "nothing limits how long the overlay may take to open");
-        }
+        })?;
+        Ok(())
     }
 
     /// Gives up on `show` if the surface failed. Says whether it did.
@@ -239,24 +245,17 @@ impl CaptureOverlay {
         }
         let why = self.handle.failure();
         let why = why.unwrap_or_else(|| "the compositor closed it".to_owned());
-        self.give_up(
+        give_up(
             stage,
             show,
             format!("The capture overlay could not be shown: {why}"),
         )
     }
 
-    fn give_up(&self, stage: &mut Stage, show: u64, why: String) -> bool {
-        let waited = stage.unopened(show, why, monotonic_ns());
-        if waited {
-            self.handle.hide();
-        }
-        waited
-    }
-
     pub fn send(&self, input: Input) {
         self.handle.update_if(move |stage, tx| {
             let changed = stage.input(input, monotonic_ns());
+            carry_out(stage);
             if changed {
                 tx.request_poll();
             }
@@ -265,25 +264,27 @@ impl CaptureOverlay {
     }
 
     /// Ends drawing and returns every stroke that was not taken back, oldest
-    /// first. The capsule stays and shows the states that follow. `None` when
-    /// the UI thread is gone or stuck.
+    /// first. The capsule stays and shows the states that follow. Waits up to
+    /// two seconds for a stroke whose end is still on its way; if the UI does
+    /// not get to it, the strokes that were done by then. `None` when the
+    /// overlay is gone.
     pub fn finish(&self) -> Option<Vec<Stroke>> {
         let (reply, strokes) = mpsc::channel();
-        let late = reply.clone();
         self.handle.update(move |stage, tx| {
             stage.finish_settled(reply, monotonic_ns());
+            carry_out(stage);
             tx.request_poll();
         });
-        if let Ok(strokes) = strokes.recv_timeout(SETTLE_WAIT) {
-            return Some(strokes);
+        match strokes.recv_timeout(FINISH_WAIT) {
+            Ok(strokes) => Some(strokes),
+            // Not to be hurried with a second update: it would run right after
+            // the first, ahead of the input both wait for.
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let ledger = self.ledger.lock().unwrap_or_else(PoisonError::into_inner);
+                Some(ledger.iter().map(|(_, stroke)| stroke.clone()).collect())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
         }
-        // A covered or sleeping overlay may draw no frame to settle in.
-        self.handle.update(move |stage, tx| {
-            // The caller may have stopped waiting.
-            let _ = late.send(stage.finish(monotonic_ns()));
-            tx.request_poll();
-        });
-        strokes.recv_timeout(FINISH_WAIT).ok()
     }
 }
 
@@ -292,6 +293,33 @@ impl CaptureOverlay {
     /// rests.
     fn presents(&self) -> u64 {
         self.handle.surface_stats().totals.presents
+    }
+}
+
+fn give_up(stage: &mut Stage, show: u64, why: String) -> bool {
+    let waited = stage.unopened(show, why, monotonic_ns());
+    carry_out(stage);
+    waited
+}
+
+/// Does what the stage asked of its surface and tells what the user did, in
+/// the order it came to. After every update, so nothing a recording asked for
+/// is left to be done to the next.
+fn carry_out(stage: &mut Stage) {
+    let Some(link) = &stage.link else {
+        return;
+    };
+    for request in stage.surface.drain(..) {
+        match request {
+            Surface::TakeKeys => link.handle.request_keys(),
+            Surface::ReleaseKeys => link.handle.release_keys(),
+            Surface::Show => link.handle.show(),
+            Surface::Hide => link.handle.hide(),
+        }
+    }
+    for event in stage.out.drain(..) {
+        // Nobody listens any more once the service is shutting down.
+        let _ = link.output.send(event);
     }
 }
 
@@ -313,6 +341,8 @@ pub fn install<S: 'static>(
     dark: Option<bool>,
     output: UnboundedSender<Output>,
 ) -> CaptureOverlay {
+    let stage = Stage::new(dark);
+    let ledger = Arc::clone(&stage.ledger);
     let handle = app.overlay(
         OverlaySpec::new("dictator-capture", (1280.0, 720.0), stage::view)
             .options(OverlayOptions {
@@ -332,34 +362,20 @@ pub fn install<S: 'static>(
             })
             .release_gpu_when_hidden()
             .poll(poll),
-        Stage::new(dark),
+        stage,
     );
     let link = Link {
         handle: handle.clone(),
         output,
     };
     handle.update(move |stage, _| stage.link = Some(link));
-    CaptureOverlay { handle }
+    CaptureOverlay { handle, ledger }
 }
 
 fn poll(stage: &mut Stage, _clock: f64, tx: &mut Tx) -> bool {
-    let Some(link) = &stage.link else {
-        return false;
-    };
-    let (handle, output) = (link.handle.clone(), link.output.clone());
     tx.instant();
     let step = stage.step(monotonic_ns());
-    for request in stage.surface.drain(..) {
-        match request {
-            Surface::TakeKeys => handle.request_keys(),
-            Surface::ReleaseKeys => handle.release_keys(),
-            Surface::Hide => handle.hide(),
-        }
-    }
-    for event in stage.out.drain(..) {
-        // Nobody listens any more once the service is shutting down.
-        let _ = output.send(event);
-    }
+    carry_out(stage);
     if let Some(after) = step.wake {
         tx.wake_after(after);
     }
