@@ -28,7 +28,7 @@ mod spring;
 mod stage;
 
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{
     Availability, DisplayTarget, KeyPolicy, OverlayHandle, OverlayInput, OverlayLevel,
@@ -47,6 +47,10 @@ use stage::{Ledger, Stage, Surface};
 /// How long a show may take before it counts as failed. An output that is
 /// asleep shows nothing and says nothing.
 const OPEN_WAIT: Duration = Duration::from_millis(3_500);
+/// How long after [`install`] a show may take longer than [`OPEN_WAIT`]. After
+/// a driver update nothing is in the driver's shader cache, and compiling it
+/// all again on a busy machine takes seconds.
+const START_UP: Duration = Duration::from_secs(15);
 /// How often Rune may drop a first frame, as when the surface is made anew
 /// for another output, before only the wait counts.
 const OPEN_TRIES: u8 = 8;
@@ -137,6 +141,7 @@ pub struct CaptureOverlay {
     handle: OverlayHandle<Stage>,
     /// The latest recording's strokes.
     ledger: Arc<Mutex<Ledger>>,
+    installed: Instant,
 }
 
 /// The stage's surface and listener.
@@ -229,13 +234,14 @@ impl CaptureOverlay {
         });
     }
 
-    /// Ends the wait for `show` after [`OPEN_WAIT`]. A thread, because an
+    /// Ends the wait for `show` after [`open_wait`]. A thread, because an
     /// overlay that gets no frames may not be polled either.
     fn limit(&self, show: u64, output: String) -> std::io::Result<()> {
         let overlay = self.clone();
+        let wait = open_wait(self.installed.elapsed());
         let timer = std::thread::Builder::new().name("capture-overlay-open".into());
         timer.spawn(move || {
-            std::thread::sleep(OPEN_WAIT);
+            std::thread::sleep(wait);
             overlay.handle.update_if(move |stage, _| {
                 let why = format!("{output} showed nothing of the overlay. Is it asleep?");
                 give_up(stage, show, why)
@@ -367,6 +373,8 @@ pub fn install<S: 'static>(
                 stage.focus(focused, monotonic_ns());
                 tx.request_poll();
             })
+            // This leaves nothing warm for the first show. The picker's hidden
+            // surfaces do that for both, and keep the GPU device they share.
             .release_gpu_when_hidden()
             .poll(poll),
         stage,
@@ -376,7 +384,16 @@ pub fn install<S: 'static>(
         output,
     };
     handle.update(move |stage, _| stage.link = Some(link));
-    CaptureOverlay { handle, ledger }
+    CaptureOverlay {
+        handle,
+        ledger,
+        installed: Instant::now(),
+    }
+}
+
+/// How long a show may take that starts `up` after [`install`].
+fn open_wait(up: Duration) -> Duration {
+    OPEN_WAIT.max(START_UP.saturating_sub(up))
 }
 
 fn poll(stage: &mut Stage, _clock: f64, tx: &mut Tx) -> bool {
@@ -387,4 +404,18 @@ fn poll(stage: &mut Stage, _clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(after);
     }
     step.changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_show_during_start_up_may_take_longer() {
+        let second = Duration::from_secs(1);
+        assert_eq!(open_wait(Duration::ZERO), 15 * second);
+        assert_eq!(open_wait(5 * second), 10 * second);
+        assert_eq!(open_wait(12 * second), OPEN_WAIT);
+        assert_eq!(open_wait(3_600 * second), OPEN_WAIT);
+    }
 }

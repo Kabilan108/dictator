@@ -10,8 +10,9 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::model::{Button, InkColor, Rect, Target, Tool};
-use crate::capture::protocol::{CaptureResult, KeyDisplay, Phase, Progress, State};
+use crate::capture::protocol::{CaptureResult, KeyDisplay, Phase, Progress, State, TargetKind};
 
+use super::super::picker::{self, PickRequest, Picker};
 use super::opening::Opened;
 use super::stage::{self, Backdrop, Ledger, Stage};
 use super::{CaptureOverlay, Input, KeyLabel, Setup, install};
@@ -23,15 +24,22 @@ const MS: u64 = 1_000_000;
 const FRAME_NS: u64 = 8 * MS;
 
 /// `--snap PATH --scene NAME` draws a scene; `--live` reads commands from
-/// standard input and prints what the overlay reports.
+/// standard input and prints what the overlay reports. `--as-service` sets up
+/// the graphics drivers and the picker first, as `dictator-capture serve` does.
 pub fn run() -> Result<()> {
     rune::set_app_id("org.dictator.CaptureOverlay");
-    let live = rune::extra_args().iter().any(|arg| arg == "--live");
+    let flag = |name: &str| rune::extra_args().iter().any(|arg| arg == name);
+    let live = flag("--live");
+    if flag("--as-service") {
+        crate::capture::recorder::prepare();
+    }
     let mut app = rune::App::new(spec());
     if live {
         app = app.windowless();
         let (sender, mut outputs) = unbounded_channel();
         let overlay = install(&mut app, None, sender);
+        // The picker's hidden surfaces share the overlay's GPU device.
+        let picker = flag("--as-service").then(|| Picker::install(&app.handle()));
         std::thread::spawn(move || {
             while let Some(output) = outputs.blocking_recv() {
                 println!("{} {output:?}", monotonic_ns() / MS);
@@ -39,7 +47,7 @@ pub fn run() -> Result<()> {
         });
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-                if let Err(error) = obey(&overlay, &line) {
+                if let Err(error) = obey(&overlay, picker.as_ref(), &line) {
                     println!("bad command: {error:#}");
                 }
             }
@@ -65,7 +73,7 @@ fn spec() -> AppSpec<Stage> {
     }
 }
 
-fn obey(overlay: &CaptureOverlay, line: &str) -> Result<()> {
+fn obey(overlay: &CaptureOverlay, picker: Option<&Picker>, line: &str) -> Result<()> {
     let words: Vec<&str> = line.split_whitespace().collect();
     let number = |at: usize| -> Result<f64> {
         let word = words.get(at).with_context(|| format!("no word {at}"))?;
@@ -108,6 +116,26 @@ fn obey(overlay: &CaptureOverlay, line: &str) -> Result<()> {
                 println!("opened after {after} ms: {opened:?}");
             },
         ),
+        // pick OUTPUT x y w h scale
+        "pick" => {
+            let request = PickRequest {
+                kind: TargetKind::Region,
+                outputs: vec![picker::Output {
+                    name: (*words.get(1).context("no output")?).to_owned(),
+                    frame: Rect {
+                        x: number(2)?,
+                        y: number(3)?,
+                        width: number(4)?,
+                        height: number(5)?,
+                    },
+                    scale: number(6)?,
+                }],
+                ..PickRequest::default()
+            };
+            let choice = picker.context("needs --as-service")?.pick(request);
+            std::thread::spawn(move || println!("picked {:?}", choice.blocking_recv()));
+        }
+        "unpick" => picker.context("needs --as-service")?.cancel(),
         "keydown" => overlay.send(Input::DrawKey {
             pressed: true,
             at_ns,
@@ -140,6 +168,14 @@ fn obey(overlay: &CaptureOverlay, line: &str) -> Result<()> {
         "clear" => overlay.clear(move || {
             println!("gone after {} ms", (monotonic_ns() - at_ns) / MS);
         }),
+        "marks" => {
+            let marks = rune::marks::marks();
+            let first = marks.first().map(|(_, at)| *at);
+            for (name, at) in &marks {
+                let after = first.map_or(0, |first| at.duration_since(first).as_millis());
+                println!("mark {after:>6} ms {name}");
+            }
+        }
         "hide" => overlay.send(Input::Hide),
         "presents" => println!("presents {}", overlay.presents()),
         "" => {}
