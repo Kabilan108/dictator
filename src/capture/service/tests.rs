@@ -425,14 +425,12 @@ fn what_the_overlay_reports_never_comes_back_to_it() {
             .filter(|call| call.contains("draw"))
             .collect()
     };
-    assert_eq!(
-        drawing(&fakes),
-        [
-            "input drawing true",
-            "input drawing false",
-            "input drawing true"
-        ]
-    );
+    let told = [
+        "input drawing true",
+        "input drawing false",
+        "input drawing true",
+    ];
+    eventually("the collector hears of it", || drawing(&fakes) == told);
 
     client.send(Command::Draw { on: None }).unwrap();
     eventually("the pen goes down", || {
@@ -607,6 +605,8 @@ fn recording_process(rig: &Rig, preset: Preset, stuck: &str) -> (ServiceProcess,
     let mut client = rig.client();
     client.send(start(preset)).unwrap();
     wait_phase(&mut client, Phase::Recording);
+    // Long enough to hold the fake's ink.
+    std::thread::sleep(Duration::from_millis(20));
     (process, client)
 }
 

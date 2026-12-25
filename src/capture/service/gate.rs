@@ -113,13 +113,16 @@ impl Input {
 /// The recorder of one recording, on its lane, until it is stopped.
 pub(super) type Tape = Option<Box<dyn Recording>>;
 
+/// A recorder, and the recording it is for.
+type Loaded = Option<(Run, Lane<Tape>)>;
+
 /// The recorder now running, for requests that cannot wait for the engine. A
 /// pause does not take back pictures that are already in the movie.
 #[derive(Clone, Default)]
-pub(super) struct Reel(Arc<Mutex<Option<(Run, Lane<Tape>)>>>);
+pub(super) struct Reel(Arc<Mutex<Loaded>>);
 
 impl Reel {
-    fn current(&self) -> MutexGuard<'_, Option<(Run, Lane<Tape>)>> {
+    fn current(&self) -> MutexGuard<'_, Loaded> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
