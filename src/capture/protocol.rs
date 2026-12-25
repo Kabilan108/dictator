@@ -81,7 +81,11 @@ pub enum Command {
     Pause,
     Resume,
     TogglePause,
-    Stop,
+    Stop {
+        /// Hand the recording to the meeting command whatever its preset.
+        #[serde(default)]
+        meeting: bool,
+    },
     Cancel,
     Dismiss,
     Draw {
@@ -180,6 +184,21 @@ pub struct Job {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDefaults {
+    pub microphone: bool,
+    pub desktop_audio: bool,
+}
+
+/// What a `start` that leaves a field out would use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Defaults {
+    pub annotate: AudioDefaults,
+    pub record: AudioDefaults,
+    pub meeting: AudioDefaults,
+    pub keys: KeyDisplay,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub phase: Phase,
@@ -190,6 +209,9 @@ pub struct State {
     /// What is recorded, ready to show: "DP-1 1280×720".
     #[serde(default)]
     pub label: String,
+    /// The connector name of the recorded output, once chosen.
+    #[serde(default)]
+    pub output: String,
     #[serde(default)]
     pub elapsed_ms: u64,
     #[serde(default)]
@@ -201,6 +223,8 @@ pub struct State {
     #[serde(default)]
     pub drawing: bool,
     pub actions: Vec<Action>,
+    #[serde(default)]
+    pub defaults: Defaults,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +265,12 @@ mod tests {
         let line = json!({"id": "7", "cmd": "export", "format": "gif"});
         let request: Request = serde_json::from_value(line.clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), line);
+    }
+
+    #[test]
+    fn a_plain_stop_is_not_a_meeting() {
+        let request: Request = serde_json::from_value(json!({"cmd": "stop"})).unwrap();
+        assert_eq!(request.command, Command::Stop { meeting: false });
     }
 
     #[test]

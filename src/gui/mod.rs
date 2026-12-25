@@ -68,7 +68,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
 
 fn spec() -> AppSpec<Ui> {
     AppSpec {
-        title: "Dictator",
+        title: "Dictator".into(),
         size: WINDOW_SIZE,
         min_size: Some(MIN_SIZE),
         init: || Ui::new(true),
@@ -1300,7 +1300,7 @@ fn nav_row(ui: &Ui, p: Paint, pane: Pane) -> El {
     } else {
         item.hover(p.k.c.hover)
     };
-    item.on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+    item.on_press(move |ui: &mut Ui, tx: &mut Tx| {
         if ui.pane != pane {
             tx.instant();
             ui.set_pane(pane);

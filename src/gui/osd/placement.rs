@@ -57,17 +57,17 @@ impl Placement {
 
     /// The direction away from the edge on screen: 1 down, -1 up.
     pub(super) fn away(self) -> f32 {
-        match self.edge() {
-            ScreenEdge::Top => 1.0,
-            ScreenEdge::Bottom => -1.0,
+        match self {
+            Self::Top => 1.0,
+            Self::Bottom | Self::Floating => -1.0,
         }
     }
 
     /// The island's top within a surface `surface_h` tall.
     pub(super) fn top(self, height: f32, surface_h: f32) -> f32 {
-        match self.edge() {
-            ScreenEdge::Top => self.gap(),
-            ScreenEdge::Bottom => surface_h - self.gap() - height,
+        match self {
+            Self::Top => self.gap(),
+            Self::Bottom | Self::Floating => surface_h - self.gap() - height,
         }
     }
 
