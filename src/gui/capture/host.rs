@@ -76,16 +76,11 @@ pub fn serve(options: Options) -> Result<()> {
         })
         .context("failed to start the bridge to the overlay")?;
 
-    let ran = app.try_run().map_err(|error| anyhow!(error));
-    if ran.is_err() {
-        // Without a UI the service could still be recording.
-        service.handle().shut_down();
-    }
-    let waited = service.wait();
-    bridge
+    let ended = service.run_beside(|| app.try_run().map_err(|error| anyhow!(error)));
+    let bridged = bridge
         .join()
-        .map_err(|_| anyhow!("the bridge to the overlay failed"))?;
-    ran.and(waited)?;
+        .map_err(|_| anyhow!("the bridge to the overlay failed"));
+    ended.and(bridged)?;
     // Rune may still be building pipelines on its threads, and the graphics
     // driver crashes when its exit handlers run under them. Everything worth
     // keeping is on disk by now.

@@ -4,7 +4,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -29,6 +29,26 @@ pub enum Reached {
     Finished,
     /// The meeting command was started, and may have done its work.
     HandingOff,
+    /// The user cancelled it. All that is left is to delete it.
+    Discarded,
+}
+
+/// Which file a path meant, so that another one that took its name is left
+/// alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileId {
+    device: u64,
+    inode: u64,
+}
+
+impl FileId {
+    pub fn of(path: &Path) -> Option<Self> {
+        let file = fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            device: file.dev(),
+            inode: file.ino(),
+        })
+    }
 }
 
 /// Its events can hold typed text, so it has no `Debug`.
@@ -43,7 +63,11 @@ pub struct Journal {
     pub spec: RecordingSpec,
     pub movie: Option<Movie>,
     pub strokes: Vec<Stroke>,
-    pub collected: Collected,
+    /// `None` until the collector has said what it saw.
+    pub collected: Option<Collected>,
+    /// The movie to delete, once `reached` is `Discarded`.
+    #[serde(default)]
+    pub discarded: Option<FileId>,
 }
 
 pub struct Entry {
@@ -60,6 +84,7 @@ impl Entry {
         file.flush()
             .and_then(|()| file.get_ref().sync_all())
             .and_then(|()| fs::rename(&temporary, self.folder.join(JOURNAL)))
+            .and_then(|()| File::open(&self.folder)?.sync_all())
             .with_context(|| format!("failed to write {}", self.folder.display()))
     }
 
@@ -68,6 +93,33 @@ impl Entry {
         if let Err(error) = self.save() {
             warn!(error = %format!("{error:#}"), "the recording could not be recovered after a crash");
         }
+    }
+
+    /// Makes sure that nothing brings a cancelled recording back, before it
+    /// is deleted.
+    pub fn mark_discarded(&mut self) -> Result<()> {
+        self.journal.reached = Reached::Discarded;
+        self.journal.discarded = FileId::of(&self.journal.spec.movie);
+        self.save().or_else(|error| {
+            // Without a journal there is nothing to recover either.
+            match fs::remove_file(self.folder.join(JOURNAL)) {
+                Err(also) if also.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    /// Finishes a cancel that a crash interrupted.
+    pub fn finish_discard(self) {
+        let movie = &self.journal.spec.movie;
+        if self.journal.discarded.is_some()
+            && FileId::of(movie) == self.journal.discarded
+            && let Err(error) = fs::remove_file(movie)
+        {
+            warn!(%error, path = %movie.display(), "failed to delete a cancelled recording");
+            return;
+        }
+        self.remove();
     }
 
     pub fn remove(self) {
@@ -114,7 +166,8 @@ impl Journals {
                 spec,
                 movie: None,
                 strokes: Vec::new(),
-                collected: Collected::default(),
+                collected: None,
+                discarded: None,
             },
         };
         entry.save()?;

@@ -537,11 +537,13 @@ fn service_child() {
         journals: dir.join("journals"),
         guard: Guard::Off,
     };
-    let fakes = scripted(|script| {
-        if std::env::var_os("CAPTURE_TEST_HANG").is_some() {
-            script.pipeline = Act::Hang;
-        }
-    });
+    let fakes = scripted(
+        |script| match std::env::var("CAPTURE_TEST_STUCK").as_deref() {
+            Ok("pipeline") => script.pipeline = Act::Hang,
+            Ok("discard") => script.discard = Act::Stall,
+            _ => {}
+        },
+    );
     let service = Service::start(fakes.parts(), options, || {}).unwrap();
     service.stop_on_signals().unwrap();
     service.wait().unwrap();
@@ -550,17 +552,16 @@ fn service_child() {
 struct ServiceProcess(Child);
 
 impl ServiceProcess {
-    fn start(rig: &Rig, hang: bool) -> Self {
+    /// `stuck` names the part that never finishes.
+    fn start(rig: &Rig, stuck: &str) -> Self {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", "capture::service::tests::service_child"])
             .args(["--ignored", "--nocapture"])
             .env("CAPTURE_TEST_DIR", rig.dir.path())
+            .env("CAPTURE_TEST_STUCK", stuck)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if hang {
-            command.env("CAPTURE_TEST_HANG", "1");
-        }
         Self(command.spawn().unwrap())
     }
 
@@ -579,8 +580,8 @@ impl Drop for ServiceProcess {
     }
 }
 
-fn recording_process(rig: &Rig, preset: Preset, hang: bool) -> (ServiceProcess, Client) {
-    let process = ServiceProcess::start(rig, hang);
+fn recording_process(rig: &Rig, preset: Preset, stuck: &str) -> (ServiceProcess, Client) {
+    let process = ServiceProcess::start(rig, stuck);
     let mut client = rig.client();
     client.send(start(preset)).unwrap();
     wait_phase(&mut client, Phase::Recording);
@@ -590,7 +591,7 @@ fn recording_process(rig: &Rig, preset: Preset, hang: bool) -> (ServiceProcess, 
 #[test]
 fn sigterm_finishes_the_movie_and_the_next_start_builds_the_bundle() {
     let rig = Rig::new();
-    let (process, _client) = recording_process(&rig, Preset::Annotate, false);
+    let (process, _client) = recording_process(&rig, Preset::Annotate, "");
     assert!(process.end(libc::SIGTERM).success());
     assert_eq!(rig.movie().unwrap(), "frames finished");
     assert!(!rig.path("capture.sock").exists());
@@ -609,7 +610,7 @@ fn sigterm_finishes_the_movie_and_the_next_start_builds_the_bundle() {
 #[test]
 fn sigterm_interrupts_a_bundle_and_leaves_it_for_the_next_start() {
     let rig = Rig::new();
-    let (process, mut client) = recording_process(&rig, Preset::Annotate, true);
+    let (process, mut client) = recording_process(&rig, Preset::Annotate, "pipeline");
     client.send(STOP).unwrap();
     wait_for(
         &mut client,
@@ -626,7 +627,7 @@ fn sigterm_interrupts_a_bundle_and_leaves_it_for_the_next_start() {
 #[test]
 fn a_crash_is_recovered_with_the_ink_that_was_saved() {
     let rig = Rig::new();
-    let (process, mut client) = recording_process(&rig, Preset::Annotate, false);
+    let (process, mut client) = recording_process(&rig, Preset::Annotate, "");
     // A checkpoint is due with the first full second.
     wait_for(&mut client, "two seconds", |state| state.elapsed_ms >= 2000);
     assert!(!process.end(libc::SIGKILL).success());
@@ -645,15 +646,20 @@ fn a_crash_is_recovered_with_the_ink_that_was_saved() {
         ("demo", "DP-1 1280×720")
     );
     let result = state.result.unwrap();
-    assert!(result.warning.unwrap().starts_with("Recovered after"));
-    assert_eq!(fakes.script().session.as_ref().unwrap().events.len(), 1);
+    let warning = result.warning.unwrap();
+    assert!(warning.starts_with("Recovered after"), "{warning}");
+    assert!(
+        warning.contains("Clicks, keys, the pointer and windows were lost"),
+        "{warning}"
+    );
+    assert_eq!(fakes.script().session.as_ref().unwrap().events.len(), 0);
     assert_eq!(rig.journals(), 0);
 }
 
 #[test]
 fn a_recording_that_cannot_be_recovered_is_kept_and_not_tried_forever() {
     let rig = Rig::new();
-    let (process, _client) = recording_process(&rig, Preset::Record, false);
+    let (process, _client) = recording_process(&rig, Preset::Record, "");
     process.end(libc::SIGKILL);
 
     let service = rig.serve(&scripted(|script| script.recover = Act::Fail));
@@ -674,7 +680,7 @@ fn a_meeting_cut_short_is_handed_over_after_the_restart() {
     let rig = Rig::new();
     let handed = rig.path("handed");
     rig.configure(json!({"meeting_command": ["cp", "{recording}", handed]}));
-    let (process, _client) = recording_process(&rig, Preset::Meeting, false);
+    let (process, _client) = recording_process(&rig, Preset::Meeting, "");
     assert!(process.end(libc::SIGTERM).success());
     assert!(!handed.exists());
 
@@ -871,6 +877,30 @@ fn locking_child() {
         "{calls:?}"
     );
 
+    // The session locks while the overlay is still opening.
+    client.send(Command::Cancel).unwrap();
+    wait_phase(&mut client, Phase::Idle);
+    fakes.script().calls.clear();
+    fakes.script().overlay_opens_in = Duration::from_millis(400);
+    client.send(start(Preset::Annotate)).unwrap();
+    eventually("the overlay opens", || fakes.called("opening"));
+    set_locked(true);
+    wait_phase(&mut client, Phase::Paused);
+    assert!(
+        !fakes.called("input resume"),
+        "it read the lock screen: {:?}",
+        fakes.script().calls
+    );
+    assert!(fakes.called("input pause"));
+    set_locked(false);
+    wait_for(&mut client, "unlocked", |state| {
+        state.actions.contains(&Action::Resume)
+    });
+    fakes.script().overlay_opens_in = Duration::ZERO;
+    client.send(Command::Resume).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    assert!(fakes.called("input resume"));
+
     sleep(true);
     wait_phase(&mut client, Phase::Paused);
     sleep(false);
@@ -992,7 +1022,7 @@ fn a_crash_during_a_hand_off_leaves_it_unknown() {
     rig.configure(json!({
         "meeting_command": ["/bin/sh", "-c", script, "sh", runs]
     }));
-    let (process, mut client) = recording_process(&rig, Preset::Meeting, false);
+    let (process, mut client) = recording_process(&rig, Preset::Meeting, "");
     client.send(STOP).unwrap();
     eventually("the meeting command runs", || runs.is_file());
     process.end(libc::SIGKILL);
@@ -1007,4 +1037,137 @@ fn a_crash_during_a_hand_off_leaves_it_unknown() {
         "{warning}"
     );
     assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+}
+
+#[test]
+fn input_is_read_only_once_the_recording_is_known_to_run() {
+    let fakes = Fakes::default();
+    let (_rig, _service, _client) = recording(Preset::Annotate, &fakes);
+    eventually("input is read", || fakes.called("input resume"));
+    let calls = fakes.script().calls.clone();
+    let expected = [
+        "start",
+        "input",
+        "input pause",
+        "opening",
+        "show",
+        "input resume",
+    ];
+    assert_eq!(calls, expected);
+}
+
+#[test]
+fn a_hand_off_that_cannot_be_recorded_does_not_happen() {
+    let rig = Rig::new();
+    let handed = rig.path("handed");
+    rig.configure(json!({"meeting_command": ["cp", "{recording}", handed]}));
+    let _service = rig.serve(&Fakes::default());
+    let mut client = rig.client();
+    client.send(start(Preset::Meeting)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    let folder = rig.path("journals");
+    let aside = rig.path("aside");
+    std::fs::rename(&folder, &aside).unwrap();
+    std::fs::write(&folder, "in the way").unwrap();
+    client.send(STOP).unwrap();
+    let state = job_ended(&mut client);
+    let job = state.job.unwrap();
+    assert_eq!(job.phase, JobPhase::Error, "{job:?}");
+    assert!(!handed.exists());
+    assert!(
+        state.actions.contains(&Action::Meeting),
+        "it can be retried"
+    );
+
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&aside, &folder).unwrap();
+    client.send(Command::Meeting).unwrap();
+    let state = job_ended(&mut client);
+    assert_eq!(state.job.unwrap().phase, JobPhase::Done);
+    assert!(handed.is_file());
+    eventually("the journal is done with", || rig.journals() == 0);
+}
+
+#[test]
+fn a_crash_during_a_repeated_hand_off_is_remembered_too() {
+    let rig = Rig::new();
+    let runs = rig.path("runs");
+    let script = "echo run >> \"$1\"; exec sleep 2";
+    rig.configure(json!({
+        "meeting_command": ["/bin/sh", "-c", script, "sh", runs]
+    }));
+    let (process, mut client) = recording_process(&rig, Preset::Record, "");
+    client.send(STOP).unwrap();
+    wait_phase(&mut client, Phase::Done);
+    client
+        .send(Command::Rename {
+            title: "renamed".into(),
+        })
+        .unwrap();
+    client.send(Command::Meeting).unwrap();
+    eventually("the meeting command runs", || runs.is_file());
+    process.end(libc::SIGKILL);
+
+    let _service = rig.serve(&Fakes::default());
+    let state = wait_phase(&mut rig.client(), Phase::Done);
+    assert!(!state.actions.contains(&Action::Meeting));
+    let result = state.result.unwrap();
+    assert_eq!(result.recording, rig.path("rec/renamed.mp4"));
+    assert!(
+        result
+            .warning
+            .unwrap()
+            .contains("may already have been handed")
+    );
+}
+
+#[test]
+fn a_cancelled_recording_stays_gone_after_a_crash() {
+    let rig = Rig::new();
+    let (process, mut client) = recording_process(&rig, Preset::Record, "discard");
+    client.send(Command::Cancel).unwrap();
+    process.end(libc::SIGKILL);
+    assert!(rig.movie().is_some(), "the crash came before the deletion");
+
+    let fakes = Fakes::default();
+    let _service = rig.serve(&fakes);
+    eventually("the journal is done with", || rig.journals() == 0);
+    assert_eq!(rig.movie(), None);
+    assert_eq!(rig.client().state().unwrap().phase, Phase::Idle);
+    assert!(!fakes.called("recover"));
+}
+
+#[test]
+fn finishing_a_cancel_never_deletes_another_recording() {
+    let rig = Rig::new();
+    let (process, mut client) = recording_process(&rig, Preset::Record, "discard");
+    client.send(Command::Cancel).unwrap();
+    process.end(libc::SIGKILL);
+    let movie = rig.path("rec/demo.mp4");
+    std::fs::write(rig.path("rec/new"), "someone else's").unwrap();
+    std::fs::rename(rig.path("rec/new"), &movie).unwrap();
+
+    let _service = rig.serve(&Fakes::default());
+    eventually("the journal is done with", || rig.journals() == 0);
+    assert_eq!(rig.movie().unwrap(), "someone else's");
+}
+
+#[test]
+fn the_service_ends_with_its_ui_and_finishes_the_movie() {
+    type Ui = fn() -> Result<()>;
+    let endings: [(Ui, bool); 2] = [(|| Ok(()), true), (|| bail!("no display"), false)];
+    for (ui, well) in endings {
+        let fakes = Fakes::default();
+        let (rig, service, _client) = recording(Preset::Record, &fakes);
+        assert_eq!(service.run_beside(ui).is_ok(), well);
+        assert_eq!(rig.movie().unwrap(), "frames finished");
+    }
+
+    let fakes = Fakes::default();
+    let (rig, service, _client) = recording(Preset::Record, &fakes);
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        service.run_beside(|| panic!("the UI panicked on purpose"))
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(rig.movie().unwrap(), "frames finished");
 }

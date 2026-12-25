@@ -425,7 +425,7 @@ impl Machine {
             Command::Cancel => self.cancel(),
             Command::Dismiss => {
                 self.reset();
-                Vec::new()
+                vec![Effect::Settle]
             }
             Command::Draw { on } => {
                 let on = on.unwrap_or(!self.drawing());
@@ -472,6 +472,8 @@ impl Machine {
     }
 
     fn start(&mut self, request: StartRequest, now: Now) -> Vec<Effect> {
+        // A hand-off that never came about keeps its journal until then.
+        let settle = matches!(self.stage, Stage::Done(_)).then_some(Effect::Settle);
         self.reset();
         self.hold_at_start = false;
         self.run += 1;
@@ -496,10 +498,11 @@ impl Machine {
             tracks: naming::audio_tracks(microphone, desktop_audio),
         };
         self.stage = Stage::Selecting;
-        vec![Effect::Pick(PickRequest {
+        let pick = Effect::Pick(PickRequest {
             kind: request.target,
             output: request.output,
-        })]
+        });
+        settle.into_iter().chain([pick]).collect()
     }
 
     fn toggle_pause(&mut self, at_ns: u64) -> Vec<Effect> {

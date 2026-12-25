@@ -224,6 +224,16 @@ impl Service {
         Ok(())
     }
 
+    /// Runs the UI's main loop on this thread for as long as the service
+    /// runs. Whatever ends the loop ends the service too, so nothing goes on
+    /// recording without a way to see or stop it.
+    pub fn run_beside(self, ui: impl FnOnce() -> Result<()>) -> Result<()> {
+        let ran = ui();
+        self.handle.shut_down();
+        let waited = self.wait();
+        ran.and(waited)
+    }
+
     /// Waits for the service to end, which something else must ask for.
     pub fn wait(mut self) -> Result<()> {
         self.join()
