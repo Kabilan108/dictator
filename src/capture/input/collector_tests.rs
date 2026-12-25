@@ -1258,8 +1258,9 @@ impl Board {
                 Some(Motion::Release)
             }
             None => {
-                // Nobody presses again at once what they let go of.
-                let recent = |&(up, at): &(u16, u64)| up == code && stamped_ns < at + 300 * MS;
+                // Nobody lets go, types a letter and presses again in this
+                // time.
+                let recent = |&(up, at): &(u16, u64)| up == code && stamped_ns < at + 70 * MS;
                 if self.let_go.iter().any(recent) {
                     return None;
                 }
@@ -1407,6 +1408,8 @@ struct World<'a> {
     unseen: bool,
     outside: Outside,
     now: u64,
+    /// The recorder's reader does not get to run until then.
+    stalled_ns: u64,
     common: &'a Common,
     /// Pauses that the recorder has been told of only by `close`.
     pauses: VecDeque<u64>,
@@ -1419,6 +1422,9 @@ impl World<'_> {
     /// Lets the recorder look at every keyboard: only after that can anything
     /// be decided.
     fn look(&mut self) {
+        if self.now < self.stalled_ns {
+            return;
+        }
         self.unseen = self.unread.is_some();
         let mut batch = Batch {
             unseen: self.unseen,
@@ -1452,7 +1458,8 @@ impl World<'_> {
     /// nothing older may be left.
     fn wake(&mut self) {
         let next_ns = |bench: &mut Bench| bench.reader.keys.as_mut().and_then(Keys::next_ns);
-        if next_ns(&mut self.bench).is_some_and(|next| next <= self.now) {
+        let runs = self.now >= self.stalled_ns;
+        if runs && next_ns(&mut self.bench).is_some_and(|next| next <= self.now) {
             self.look();
             let next = next_ns(&mut self.bench);
             assert!(next.is_none_or(|next| next + MARGIN_NS > self.now));
@@ -1460,7 +1467,17 @@ impl World<'_> {
         self.shown.extend(self.common.drain(&self.bench.feed));
     }
 
+    /// Time passes, and the reader runs whenever it has something to do.
     fn advance(&mut self, by_ns: u64) {
+        let end = self.now + by_ns;
+        while end - self.now > 4 * MS {
+            self.tick(4 * MS);
+            self.wake();
+        }
+        self.tick(end - self.now);
+    }
+
+    fn tick(&mut self, by_ns: u64) {
         self.now += by_ns;
         self.outside.now.set(self.now);
         self.common.now.store(self.now, SeqCst);
@@ -1478,6 +1495,61 @@ impl World<'_> {
         }
         if answered {
             self.look();
+        }
+    }
+
+    /// A key goes down or up on a keyboard, and that is sent on its way.
+    fn strike(&mut self, index: usize, code: u16, random: &mut Random) {
+        let held = self.held();
+        let board = &mut self.boards[index];
+        // A keyboard's clock runs up to 2 ms behind, but never back, and evdev
+        // rounds down to a microsecond.
+        let late = self.now - 1_000 * random.below(2_000);
+        let at_ns = late.max(board.stamped_ns) / 1_000 * 1_000;
+        board.stamped_ns = at_ns;
+        let motion = board.toggle(code, at_ns, &mut self.niri, &held);
+        if let Some(motion) = motion.filter(|_| !board.grabbed) {
+            let mut at = self.now + 1_000 * random.below(25_000);
+            if let Some((last, _)) = board.queue.back() {
+                at = at.max(*last);
+            }
+            let key = KeyInput {
+                device: board.device,
+                code,
+                motion,
+                at_ns,
+            };
+            board.queue.push_back((at, Ok(key)));
+        }
+    }
+
+    /// Ctrl goes up unheard, a letter follows, the reader stalls after looking
+    /// at the keyboard or before, and Ctrl is pressed again meanwhile.
+    fn press_again_in_a_stall(&mut self, random: &mut Random) {
+        let pass = |world: &mut Self, ms: u64| {
+            for _ in 0..ms.div_ceil(5) {
+                world.advance(5 * MS);
+                world.look();
+                world.wake();
+            }
+        };
+        self.boards[0].grabbed = false;
+        if !self.boards[0].down.contains(&CTRL) {
+            self.strike(0, CTRL, random);
+            pass(self, 50);
+        }
+        self.boards[0].grabbed = true;
+        self.strike(0, CTRL, random);
+        self.boards[0].grabbed = false;
+        pass(self, 80 + random.below(200));
+        self.strike(1, A, random);
+        pass(self, random.below(60));
+        self.stalled_ns = self.now + MS * random.below(1_000);
+        pass(self, random.below(300));
+        self.strike(0, CTRL, random);
+        pass(self, random.below(200));
+        if random.one_in(2) {
+            self.strike(0, CTRL, random);
         }
     }
 
@@ -1530,7 +1602,7 @@ const LAYOUTS: [(&str, &str, &str); 8] = [
 /// second, while events get lost, keyboards come and go with keys held, one of
 /// them unreadable, other programs grab them, niri changes its keymap, and
 /// everything arrives late and in any order, the compositor's word by up to
-/// half a second. Pauses are told of as late as that too, and an earlier one
+/// half a second. The recorder's own reader stalls for up to a second. Pauses are told of as late as that too, and an earlier one
 /// can follow. Whatever is shown is then checked against what niri made of the
 /// same keys and who held which, and what a second thread read and saved
 /// against the pauses.
@@ -1616,6 +1688,7 @@ fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -
             unseen: false,
             outside: Outside::default(),
             now: 0,
+            stalled_ns: 0,
             common: &common,
             pauses: VecDeque::new(),
             open_ended: None,
@@ -1634,7 +1707,7 @@ fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -
 fn run(random: &mut Random, world: &mut World<'_>, keymaps: &[String; 4]) {
     let mut devices = 2;
     let modifier = |random: &mut Random| MODIFIERS[random.below(9) as usize];
-    for _ in 0..2_500 {
+    for _ in 0..4_000 {
         let by_ns = match random.below(6) {
             0 => 0,
             1 => 1_000,
@@ -1667,7 +1740,15 @@ fn run(random: &mut Random, world: &mut World<'_>, keymaps: &[String; 4]) {
             21..=24 => world.resume(),
             _ => {}
         }
-        let board = &mut world.boards[random.below(2) as usize];
+        if world.display == KeyDisplay::Shortcuts && random.one_in(200) {
+            world.press_again_in_a_stall(random);
+            continue;
+        }
+        if random.one_in(200) {
+            world.stalled_ns = now + MS * random.below(1_000);
+        }
+        let index = random.below(2) as usize;
+        let board = &mut world.boards[index];
         let niri = &mut world.niri;
         let arrives = |random: &mut Random| now + 1_000 * random.below(25_000);
         match random.below(400) {
@@ -1726,25 +1807,7 @@ fn run(random: &mut Random, world: &mut World<'_>, keymaps: &[String; 4]) {
                     28 => ENTER,
                     _ => modifier(random),
                 };
-                // A keyboard's clock runs up to 2 ms behind, but never back,
-                // and evdev rounds down to a microsecond.
-                let late = now - 1_000 * random.below(2_000);
-                let at_ns = late.max(board.stamped_ns) / 1_000 * 1_000;
-                board.stamped_ns = at_ns;
-                let motion = board.toggle(code, at_ns, niri, &held);
-                if let Some(motion) = motion.filter(|_| !board.grabbed) {
-                    let mut at = arrives(random);
-                    if let Some((last, _)) = board.queue.back() {
-                        at = at.max(*last);
-                    }
-                    let key = KeyInput {
-                        device: board.device,
-                        code,
-                        motion,
-                        at_ns,
-                    };
-                    board.queue.push_back((at, Ok(key)));
-                }
+                world.strike(index, code, random);
             }
         }
         world.wake();
