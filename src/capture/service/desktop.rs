@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use super::ports::Desktop;
 
-const COPY_LIMIT: Duration = Duration::from_secs(3);
+/// Its failure has to be known before the overlay shows the ending.
+const COPY_LIMIT: Duration = Duration::from_millis(1500);
+const _: () = assert!(COPY_LIMIT.as_millis() < super::engine::COPY_PATIENCE.as_millis());
 
 /// `wl-copy` and `xdg-open`.
 #[derive(Clone, Copy, Debug, Default)]

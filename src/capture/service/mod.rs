@@ -33,6 +33,7 @@ use self::gate::{Door, Ears, Input, Reel};
 use self::guard::Guard;
 use self::journal::Journals;
 use self::lane::{Calls, Lane};
+pub use self::lane::{Watchdog, Watched};
 use self::machine::Run;
 use self::ports::Parts;
 use self::socket::{Bound, Hub};

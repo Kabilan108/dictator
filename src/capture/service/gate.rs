@@ -207,7 +207,6 @@ pub(super) struct Arrival {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shuts {
     Nothing,
-    Input,
     /// The input and the recording, if it is the one the request is for.
     Recording(Option<Run>),
 }
@@ -243,13 +242,23 @@ impl Door {
         }
     }
 
+    /// Everything a request does the moment it arrives happens here, with one
+    /// time and in one order: the input is cut off, the recorder pauses and the
+    /// engine is told. The engine then goes through the requests in that same
+    /// order and asks the recorder for every pause and resume with those
+    /// times. A pause that was already made changes nothing, and only the
+    /// engine resumes, so all clocks end up the same.
     fn enter(&self, shuts: Shuts, msg: impl FnOnce(Arrival) -> Msg) {
-        let hold = (shuts != Shuts::Nothing).then(|| self.input.hold(monotonic_ns()));
         let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
         let at_ns = monotonic_ns();
-        if let Shuts::Recording(asked_by) = shuts {
-            self.reel.pause(asked_by, at_ns, self.input.limit);
-        }
+        let hold = match shuts {
+            Shuts::Nothing => None,
+            Shuts::Recording(asked_by) => {
+                let hold = self.input.hold(at_ns);
+                self.reel.pause(asked_by, at_ns, self.input.limit);
+                Some(hold)
+            }
+        };
         let _ = self.engine.send(msg(Arrival { at_ns, hold }));
     }
 
@@ -257,9 +266,11 @@ impl Door {
     /// for whatever is going on.
     pub fn command(&self, run: Option<Run>, command: Command, answer: Answer) {
         let shuts = match command {
-            Command::Stop { .. } | Command::Pause | Command::Cancel => Shuts::Recording(run),
-            // Only the engine knows which way it goes.
-            Command::TogglePause => Shuts::Input,
+            // A toggle of a paused recording finds it paused, and the engine
+            // resumes it.
+            Command::Stop { .. } | Command::Pause | Command::TogglePause | Command::Cancel => {
+                Shuts::Recording(run)
+            }
             _ => Shuts::Nothing,
         };
         self.enter(shuts, |arrival| Msg::Command(run, command, arrival, answer));
@@ -407,5 +418,46 @@ mod tests {
             .collect();
         assert_eq!(times.len(), 1200);
         assert!(times.is_sorted());
+    }
+
+    /// Two requests with nobody handling them, as when the engine is busy.
+    fn unhandled(first: Command) -> (Fakes, Vec<u64>, u64) {
+        let fakes = Fakes::default();
+        let (tx, rx) = channel();
+        let (input, reel) = (input(), Reel::default());
+        let gate = Arc::clone(&input.gate);
+        let lane = Lane::new(
+            "test-recorder",
+            Some(Box::new(fakes.recording()) as Box<dyn Recording>),
+            &Calls::default(),
+        );
+        reel.load(1, lane.clone());
+        let door = Door::new(tx, input, reel);
+        door.command(None, first, Box::new(|_| {}));
+        door.locked(true);
+        let (done, is_done) = channel();
+        lane.call("Catching up", LIMIT, move |_| done.send(()).unwrap());
+        is_done.recv_timeout(LIMIT).unwrap();
+        let times = rx
+            .try_iter()
+            .map(|msg| match msg {
+                Msg::Command(_, _, arrival, _) | Msg::Locked(_, arrival) => arrival.at_ns,
+                _ => panic!("unexpected"),
+            })
+            .collect();
+        (fakes, times, gate.closed_ns.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_request_has_one_time_everywhere() {
+        let (fakes, times, closed_ns) = unhandled(Command::Pause);
+        assert_eq!(fakes.script().paused_at, times);
+        assert_eq!(closed_ns, times[1]);
+    }
+
+    #[test]
+    fn a_lock_cannot_overtake_a_toggle() {
+        let (fakes, times, _) = unhandled(Command::TogglePause);
+        assert_eq!(fakes.script().paused_at, times);
     }
 }

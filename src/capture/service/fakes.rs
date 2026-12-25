@@ -51,6 +51,12 @@ pub struct Script {
     pub ending_copied: Option<bool>,
     /// How long the engine itself is held up by a resume.
     pub resume_takes: Duration,
+    /// When the recorder was told to pause, each time.
+    pub paused_at: Vec<u64>,
+    /// Not zero to have every part take a moment, a different one each time.
+    pub jitter: u64,
+    /// When each part believes that the recording was paused.
+    pub clocks: Clocks,
     /// The time the recorder was told to stop at.
     pub stopped_at: Option<u64>,
     pub overlay: Act,
@@ -75,6 +81,17 @@ pub struct Script {
 }
 
 #[derive(Clone, Default)]
+pub struct Clocks {
+    pub recorder: Option<CaptureClock>,
+    pub overlay: Option<CaptureClock>,
+    /// What the engine told the collector at the stop.
+    pub engine: Option<CaptureClock>,
+    /// From when until when input was read.
+    pub reads: Vec<(u64, u64)>,
+    reading_since: Option<u64>,
+}
+
+#[derive(Clone, Default)]
 pub struct Fakes(Arc<Mutex<Script>>);
 
 impl Fakes {
@@ -85,6 +102,54 @@ impl Fakes {
     fn block(&self) {
         let blocks = self.script().blocks;
         std::thread::sleep(blocks);
+    }
+
+    fn dawdle(&self) {
+        let micros = {
+            let mut script = self.script();
+            if script.jitter == 0 {
+                return;
+            }
+            script.jitter ^= script.jitter << 13;
+            script.jitter ^= script.jitter >> 7;
+            script.jitter ^= script.jitter << 17;
+            script.jitter % 4000
+        };
+        std::thread::sleep(Duration::from_micros(micros));
+    }
+
+    /// A recording without a service.
+    pub fn recording(&self) -> impl Recording + 'static {
+        self.record(RecordingSpec {
+            id: String::new(),
+            created_at_ms: 0,
+            preset: Default::default(),
+            title: String::new(),
+            target: Target::default(),
+            output: Rect::default(),
+            movie: PathBuf::new(),
+            narration: None,
+            microphone: false,
+            desktop_audio: false,
+            tracks: Vec::new(),
+            keys: Default::default(),
+            fps: 60,
+        })
+    }
+
+    fn record(&self, spec: RecordingSpec) -> FakeRecording {
+        let start_ns = monotonic_ns();
+        let mut script = self.script();
+        script.clocks = Clocks {
+            recorder: Some(CaptureClock::new(start_ns)),
+            ..Clocks::default()
+        };
+        FakeRecording {
+            fakes: self.clone(),
+            spec,
+            start_ns,
+            empty: false,
+        }
     }
 
     fn call(&self, what: impl Into<String>) {
@@ -212,12 +277,7 @@ impl Recorder for Fakes {
             self.script().on_death = Some(on_death);
         }
         self.call("start");
-        Ok(Box::new(FakeRecording {
-            fakes: self.clone(),
-            spec: spec.clone(),
-            start_ns: monotonic_ns(),
-            empty: false,
-        }))
+        Ok(Box::new(self.record(spec.clone())))
     }
 
     fn recover(&self, spec: &RecordingSpec) -> Result<Movie, Unrecovered> {
@@ -255,20 +315,36 @@ impl Recording for FakeRecording {
     }
 
     fn pause(&mut self, at_ns: u64) {
+        self.fakes.dawdle();
         self.empty |= at_ns <= self.start_ns;
         self.fakes.call("pause");
+        let mut script = self.fakes.script();
+        script.paused_at.push(at_ns);
+        if let Some(clock) = &mut script.clocks.recorder {
+            clock.pause(at_ns);
+        }
     }
 
-    fn resume(&mut self, _at_ns: u64) {
+    fn resume(&mut self, at_ns: u64) {
+        self.fakes.dawdle();
         self.empty = false;
         self.fakes.call("resume");
+        if let Some(clock) = &mut self.fakes.script().clocks.recorder {
+            clock.resume(at_ns);
+        }
         let takes = self.fakes.script().resume_takes;
         std::thread::sleep(takes);
     }
 
     fn stop(self: Box<Self>, at_ns: u64) -> Result<Movie, String> {
         self.fakes.call("stop");
-        self.fakes.script().stopped_at = Some(at_ns);
+        {
+            let mut script = self.fakes.script();
+            script.stopped_at = Some(at_ns);
+            if let Some(clock) = &mut script.clocks.recorder {
+                clock.pause(at_ns);
+            }
+        }
         self.fakes.block();
         if self.empty {
             std::fs::remove_file(&self.spec.movie).map_err(|error| error.to_string())?;
@@ -295,6 +371,7 @@ impl Recording for FakeRecording {
 
 impl Input for Fakes {
     fn start(&self, _setup: InputSetup) -> Result<Box<dyn Collecting>, String> {
+        self.dawdle();
         self.block();
         let how = self.script().input;
         act(how, "input", None)?;
@@ -316,12 +393,22 @@ impl Collecting for Fakes {
         self.script().cutoff.clone()
     }
 
-    fn pause_at(&self, _at_ns: u64) {
+    fn pause_at(&self, at_ns: u64) {
+        self.dawdle();
         self.call("input pause");
+        let mut script = self.script();
+        // What came after `at_ns` is taken back.
+        if let Some(since) = script.clocks.reading_since.take()
+            && since < at_ns
+        {
+            script.clocks.reads.push((since, at_ns));
+        }
     }
 
     fn resume(&self) -> bool {
+        self.dawdle();
         self.call("input resume");
+        self.script().clocks.reading_since = Some(monotonic_ns());
         true
     }
 
@@ -333,7 +420,8 @@ impl Collecting for Fakes {
         collected()
     }
 
-    fn stop(self: Box<Self>, _clock: &CaptureClock) -> Collected {
+    fn stop(self: Box<Self>, clock: &CaptureClock) -> Collected {
+        self.script().clocks.engine = Some(clock.clone());
         self.block();
         let how = self.script().input_stop;
         act(how, "input", None).expect("the input stops");
@@ -347,7 +435,9 @@ impl Overlay for Fakes {
         self.call("clear screen");
     }
 
-    fn show(&self, _setup: OverlaySetup, service: ServiceHandle) -> Result<(), String> {
+    fn show(&self, setup: OverlaySetup, service: ServiceHandle) -> Result<(), String> {
+        self.dawdle();
+        self.script().clocks.overlay = Some(setup.clock);
         let how = self.script().overlay;
         act(how, "overlay", None)?;
         self.call("opening");
@@ -375,12 +465,20 @@ impl Overlay for Fakes {
         self.call(format!("draw {on}"));
     }
 
-    fn pause(&self, _at_ns: u64) {
+    fn pause(&self, at_ns: u64) {
+        self.dawdle();
+        if let Some(clock) = &mut self.script().clocks.overlay {
+            clock.pause(at_ns);
+        }
         let shown = self.script().phases.last().copied();
         self.call(format!("overlay pause, showing {shown:?}"));
     }
 
-    fn resume(&self, _at_ns: u64) {
+    fn resume(&self, at_ns: u64) {
+        self.dawdle();
+        if let Some(clock) = &mut self.script().clocks.overlay {
+            clock.resume(at_ns);
+        }
         let shown = self.script().phases.last().copied();
         self.call(format!("overlay resume, showing {shown:?}"));
     }
