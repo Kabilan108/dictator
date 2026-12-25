@@ -73,7 +73,8 @@ Commands are one object with an optional `id`, answered by
 | `export` | `format`: `gif` or `webm` |
 | `publish`, `copy`, `open`, `open_folder` | |
 
-Audio defaults: `annotate` microphone on, desktop off; `record` both off;
+`defaults` in every state says what a `start` that leaves fields out would use, so
+a client can show its switches without knowing the rules. Audio defaults: `annotate` microphone on, desktop off; `record` both off;
 `meeting` both on. A missing `output` is the focused one.
 
 ## CLI
