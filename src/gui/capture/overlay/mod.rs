@@ -42,8 +42,10 @@ use crate::capture::protocol::{KeyDisplay, State};
 pub use keys::KeyLabel;
 use stage::{Stage, Surface};
 
-/// How long [`CaptureOverlay::finish`] waits for the UI thread.
-const FINISH_WAIT: Duration = Duration::from_secs(2);
+/// How long [`CaptureOverlay::finish`] waits for the UI thread, first for the
+/// input that already arrived to come through and then for what there is.
+const SETTLE_WAIT: Duration = Duration::from_millis(400);
+const FINISH_WAIT: Duration = Duration::from_millis(1_600);
 
 /// One recording, as the overlay needs to know it.
 #[derive(Clone, Debug)]
@@ -161,9 +163,18 @@ impl CaptureOverlay {
     /// the UI thread is gone or stuck.
     pub fn finish(&self) -> Option<Vec<Stroke>> {
         let (reply, strokes) = mpsc::channel();
+        let late = reply.clone();
+        self.handle.update(move |stage, tx| {
+            stage.finish_settled(reply, monotonic_ns());
+            tx.request_poll();
+        });
+        if let Ok(strokes) = strokes.recv_timeout(SETTLE_WAIT) {
+            return Some(strokes);
+        }
+        // A covered or sleeping overlay may draw no frame to settle in.
         self.handle.update(move |stage, tx| {
             // The caller may have stopped waiting.
-            let _ = reply.send(stage.finish(monotonic_ns()));
+            let _ = late.send(stage.finish(monotonic_ns()));
             tx.request_poll();
         });
         strokes.recv_timeout(FINISH_WAIT).ok()
@@ -215,6 +226,10 @@ pub fn install<S: 'static>(
                 ..OverlayOptions::default()
             })
             .on_key(stage::on_key)
+            .on_focus(|stage, focused, tx| {
+                stage.focus(focused, monotonic_ns());
+                tx.request_poll();
+            })
             .release_gpu_when_hidden()
             .poll(poll),
         Stage::new(dark),

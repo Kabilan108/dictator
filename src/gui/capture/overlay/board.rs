@@ -63,26 +63,26 @@ impl Drawn {
     /// The stroke in capture time and fractions of the target. Points outside
     /// the recording or inside a pause are left out; `None` if none are left.
     fn data(&self, area: &Area, clock: &CaptureClock) -> Option<Stroke> {
-        let ended = self.ended.unwrap_or(self.began);
-        let point = |at: [f32; 2], t: f64| {
+        let place = |at: [f32; 2], t: u64| {
             let [x, y] = area.fraction(at);
-            Some(StrokePoint {
-                t: clock.at_ms(nanoseconds(t))?,
-                x,
-                y,
-            })
+            StrokePoint { t, x, y }
         };
+        let recorded = |t: f64| clock.at_ms(nanoseconds(t));
+        // A pause that cuts a shape short is where its last moment was
+        // recorded; the capture clock stands still there.
+        let end = clock.elapsed_ms(nanoseconds(self.ended.unwrap_or(self.began)));
         let points: Vec<StrokePoint> = match &self.pen {
-            Some(pen) => pen.drawn().filter_map(|(at, t)| point(at, t)).collect(),
-            None if self.tool == Tool::Pin => point(self.to, ended).into_iter().collect(),
+            Some(pen) => pen
+                .drawn()
+                .filter_map(|(at, t)| Some(place(at, recorded(t)?)))
+                .collect(),
             None => {
-                let from = point(self.from, self.began)?;
-                // A shape cut short by a pause still has both its ends.
-                let to = point(self.to, ended).or_else(|| {
-                    let [x, y] = area.fraction(self.to);
-                    Some(StrokePoint { t: from.t, x, y })
-                })?;
-                vec![from, to]
+                let began = recorded(self.began)?;
+                if self.tool == Tool::Pin {
+                    vec![place(self.to, end)]
+                } else {
+                    vec![place(self.from, began), place(self.to, end)]
+                }
             }
         };
         Some(Stroke {
@@ -476,6 +476,29 @@ mod tests {
         assert!(board.strokes().is_empty());
         assert_eq!(board.visible(START + 2.4).count(), 0);
         added(stroke(&mut board, &area, &clock, 3.0, still, still));
+    }
+
+    #[test]
+    fn shapes_and_pins_cut_by_a_pause_end_at_the_pause() {
+        for (tool, times) in [
+            (Tool::Arrow, vec![1_000, 1_250]),
+            (Tool::Rectangle, vec![1_000, 1_250]),
+            (Tool::Pin, vec![1_250]),
+        ] {
+            let (mut board, area, mut clock) = setup();
+            // An earlier pause must not count.
+            clock.pause(nanoseconds(START + 0.2));
+            clock.resume(nanoseconds(START + 0.7));
+            board.tool = tool;
+            board.begin([10.0, 10.0], START + 1.5, true);
+            board.drag([200.0, 100.0], START + 1.7);
+            clock.pause(nanoseconds(START + 1.75));
+            let cut = added(board.lift(START + 1.76, &area, &clock));
+            let points: Vec<u64> = cut.points.iter().map(|point| point.t).collect();
+            assert_eq!(points, times, "{tool:?}");
+            assert_eq!((cut.t0, cut.t1), (times[0], times[times.len() - 1]));
+            assert_eq!(cut.points[times.len() - 1].x, 0.5);
+        }
     }
 
     #[test]
