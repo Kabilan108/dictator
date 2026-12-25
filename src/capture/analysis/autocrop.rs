@@ -26,6 +26,7 @@ use std::collections::HashMap;
 
 use super::candidates::{CONTENT_CELL, Candidates, Screen};
 use super::ink::Overlay;
+use super::sketch::settled_events;
 use crate::capture::model::{
     CursorSample, Event, Frame, Mark, Session, Stroke, Target, TargetMode, Tool, WindowSnapshot,
 };
@@ -1219,7 +1220,12 @@ pub(super) fn crops_for(
 ) -> Option<(Vec<Crop>, String)> {
     let settings = Settings::for_target(&session.target)?;
     let times: Vec<u64> = views.iter().map(|view| view.t).collect();
-    let mut input = Input::new(session, events, &times, settings.ink_margin);
+    // The clicks keyframes were chosen by, a double-click being one, but every step of a scroll.
+    let is_scroll = |event: &Event| matches!(event, Event::Scroll { .. });
+    let mut activity = settled_events(events);
+    activity.retain(|event| !is_scroll(event));
+    activity.extend(events.iter().filter(|event| is_scroll(event)).cloned());
+    let mut input = Input::new(session, &activity, &times, settings.ink_margin);
     let changes: Vec<Vec<Rect>> = views
         .iter()
         .enumerate()

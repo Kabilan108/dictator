@@ -805,11 +805,14 @@ pub(super) fn select_keyframes(
             .last()
             .is_some_and(|last| last.t < screens[settled].t)
     {
+        // Steps too small to tell from noise can still add up to a new view by the very end. Words
+        // said since it settled go with either.
         let t = screens[settled].t;
-        let result = scene(settled, (t, t), 0.0);
-        if admissible(&result, &selected) {
-            selected.push(result);
-        }
+        let result = [settled, last]
+            .map(|screen| scene(screen, (t, t), 0.0))
+            .into_iter()
+            .find(|result| admissible(result, &selected));
+        selected.extend(result);
     }
     let times: Vec<u64> = selected.iter().map(|c| c.t).collect();
     let anchors: Vec<u64> = selected.iter().map(Candidate::anchor).collect();
@@ -1616,6 +1619,28 @@ mod tests {
         // Noise alone is nothing new.
         let still = select(&frames[201..], &[click(40_300, 0.9, 0.9)], &silent(), 6);
         assert_eq!(still.len(), 1);
+    }
+
+    /// A line one cell high grows across four of the blocks screens are compared by. The view
+    /// from which only noise-sized changes remain is still too like the first one to keep.
+    #[test]
+    fn a_slowly_drawn_line_is_kept_once_finished() {
+        let frames: Vec<_> = (0..=60_u64)
+            .map(|i| {
+                let mut frame = frame(i * 200, 40);
+                let rgba = std::sync::Arc::make_mut(&mut frame.rgba);
+                let painted = i.saturating_sub(3).min(32) as usize;
+                for pixel in rgba.chunks_mut(4).take(painted) {
+                    pixel[..3].fill(220);
+                }
+                frame
+            })
+            .collect();
+        let transcript = spoken(&[(300, "Drawing."), (8_000, "Finished.")]);
+        let selected = select(&frames, &[click(100, 0.9, 0.9)], &transcript, 6);
+        assert_eq!(selected.len(), 2, "{:?}", times(&selected));
+        assert!(selected[1].t >= 7_000, "{:?}", times(&selected));
+        assert_eq!(selected[1].said.as_deref(), Some("Finished."));
     }
 
     #[test]
