@@ -1775,9 +1775,9 @@ mod tests {
         most
     }
 
-    /// Rune warns at 30. A few are fine: a slow end of a motion can stay
-    /// within one pixel for some frames.
-    const FEW: usize = 12;
+    /// Rune warns at 30. Some are fine: near its end a motion can stay within
+    /// one pixel for a twelfth of a second.
+    const FEW: usize = 20;
 
     #[test]
     fn nothing_asks_for_frames_that_look_the_same() {

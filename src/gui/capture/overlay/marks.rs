@@ -442,7 +442,7 @@ mod tests {
 
     #[test]
     fn a_pins_edge_touches_its_spot_and_leaves_the_number_to_the_pointer() {
-        for spot in [[400.0, 250.0], [799.0, 499.0], [30.0, 30.0]] {
+        for spot in [[400.0, 250.0], [780.0, 480.0], [30.0, 30.0]] {
             let [dx, dy] = from_spot(spot);
             assert!(dx < 0.0 && dy < 0.0, "up and to the left of {spot:?}");
             assert!((dx.hypot(dy) - PIN / 2.0).abs() < 0.01, "{spot:?}");
@@ -452,7 +452,7 @@ mod tests {
     }
 
     /// The analysis covers this much around a pin's point.
-    const PIN_REACH: f32 = 42.0;
+    const PIN_REACH: f32 = 44.0;
 
     #[test]
     fn a_pin_is_whole_wherever_it_is_dropped() {

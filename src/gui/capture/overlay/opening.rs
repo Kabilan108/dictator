@@ -1,9 +1,11 @@
 //! Whether a recording's overlay made it onto the screen, and that it has left
 //! it, each told once.
 
+type Tell = Box<dyn FnOnce(Result<(), String>) + Send>;
+
 /// Who waits to hear whether the overlay opened. Dropped without an answer, as
 /// when the app ends, it says so itself.
-pub(super) struct Opened(Option<Box<dyn FnOnce(Result<(), String>) + Send>>);
+pub(super) struct Opened(Option<Tell>);
 
 impl Opened {
     pub(super) fn new(tell: impl FnOnce(Result<(), String>) + Send + 'static) -> Self {
