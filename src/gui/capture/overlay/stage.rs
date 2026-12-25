@@ -74,8 +74,8 @@ pub(super) struct Step {
     pub(super) wake: Option<Duration>,
 }
 
-/// The strokes in the data, where any thread can read them: a UI that hangs
-/// cannot be asked for them.
+/// One recording's strokes in the data, where any thread can read them: a UI
+/// that hangs cannot be asked for them.
 pub(super) type Ledger = Arc<Mutex<Vec<(u64, Stroke)>>>;
 
 /// A recording that is over, once the last input has come through.
@@ -199,11 +199,14 @@ impl Stage {
 
     /// Starts a recording's overlay from nothing. Returns the number that
     /// [`Self::presented`] and [`Self::unopened`] know this show by.
-    pub(super) fn open(&mut self, setup: &Setup, opened: Opened) -> u64 {
-        let show = self.opening.begin(opened);
+    /// Its strokes go to `ledger`, which is this recording's alone.
+    pub(super) fn open(&mut self, setup: &Setup, opened: Opened, ledger: Ledger) -> u64 {
+        // The end of the last recording is not news of this one, so it comes
+        // before anyone listens for this one.
         if self.finishing.is_some() {
             self.finish((self.now * NS) as u64);
         }
+        let show = self.opening.begin(opened);
         if self.told != (false, false) {
             self.surface.push(Surface::ReleaseKeys);
             self.out.push(Output::Drawing {
@@ -214,10 +217,9 @@ impl Stage {
         // What an earlier show still asked of the surface is not for this one.
         self.surface
             .retain(|request| !matches!(request, Surface::Show | Surface::Hide));
-        self.ledger().clear();
         *self = Self {
             session: Some(Session::new(setup)),
-            ledger: Arc::clone(&self.ledger),
+            ledger,
             link: self.link.take(),
             opening: std::mem::take(&mut self.opening),
             dark: self.dark,
@@ -259,8 +261,16 @@ impl Stage {
             return;
         }
         self.unseen = self.session.take().map(|session| session.setup);
+        self.wipe();
         self.surface.push(Surface::Hide);
         self.opening.end(Err(why));
+    }
+
+    /// Takes everything off the recorded area. The strokes stay in the data.
+    fn wipe(&mut self) {
+        self.board.wipe();
+        self.clicks.wipe();
+        self.keys = Keys::default();
     }
 
     /// Nothing more of a recording whose overlay never opened is to be shown.
@@ -428,9 +438,7 @@ impl Stage {
             if matches!(session.phase, Phase::Recording | Phase::Paused) {
                 session.phase = Phase::Processing;
             }
-            self.board.wipe();
-            self.clicks.wipe();
-            self.keys.wipe();
+            self.wipe();
         }
         let strokes = self.board.strokes();
         for reply in self.finishing.take().unwrap_or_default().replies {
@@ -889,7 +897,9 @@ pub(super) fn view(stage: &Stage, cx: &mut Cx<Stage>) -> El {
     let live = !session.finished && !held;
     root.children(stage.backdrop.map(|backdrop| backdrop_view(backdrop, area)))
         .children((!session.finished).then(|| border(p, area, &reading)))
-        .child(recorded(stage, session, p, &reading))
+        // Never beside an ending: what was typed or drawn belongs to the
+        // recording, and to nothing after it.
+        .children((!session.finished).then(|| recorded(stage, session, p, &reading)))
         .children(session.capsule.view(p, area, &reading, stage.now, live))
 }
 
@@ -1088,7 +1098,7 @@ mod tests {
     /// A recording of `frame` on a monitor away from the origin at 150 %.
     fn recording(frame: [f64; 4]) -> Stage {
         let mut stage = Stage::new(Some(true));
-        let show = stage.open(&setup(frame), unheard());
+        let show = stage.open(&setup(frame), unheard(), Ledger::default());
         stage.presented(show);
         rest(&mut stage, 0, 1_000);
         stage
@@ -1667,7 +1677,7 @@ mod tests {
     fn a_recording_that_replaces_a_drawing_one_reports_drawing_off() {
         let mut stage = recording(REGION);
         stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
-        stage.open(&setup(REGION), unheard());
+        stage.open(&setup(REGION), unheard(), Ledger::default());
         let off = Output::Drawing {
             active: false,
             pen: false,
@@ -1814,7 +1824,7 @@ mod tests {
         let mut setup = setup(REGION);
         setup.clock.pause(START + 500 * MS);
         let mut stage = Stage::new(Some(true));
-        stage.open(&setup, unheard());
+        stage.open(&setup, unheard(), Ledger::default());
         rest(&mut stage, 1_000, 2_000);
         let reading = stage.reading(START + 2_000 * MS);
         assert!(reading.paused);
@@ -1840,7 +1850,7 @@ mod tests {
         const TICK: u64 = 1_000_000_000 / 240;
         let env = Env::new(true, 1.25);
         let mut stage = Stage::new(Some(true));
-        let show = stage.open(&setup(frame), unheard());
+        let show = stage.open(&setup(frame), unheard(), Ledger::default());
         stage.presented(show);
         let mut runtime = Runtime::new(stage, view, (1280.0, 720.0), env);
         let mut act = Some(act);
@@ -1946,7 +1956,7 @@ mod tests {
     fn a_show_is_answered_once_its_first_frame_is_up() {
         let mut stage = Stage::new(None);
         let (opened, told) = listener();
-        let show = stage.open(&setup(REGION), opened);
+        let show = stage.open(&setup(REGION), opened, Ledger::default());
         rest(&mut stage, 0, 100);
         assert!(told.try_recv().is_err(), "nothing is on screen yet");
         stage.presented(show);
@@ -1963,7 +1973,7 @@ mod tests {
     fn a_show_that_never_appears_says_why_and_leaves_nothing_behind() {
         let mut stage = Stage::new(None);
         let (opened, told) = listener();
-        let show = stage.open(&setup(REGION), opened);
+        let show = stage.open(&setup(REGION), opened, Ledger::default());
         stage.input(Input::Draw(Some(true)), START + 50 * MS);
         assert!(stage.unopened(show, "asleep".into(), START + 100 * MS));
         assert_eq!(told.try_recv(), Ok(Err("asleep".to_owned())));
@@ -1981,13 +1991,13 @@ mod tests {
             },
             |stage| state(stage, Phase::Idle, 50),
             |stage| {
-                stage.open(&setup(WHOLE), unheard());
+                stage.open(&setup(WHOLE), unheard(), Ledger::default());
             },
         ];
         for (index, end) in ends.into_iter().enumerate() {
             let mut stage = Stage::new(None);
             let (opened, told) = listener();
-            let show = stage.open(&setup(REGION), opened);
+            let show = stage.open(&setup(REGION), opened, Ledger::default());
             end(&mut stage);
             assert!(matches!(told.try_recv(), Ok(Err(_))), "end {index}");
             stage.presented(show);
@@ -1998,9 +2008,9 @@ mod tests {
     #[test]
     fn an_earlier_shows_first_frame_does_not_answer_the_next() {
         let mut stage = Stage::new(None);
-        let first = stage.open(&setup(REGION), unheard());
+        let first = stage.open(&setup(REGION), unheard(), Ledger::default());
         let (opened, told) = listener();
-        let second = stage.open(&setup(REGION), opened);
+        let second = stage.open(&setup(REGION), opened, Ledger::default());
         stage.presented(first);
         assert!(!stage.unopened(first, "late".into(), START));
         assert!(told.try_recv().is_err());
@@ -2012,7 +2022,7 @@ mod tests {
     fn an_app_that_ends_still_answers() {
         let mut stage = Stage::new(None);
         let (opened, told) = listener();
-        stage.open(&setup(REGION), opened);
+        stage.open(&setup(REGION), opened, Ledger::default());
         drop(stage);
         assert!(matches!(told.try_recv(), Ok(Err(_))));
     }
@@ -2046,7 +2056,7 @@ mod tests {
         stage.clear(START + 1_500 * MS);
         assert!(stage.capsule_rect().is_none());
         // Nothing is left that could still be waiting to hide the next show.
-        stage.open(&setup(REGION), unheard());
+        stage.open(&setup(REGION), unheard(), Ledger::default());
         rest(&mut stage, 1_600, 6_000);
         assert!(stage.capsule_rect().is_some());
         assert!(!stage.surface.contains(&Surface::Hide));
@@ -2094,7 +2104,7 @@ mod tests {
             .map(|(name, end)| {
                 let mut stage = Stage::new(None);
                 let (opened, told) = listener();
-                let show = stage.open(&setup(REGION), opened);
+                let show = stage.open(&setup(REGION), opened, Ledger::default());
                 rest(&mut stage, 0, 200);
                 end(&mut stage, START + 200 * MS);
                 let at_once = matches!(told.try_recv(), Ok(Err(_)));
@@ -2114,7 +2124,7 @@ mod tests {
     fn a_recording_hidden_before_its_first_frame_leaves_no_capsule_to_fade() {
         for input in [Input::Hide, ending(Phase::Idle)] {
             let mut stage = Stage::new(None);
-            stage.open(&setup(REGION), unheard());
+            stage.open(&setup(REGION), unheard(), Ledger::default());
             rest(&mut stage, 0, 200);
             stage.input(input, START + 200 * MS);
             assert!(stage.capsule_rect().is_none());
@@ -2130,7 +2140,7 @@ mod tests {
             for phase in [Phase::Done, Phase::Error] {
                 let mut stage = Stage::new(None);
                 let (opened, told) = listener();
-                let show = stage.open(&setup(REGION), opened);
+                let show = stage.open(&setup(REGION), opened, Ledger::default());
                 rest(&mut stage, 0, 200);
                 if failed {
                     stage.unopened(show, "asleep".into(), START + 200 * MS);
@@ -2161,9 +2171,9 @@ mod tests {
     #[test]
     fn a_failed_show_does_not_hide_the_one_after_it() {
         let mut stage = Stage::new(None);
-        let failed = stage.open(&setup(REGION), unheard());
+        let failed = stage.open(&setup(REGION), unheard(), Ledger::default());
         stage.unopened(failed, "not connected".into(), START);
-        stage.open(&setup(REGION), unheard());
+        stage.open(&setup(REGION), unheard(), Ledger::default());
         assert!(!stage.surface.contains(&Surface::Hide));
         rest(&mut stage, 0, 200);
         assert!(!stage.surface.contains(&Surface::Hide));
@@ -2172,7 +2182,7 @@ mod tests {
     fn overlay_of(handle: rune::OverlayHandle<Stage>, stage: &Stage) -> CaptureOverlay {
         CaptureOverlay {
             handle,
-            ledger: Arc::clone(&stage.ledger),
+            ledger: Arc::new(Mutex::new(Arc::clone(&stage.ledger))),
         }
     }
 
@@ -2223,5 +2233,105 @@ mod tests {
         stage.step(START + 1_200 * MS);
         let reading = stage.reading(START + 1_200 * MS);
         assert_eq!(stage.waiting_pin(&reading), None);
+    }
+
+    // Findings of the review of f67f1310.
+
+    #[test]
+    fn a_show_that_replaces_a_finishing_recording_is_not_told_of_its_end() {
+        let mut stage = recording(REGION);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        stage.press([0.0, 0.0], START + 1_100 * MS);
+        glide(&mut stage, [0.0, 0.0], [90.0, 90.0], 1_100);
+        let (reply, strokes) = std::sync::mpsc::channel();
+        stage.finish_settled(reply, START + 1_400 * MS);
+        stage.step(START + 1_400 * MS);
+        assert!(strokes.try_recv().is_err(), "still settling");
+
+        let (opened, told) = listener();
+        let show = stage.open(&setup(REGION), opened, Ledger::default());
+        assert_eq!(strokes.try_recv().unwrap().len(), 1, "the old one's ink");
+        assert!(told.try_recv().is_err(), "nothing happened to the new one");
+        stage.presented(show);
+        assert_eq!(told.try_recv(), Ok(Ok(())));
+        assert!(stage.capsule_rect().is_some());
+        assert!(!stage.surface.contains(&Surface::Hide));
+    }
+
+    /// The UI hangs before it has even begun the second recording.
+    #[test]
+    fn a_stalled_ui_never_gives_one_recording_anothers_ink() {
+        let (_shared, handle) = rune::OverlayHandle::<Stage>::pending();
+        let mut runtime = drawing_with_the_pen();
+        let overlay = overlay_of(handle, &runtime.state);
+        drag(&mut runtime, [300.0, 200.0], [500.0, 200.0]);
+        runtime.pointer_up(500.0, 200.0);
+        runtime.frame(0.016);
+        assert_eq!(runtime.state.board.strokes().len(), 1);
+        overlay.show(setup(REGION), |_| {});
+        assert_eq!(overlay.finish(), Some(Vec::new()));
+    }
+
+    fn picture(stage: Stage) -> String {
+        let env = Env::new(true, 1.0);
+        let mut runtime = Runtime::new(stage, view, (1280.0, 720.0), env);
+        runtime.frame(0.0);
+        format!("{:?}", runtime.instances())
+    }
+
+    /// Typed text in a label can be a password. None of what was to be drawn
+    /// over the recorded area may turn up beside the message that it failed.
+    #[test]
+    fn an_ending_shows_nothing_that_was_typed_clicked_or_drawn() {
+        type End = fn(&mut Stage, u64, u64);
+        let ends: [(&str, End); 3] = [
+            ("the surface failed", |stage, show, now| {
+                stage.unopened(show, "asleep".into(), now);
+            }),
+            ("finished early", |stage, _, now| {
+                stage.finish(now);
+            }),
+            ("ended while open", |stage, show, now| {
+                stage.presented(show);
+                stage.finish(now);
+            }),
+        ];
+        for (name, end) in ends {
+            for phase in [Phase::Processing, Phase::Done, Phase::Error] {
+                let ending_after = |busy: bool| {
+                    let mut stage = Stage::new(Some(true));
+                    let show = stage.open(&setup(REGION), unheard(), Ledger::default());
+                    rest(&mut stage, 0, 100);
+                    if busy {
+                        let label = KeyLabel {
+                            id: 1,
+                            text: "hunter2".into(),
+                            count: 1,
+                        };
+                        stage.input(Input::Key(label), START + 100 * MS);
+                        button(&mut stage, true, (3000.0, 400.0), 100);
+                        stage.input(Input::Draw(Some(true)), START + 100 * MS);
+                        stage.press([10.0, 10.0], START + 100 * MS);
+                        stage.pointer([90.0, 90.0], START + 104 * MS);
+                        stage.release([90.0, 90.0], START + 108 * MS);
+                    }
+                    rest(&mut stage, 112, 200);
+                    end(&mut stage, show, START + 200 * MS);
+                    stage.input(ending(phase), START + 208 * MS);
+                    assert!(stage.keys.deadline().is_none(), "{name}, {phase:?}");
+                    assert_eq!(stage.board.visible(stage.now).count(), 0);
+                    assert_eq!(stage.clicks.view(stage.now).count(), 0);
+                    // The capsule has folded its tools away by then, and a
+                    // label would still be up.
+                    rest(&mut stage, 216, 1_400);
+                    assert!(stage.capsule_rect().is_some(), "{name}, {phase:?}");
+                    picture(stage)
+                };
+                assert!(
+                    ending_after(true) == ending_after(false),
+                    "{name}, {phase:?}: more than the message is drawn"
+                );
+            }
+        }
     }
 }

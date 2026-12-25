@@ -13,7 +13,7 @@ use crate::capture::model::{Button, InkColor, Rect, Target, Tool};
 use crate::capture::protocol::{CaptureResult, KeyDisplay, Phase, Progress, State};
 
 use super::opening::Opened;
-use super::stage::{self, Backdrop, Stage};
+use super::stage::{self, Backdrop, Ledger, Stage};
 use super::{CaptureOverlay, Input, KeyLabel, Setup, install};
 
 const SCREEN: (f32, f32) = (1280.0, 720.0);
@@ -198,7 +198,7 @@ impl<'a> Play<'a> {
             keys,
             can_draw: true,
         };
-        let show = stage.open(&setup, Opened::new(|_| {}));
+        let show = stage.open(&setup, Opened::new(|_| {}), Ledger::default());
         stage.presented(show);
         let mut play = Self {
             stage,

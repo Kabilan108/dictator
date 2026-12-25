@@ -214,10 +214,6 @@ impl Keys {
             .reduce(f64::min)
     }
 
-    pub(super) fn wipe(&mut self) {
-        self.plates.clear();
-    }
-
     /// `lift` moves the stack up, out of the way of a capsule under it.
     pub(super) fn view(&self, p: Paint, fit: Fit, lift: f32) -> impl Iterator<Item = El> + '_ {
         let k = fit.scale;
