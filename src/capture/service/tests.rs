@@ -237,7 +237,9 @@ fn cancelling_deletes_the_recording_and_its_journal() {
     wait_phase(&mut client, Phase::Idle);
     eventually("the movie is deleted", || rig.movie().is_none());
     eventually("the journal is deleted", || rig.journals() == 0);
-    assert!(fakes.called("discard") && fakes.called("finish"));
+    eventually("every part ends", || {
+        fakes.called("discard") && fakes.called("finish")
+    });
 }
 
 #[test]
@@ -1003,7 +1005,9 @@ fn locking_child() {
     eventually("input is read", || fakes.called("input resume"));
     set_locked(true);
     set_locked(false);
-    wait_phase(&mut client, Phase::Paused);
+    wait_for(&mut client, "paused and unlocked", |state| {
+        state.phase == Phase::Paused && state.actions.contains(&Action::Resume)
+    });
     client.send(Command::Resume).unwrap();
     wait_phase(&mut client, Phase::Recording);
 
@@ -1021,7 +1025,7 @@ fn locking_child() {
         "it read the lock screen: {:?}",
         fakes.script().calls
     );
-    assert!(fakes.called("input pause"));
+    eventually("the input pauses", || fakes.called("input pause"));
     set_locked(false);
     wait_for(&mut client, "unlocked", |state| {
         state.actions.contains(&Action::Resume)
@@ -1599,6 +1603,8 @@ fn an_overlay_cannot_command_the_recording_after_its_own() {
     let old = fakes.script().overlay_handle.take().unwrap();
     client.send(Command::Cancel).unwrap();
     wait_phase(&mut client, Phase::Idle);
+    // Its recorder pauses, too, and that must not be taken for the next one's.
+    eventually("the first recorder is gone", || fakes.called("discard"));
     fakes.script().calls.clear();
     client.send(start(Preset::Annotate)).unwrap();
     wait_phase(&mut client, Phase::Recording);
@@ -1885,15 +1891,20 @@ fn a_pen_turned_on_before_the_overlay_is_there_is_on_in_it() {
 
 #[test]
 fn a_ui_that_never_answers_ends_the_service() {
+    use super::ui::UiRequest;
+
     let (port, inbox) = super::ui::ui_channel();
     let quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Takes every request and answers none.
+    // Opens the overlay and then hangs with whatever else it is asked.
     let ui = std::thread::spawn({
         let quit = Arc::clone(&quit);
         move || {
             let mut asked = Vec::new();
             while !quit.load(std::sync::atomic::Ordering::SeqCst) {
-                asked.extend(inbox.next());
+                match inbox.next() {
+                    Some(UiRequest::Show { reply, .. }) => reply.send(Ok(())),
+                    request => asked.extend(request),
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1904,20 +1915,24 @@ fn a_ui_that_never_answers_ends_the_service() {
     parts.overlay = Arc::new(port);
     let options = Options {
         limits: Limits {
-            // Longer than the overlay is waited for.
-            part: Duration::from_millis(5500),
+            // Longer than the service itself waits for the ink.
+            part: Duration::from_millis(4700),
             shut_down: Duration::from_millis(500),
             ..Limits::default()
         },
         ..rig.options()
     };
     let service = Service::start(parts, options, |_| {}).unwrap();
-    rig.client().send(start(Preset::Annotate)).unwrap();
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    eventually("input is read", || fakes.called("input resume"));
+    client.send(STOP).unwrap();
     let (ended, end) = std::sync::mpsc::channel();
     std::thread::spawn(move || ended.send(service.wait()));
     let error = end.recv_timeout(LIMIT).expect("it went on").unwrap_err();
     assert!(
-        error.to_string().contains("Showing the overlay got stuck"),
+        error.to_string().contains("Closing the overlay got stuck"),
         "{error}"
     );
     quit.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2050,15 +2065,13 @@ fn everyone_agrees_on_when_a_recording_was_paused() {
                 });
             }
         });
-        let running = [Phase::Recording, Phase::Paused];
-        eventually("it started", || {
-            rig.client().state().unwrap().phase != Phase::Selecting
+        let phase = || rig.client().state().unwrap().phase;
+        eventually("it started", || phase() != Phase::Selecting);
+        // A stop from above may still be on its way.
+        eventually("the overlay is up or the recording over", || {
+            fakes.called("show") || !matches!(phase(), Phase::Recording | Phase::Paused)
         });
-        if running.contains(&rig.client().state().unwrap().phase) {
-            // Whatever is still on its way, such as an overlay opening.
-            eventually("the overlay is up", || fakes.called("show"));
-            door.command(None, STOP, Box::new(|_| {}));
-        }
+        door.command(None, STOP, Box::new(|_| {}));
         eventually("it ended", || {
             let phase = rig.client().state().unwrap().phase;
             phase == Phase::Done || phase == Phase::Idle

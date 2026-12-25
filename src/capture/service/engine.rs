@@ -70,6 +70,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            // Longer than an overlay may take to open.
             part: Duration::from_secs(20),
             stop: Duration::from_secs(30),
             analysis: Duration::from_secs(10 * 60),

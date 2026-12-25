@@ -18,7 +18,9 @@ use super::{ServiceHandle, Watchdog, Watched};
 use crate::capture::model::Stroke;
 use crate::capture::protocol::State;
 
-const SHOW_LIMIT: Duration = Duration::from_secs(5);
+/// The overlay allows itself 15 seconds while the process is young and 3.5
+/// after that, so this is reached only when the UI hangs.
+const SHOW_LIMIT: Duration = Duration::from_secs(16);
 const CLEAR_LIMIT: Duration = Duration::from_secs(2);
 /// The overlay itself gives up on a stuck UI after 2 seconds, and still has the
 /// strokes that were done by then.
