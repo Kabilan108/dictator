@@ -84,6 +84,11 @@ error output is shown and the recording stays where it was. Anything it leaves
 running in its own process group is ended with it, so a tool that works in the
 background should hand over to a service.
 
+A hand-off that failed can be repeated with `dictator-capture meeting`, which
+also hands over a recording that was not made as a meeting. When the command was
+stopped before it could answer, it may have taken the recording already, so it is
+not offered again.
+
 A meeting command may print `{"recording":"/new/path.mp4","job_id":"…"}` when it
 moved the file. A publish command prints the link, as `{"url":"…"}` or on a line
 of its own, and the link is copied.

@@ -14,7 +14,7 @@ use chrono::Local;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::jobs;
+use super::jobs::{self, Failure};
 use super::journal::{Entry, Journals, Reached};
 use super::machine::{
     After, Effect, Info, JobContext, JobId, JobOutput, Machine, Now, Recovered, Run, sentences,
@@ -67,7 +67,7 @@ pub(super) enum Msg {
         JobId,
         Option<Box<Entry>>,
         PathBuf,
-        Result<JobOutput, String>,
+        Result<JobOutput, Failure>,
     ),
     Discarded,
     Recovered(Result<Option<Box<Recovery>>, String>),
@@ -791,21 +791,26 @@ impl Engine {
         let recording = context.recording.clone();
         self.work(
             "capture-job",
-            move || match kind {
-                JobKind::Export => jobs::export(
-                    exporter.as_ref(),
-                    &context,
-                    format.unwrap_or(ExportFormat::Webm),
-                    &cancel,
-                ),
-                JobKind::Publish => {
-                    jobs::publish(&settings.publish_command, &context, jobs::PUBLISH_LIMIT)
-                }
-                JobKind::Meeting => {
-                    jobs::meeting(&settings.meeting_command, &context, jobs::MEETING_LIMIT)
-                }
+            move || {
+                Ok(match kind {
+                    JobKind::Export => jobs::export(
+                        exporter.as_ref(),
+                        &context,
+                        format.unwrap_or(ExportFormat::Webm),
+                        &cancel,
+                    ),
+                    JobKind::Publish => {
+                        jobs::publish(&settings.publish_command, &context, jobs::PUBLISH_LIMIT)
+                    }
+                    JobKind::Meeting => {
+                        jobs::meeting(&settings.meeting_command, &context, jobs::MEETING_LIMIT)
+                    }
+                })
             },
-            move |finished| Msg::JobFinished(id, entry.map(Box::new), recording, finished),
+            move |finished: Result<Result<JobOutput, Failure>, String>| {
+                let finished = finished.unwrap_or_else(|error| Err(Failure::uncertain(error)));
+                Msg::JobFinished(id, entry.map(Box::new), recording, finished)
+            },
         );
     }
 
@@ -814,13 +819,13 @@ impl Engine {
         id: JobId,
         entry: Option<Box<Entry>>,
         recording: PathBuf,
-        finished: Result<JobOutput, String>,
+        finished: Result<JobOutput, Failure>,
     ) -> Vec<Effect> {
         if let Some(entry) = entry {
             entry.remove();
         }
-        if let Err(error) = &finished {
-            warn!(recording = %recording.display(), "a capture job failed: {error}");
+        if let Err(Failure { message, .. }) = &finished {
+            warn!(recording = %recording.display(), "a capture job failed: {message}");
         }
         let now_at = finished
             .as_ref()
@@ -1094,6 +1099,7 @@ fn recover(
         },
         clipboard,
         meeting,
+        maybe_handed_off: entry.journal.reached == Reached::HandingOff,
     };
     info!(recording = %spec.movie.display(), "recovered a recording");
     if meeting {

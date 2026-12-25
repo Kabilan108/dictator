@@ -75,10 +75,16 @@ Commands are one object with an optional `id`, answered by
 | `rename` | `title` |
 | `export` | `format`: `gif` or `webm` |
 | `publish`, `copy`, `open`, `open_folder` | |
+| `meeting` | |
 
 `defaults` in every state says what a `start` that leaves fields out would use, so
 a client can show its switches without knowing the rules. Audio defaults: `annotate` microphone on, desktop off; `record` both off;
 `meeting` both on. A missing `output` is the focused one.
+
+`meeting` hands a finished recording to the meeting command, whatever it was
+recorded as, and again after a hand-off failed. It is not offered once a hand-off
+succeeded, or while nobody can say whether one did: the command ran out of time
+or was killed, or the service crashed during it.
 
 ## CLI
 

@@ -950,3 +950,61 @@ fn a_recording_nobody_guards_says_so() {
             .contains("Locking the screen would not have paused")
     );
 }
+
+fn job_ended(client: &mut Client) -> State {
+    wait_for(
+        client,
+        "the job ends",
+        |state| matches!(&state.job, Some(job) if job.phase != JobPhase::Running),
+    )
+}
+
+#[test]
+fn a_failed_hand_off_is_tried_again_on_request() {
+    let rig = Rig::new();
+    let ready = rig.path("ready");
+    let script = "[ -e \"$1\" ] || { echo 'the inbox is full' >&2; exit 1; }";
+    rig.configure(json!({
+        "meeting_command": ["/bin/sh", "-c", script, "sh", ready, "{recording}"]
+    }));
+    let _service = rig.serve(&Fakes::default());
+    let mut client = rig.client();
+    client.send(start(Preset::Meeting)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    client.send(STOP).unwrap();
+    let state = job_ended(&mut client);
+    assert_eq!(state.job.unwrap().error.unwrap(), "the inbox is full");
+    assert!(state.actions.contains(&Action::Meeting));
+
+    std::fs::write(&ready, "").unwrap();
+    client.send(Command::Meeting).unwrap();
+    let state = job_ended(&mut client);
+    assert_eq!(state.job.unwrap().phase, JobPhase::Done);
+    assert!(!state.actions.contains(&Action::Meeting));
+    assert!(client.send(Command::Meeting).is_err());
+}
+
+#[test]
+fn a_crash_during_a_hand_off_leaves_it_unknown() {
+    let rig = Rig::new();
+    let runs = rig.path("runs");
+    let script = "echo run >> \"$1\"; exec sleep 2";
+    rig.configure(json!({
+        "meeting_command": ["/bin/sh", "-c", script, "sh", runs]
+    }));
+    let (process, mut client) = recording_process(&rig, Preset::Meeting, false);
+    client.send(STOP).unwrap();
+    eventually("the meeting command runs", || runs.is_file());
+    process.end(libc::SIGKILL);
+
+    let _service = rig.serve(&Fakes::default());
+    let state = wait_phase(&mut rig.client(), Phase::Done);
+    assert!(!state.actions.contains(&Action::Meeting));
+    assert!(state.actions.contains(&Action::Export));
+    let warning = state.result.unwrap().warning.unwrap();
+    assert!(
+        warning.contains("may already have been handed"),
+        "{warning}"
+    );
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+}
