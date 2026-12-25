@@ -51,7 +51,7 @@ Clients never derive state: `elapsed_ms` arrives once a second while recording,
 and `actions` lists exactly the commands that would be accepted now.
 
 ```json
-{"type":"state","phase":"recording","preset":"annotate","title":"2026.12.24-19.30.00","label":"DP-1 1280×720","elapsed_ms":4000,"microphone":true,"desktop_audio":false,"keys":"shortcuts","drawing":false,"actions":["pause","stop","cancel","draw"]}
+{"type":"state","phase":"recording","preset":"annotate","title":"2026.12.24-19.30.00","label":"DP-1 1280×720","output":"DP-1","elapsed_ms":4000,"microphone":true,"desktop_audio":false,"keys":"shortcuts","drawing":false,"actions":["pause","stop","cancel","draw"]}
 ```
 
 Phases: `idle`, `selecting`, `recording`, `paused`, `processing`, `done`,
@@ -66,7 +66,8 @@ Commands are one object with an optional `id`, answered by
 | `cmd` | Fields |
 |---|---|
 | `start` | `preset`, `target`, optional `output`, `title`, `microphone`, `desktop_audio`, `keys` |
-| `pause`, `resume`, `toggle_pause`, `stop`, `cancel`, `dismiss` | |
+| `stop` | optional `meeting`: hand the recording to the meeting command whatever its preset |
+| `pause`, `resume`, `toggle_pause`, `cancel`, `dismiss` | |
 | `draw` | optional `on` (toggles without it) |
 | `rename` | `title` |
 | `export` | `format`: `gif` or `webm` |

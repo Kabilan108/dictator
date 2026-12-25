@@ -81,7 +81,11 @@ pub enum Command {
     Pause,
     Resume,
     TogglePause,
-    Stop,
+    Stop {
+        /// Hand the recording to the meeting command whatever its preset.
+        #[serde(default)]
+        meeting: bool,
+    },
     Cancel,
     Dismiss,
     Draw {
@@ -190,6 +194,9 @@ pub struct State {
     /// What is recorded, ready to show: "DP-1 1280×720".
     #[serde(default)]
     pub label: String,
+    /// The connector name of the recorded output, once chosen.
+    #[serde(default)]
+    pub output: String,
     #[serde(default)]
     pub elapsed_ms: u64,
     #[serde(default)]
@@ -241,6 +248,12 @@ mod tests {
         let line = json!({"id": "7", "cmd": "export", "format": "gif"});
         let request: Request = serde_json::from_value(line.clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), line);
+    }
+
+    #[test]
+    fn a_plain_stop_is_not_a_meeting() {
+        let request: Request = serde_json::from_value(json!({"cmd": "stop"})).unwrap();
+        assert_eq!(request.command, Command::Stop { meeting: false });
     }
 
     #[test]
