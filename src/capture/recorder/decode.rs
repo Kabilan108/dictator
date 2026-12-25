@@ -276,7 +276,7 @@ impl Input {
     /// When each stream's last packet ends. The header of a fragmented file
     /// left by a crash only knows its first fragment, so read on from the last
     /// keyframe it lists.
-    fn stream_ends(&mut self) -> Result<Vec<u64>> {
+    pub fn stream_ends(&mut self) -> Result<Vec<u64>> {
         let count = self.stream_count();
         let mut ends = vec![0i64; count];
         for (index, end) in ends.iter_mut().enumerate() {
@@ -298,12 +298,20 @@ impl Input {
         let mut packet = Packet::new()?;
         while self.read(&mut packet)? {
             let index = packet.stream();
-            if index < count && packet.pts() != ff::AV_NOPTS_VALUE {
-                let end = packet.pts() + packet.duration();
-                ends[index] = ends[index].max(rescale(end, self.time_base(index), MS_TIME_BASE));
+            if index < count {
+                ends[index] = ends[index].max(self.end_of(&packet) as i64);
             }
         }
         Ok(ends.into_iter().map(|end| end.max(0) as u64).collect())
+    }
+
+    /// When a packet of this input ends, in milliseconds.
+    pub fn end_of(&self, packet: &Packet) -> u64 {
+        if packet.pts() == ff::AV_NOPTS_VALUE {
+            return 0;
+        }
+        let end = packet.pts() + packet.duration();
+        rescale(end, self.time_base(packet.stream()), MS_TIME_BASE).max(0) as u64
     }
 }
 

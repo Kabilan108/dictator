@@ -10,15 +10,18 @@ use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use ffmpeg_sys_next as ff;
-use memmap2::MmapRaw;
+use memmap2::{MmapOptions, MmapRaw};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool,
+};
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop, event_created_child,
 };
@@ -53,13 +56,18 @@ const RETRY_AFTER_NS: u64 = 100_000_000;
 const MAX_FAILURES: u32 = 30;
 /// A presentation time further than this from now is not from our clock.
 const PLAUSIBLE_NS: u64 = 1_000_000_000;
-const FIRST_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_EVERY_NS: u64 = 50_000_000;
+
+/// What FFmpeg may read past the end of a picture.
+const PADDING: usize = 256;
+const ROW_ALIGNMENT: usize = 64;
 
 pub(super) struct Picture {
     pub frame: Frame,
+    /// When it was on screen: when it got there, or when it was asked for if it
+    /// was there already.
     pub at_ns: u64,
-    /// The first of a session, which shows the screen as it already was.
-    pub first: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,35 +163,53 @@ pub(super) struct Crop {
 }
 
 impl Crop {
-    /// `frame` in the pixels of an output showing `logical` with `size`
-    /// pixels, cut to the output and to the even sizes H.264 needs.
-    pub fn new(frame: Rect, logical: Rect, size: (u32, u32)) -> Result<Self> {
+    /// All of an output, but for an odd last row or column.
+    pub fn whole((width, height): (u32, u32)) -> Result<Self> {
+        Self {
+            x: 0,
+            y: 0,
+            width: width & !1,
+            height: height & !1,
+        }
+        .checked()
+    }
+
+    /// `frame` in the pixels of an output that is `size` pixels large and
+    /// placed at `logical`, cut to the output and to the even sizes H.264
+    /// needs. `scale` is pixels per logical unit.
+    pub fn new(frame: Rect, logical: Rect, size: (u32, u32), scale: f64) -> Result<Self> {
         ensure!(
             logical.width > 0.0 && logical.height > 0.0,
             "the output has no size"
         );
         let span = |from: f64, length: f64, origin: f64, logical: f64, pixels: u32| {
-            let scale = f64::from(pixels) / logical;
-            let edge = |at: f64| {
-                ((at - origin) * scale)
-                    .round()
-                    .clamp(0.0, f64::from(pixels))
-            };
+            let pixels = f64::from(pixels);
+            // Outputs report their logical size in whole units, so a scale
+            // worked out from it is slightly off. It only shows when `scale`
+            // belongs to another arrangement of the outputs.
+            let agrees = scale > 0.0 && (pixels / scale - logical).abs() <= 1.0;
+            let scale = if agrees { scale } else { pixels / logical };
+            let edge = |at: f64| ((at - origin) * scale).round().clamp(0.0, pixels);
             let start = edge(from) as u32;
             (start, (edge(from + length) as u32 - start) & !1)
         };
         let (x, width) = span(frame.x, frame.width, logical.x, logical.width, size.0);
         let (y, height) = span(frame.y, frame.height, logical.y, logical.height, size.1);
-        ensure!(
-            width >= 2 && height >= 2,
-            "the selected area is not on the output"
-        );
-        Ok(Self {
+        Self {
             x,
             y,
             width,
             height,
-        })
+        }
+        .checked()
+    }
+
+    fn checked(self) -> Result<Self> {
+        ensure!(
+            self.width >= 2 && self.height >= 2,
+            "the selected area is not on the output"
+        );
+        Ok(self)
     }
 }
 
@@ -243,6 +269,8 @@ pub(super) struct Screen {
     gpu: Option<(Arc<Gpu>, ZwpLinuxDmabufV1)>,
     buffers: Vec<Buffer>,
     pixels: ff::AVPixelFormat,
+    /// Ends the waits of getting ready.
+    cancel: CancellationToken,
 }
 
 /// What FFmpeg calls a shared-memory format it can encode.
@@ -260,7 +288,8 @@ fn pixels_of(format: wl_shm::Format) -> Option<ff::AVPixelFormat> {
 }
 
 impl Screen {
-    pub fn connect(target: &Target, cursor: bool) -> Result<Self> {
+    /// Fails soon after `cancel` fires, even if the compositor never answers.
+    pub fn connect(target: &Target, cursor: bool, cancel: &CancellationToken) -> Result<Self> {
         let connection =
             Connection::connect_to_env().context("could not connect to the compositor")?;
         let (globals, mut queue) = registry_queue_init::<State>(&connection)
@@ -280,7 +309,9 @@ impl Screen {
 
         let mut state = State::default();
         bind_outputs(&globals, &handle, &xdg_outputs, &mut state);
-        queue.roundtrip(&mut state)?;
+        connection.display().sync(&handle, ());
+        let what = "say which outputs there are";
+        await_answer(&mut queue, &mut state, cancel, what, |state| state.synced)?;
         let output = state
             .outputs
             .iter()
@@ -324,13 +355,24 @@ impl Screen {
             gpu: None,
             buffers: Vec::new(),
             pixels: ff::AVPixelFormat::AV_PIX_FMT_BGR0,
+            cancel: cancel.clone(),
         };
         screen.open_session(0);
-        screen.wait_for_constraints(&connection)?;
+        await_answer(
+            &mut screen.queue,
+            &mut screen.state,
+            cancel,
+            "offer the screen",
+            |state| state.offer.complete || state.stopped,
+        )?;
+        ensure!(!screen.state.stopped, "the compositor refused the capture");
         screen.whole = screen.state.offer.size;
         let size = turn.upright(screen.whole);
-        let whole = target.mode == TargetMode::Display && target.frame.width <= 0.0;
-        screen.crop = Crop::new(if whole { logical } else { target.frame }, logical, size)?;
+        screen.crop = if target.mode == TargetMode::Display {
+            Crop::whole(size)?
+        } else {
+            Crop::new(target.frame, logical, size, target.scale)?
+        };
         screen.gpu = match screen.open_gpu(&globals) {
             Ok(gpu) => Some(gpu),
             Err(err) => {
@@ -390,9 +432,9 @@ impl Screen {
     pub fn gpu_pictures(&self) -> Vec<Arc<GpuPicture>> {
         self.buffers
             .iter()
-            .filter_map(|buffer| match &buffer.memory {
+            .filter_map(|buffer| match &buffer.store.memory {
                 Memory::Gpu(picture) => Some(Arc::clone(picture)),
-                Memory::Shared(_) => None,
+                Memory::Mapped(_) => None,
             })
             .collect()
     }
@@ -417,7 +459,8 @@ impl Screen {
         let (format, pixels) = self.state.offer.shared_format()?;
         self.buffers.clear();
         for _ in 0..BUFFERS {
-            let buffer = Buffer::shared(&self.shm, self.whole, format, &self.queue.handle())?;
+            let handle = self.queue.handle();
+            let buffer = Buffer::shared(&self.shm, &self.shape(), format, &handle)?;
             self.buffers.push(buffer);
         }
         self.pixels = pixels;
@@ -448,31 +491,27 @@ impl Screen {
                 zwp_linux_buffer_params_v1::Flags::empty(),
             );
             self.state.imported = None;
-            while self.state.imported.is_none() {
-                self.queue
-                    .blocking_dispatch(&mut self.state)
-                    .context("lost the compositor")?;
-            }
+            let answered = await_answer(
+                &mut self.queue,
+                &mut self.state,
+                &self.cancel,
+                "take the GPU's memory",
+                |state| state.imported.is_some(),
+            );
             params.destroy();
+            if answered.is_err() {
+                // Its answer to this would pass for one to the next.
+                self.gpu = None;
+            }
+            answered?;
             let buffer = self
                 .state
                 .imported
                 .take()
                 .flatten()
                 .context("the compositor refused the GPU's memory")?;
-            self.buffers
-                .push(Buffer::new(Memory::Gpu(Arc::new(picture)), buffer));
-        }
-        Ok(())
-    }
-
-    fn wait_for_constraints(&mut self, connection: &Connection) -> Result<()> {
-        let deadline = monotonic_ns() + FIRST_ANSWER_TIMEOUT.as_nanos() as u64;
-        while !self.state.offer.complete {
-            ensure!(!self.state.stopped, "the compositor refused the capture");
-            let now = monotonic_ns();
-            ensure!(now < deadline, "the compositor did not answer");
-            self.wait(connection.as_fd().as_raw_fd(), None, Some(deadline - now))?;
+            let store = Store::new(Memory::Gpu(Arc::new(picture)), &self.shape())?;
+            self.buffers.push(Buffer { store, buffer });
         }
         Ok(())
     }
@@ -500,71 +539,10 @@ impl Screen {
         }
     }
 
-    /// Dispatches events, waiting for some at most `timeout_ns`.
-    fn wait(&mut self, wayland: i32, wake: Option<&Wake>, timeout_ns: Option<u64>) -> Result<()> {
-        if self.queue.dispatch_pending(&mut self.state)? > 0 {
-            return Ok(());
-        }
-        let blocked = match self.queue.flush() {
-            Err(err) if is_busy(&err) => true,
-            flushed => {
-                flushed.context("lost the compositor")?;
-                false
-            }
-        };
-        let Some(read) = self.queue.prepare_read() else {
-            return Ok(());
-        };
-        let mut fds = [
-            libc::pollfd {
-                fd: wayland,
-                events: libc::POLLIN | if blocked { libc::POLLOUT } else { 0 },
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake.map_or(-1, |wake| wake.0.as_raw_fd()),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let timeout = timeout_ns.map(|ns| libc::timespec {
-            tv_sec: (ns / 1_000_000_000) as i64,
-            tv_nsec: (ns % 1_000_000_000) as i64,
-        });
-        let timeout = timeout
-            .as_ref()
-            .map_or(std::ptr::null(), std::ptr::from_ref);
-        // SAFETY: both arrays outlive the call; negative descriptors are skipped.
-        let ready = unsafe { libc::ppoll(fds.as_mut_ptr(), 2, timeout, std::ptr::null()) };
-        if ready < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err).context("could not wait for the compositor");
-            }
-            return Ok(());
-        }
-        if fds[1].revents != 0
-            && let Some(wake) = wake
-        {
-            wake.clear();
-        }
-        if fds[0].revents & !libc::POLLOUT != 0 {
-            match read.read() {
-                Err(err) if is_busy(&err) => {}
-                read => {
-                    read.context("lost the compositor")?;
-                }
-            }
-            self.queue.dispatch_pending(&mut self.state)?;
-        }
-        Ok(())
-    }
-
     /// Captures until told to stop, giving each new picture to `show`, at most
     /// `fps` a second.
     pub fn run(mut self, fps: u32, control: &Control, mut show: impl FnMut(Picture)) -> Result<()> {
         let interval = 1_000_000_000 / u64::from(fps.max(1));
-        let wayland = self.queue.as_fd().as_raw_fd();
         let mut session = 0;
         let mut first = true;
         let mut due = 0;
@@ -600,16 +578,14 @@ impl Screen {
                 Some(Ok(())) => {
                     failures = 0;
                     let changed = first || self.state.capture.touches(self.buffer_area());
-                    let at_ns = plausible(self.state.capture.presented_ns);
+                    let presented_ns = plausible(self.state.capture.presented_ns);
+                    let at_ns = presented_ns.max(self.state.capture.asked_ns);
                     if let Some(index) = self.state.capture.buffer.take()
                         && changed
                     {
-                        let frame = self.picture(&self.buffers[index], &control.wake)?;
-                        show(Picture {
-                            frame,
-                            at_ns,
-                            first,
-                        });
+                        let store = &self.buffers[index].store;
+                        let frame = store.picture(&self.shape(), &control.wake)?;
+                        show(Picture { frame, at_ns });
                         first = false;
                     }
                 }
@@ -629,7 +605,10 @@ impl Screen {
             let idle = self.state.capture.frame.is_none();
             if idle && self.session.is_some() && session > 0 && self.state.offer.complete {
                 let now = monotonic_ns();
-                let free = self.buffers.iter().position(Buffer::is_free);
+                let free = self
+                    .buffers
+                    .iter()
+                    .position(|buffer| buffer.store.is_free());
                 if now < due {
                     timeout = Some(due - now);
                 } else if let Some(index) = free {
@@ -645,7 +624,12 @@ impl Screen {
                     blocked_since.get_or_insert(now);
                 }
             }
-            self.wait(wayland, Some(&control.wake), timeout)?;
+            wait(
+                &mut self.queue,
+                &mut self.state,
+                Some(&control.wake),
+                timeout,
+            )?;
         }
     }
 
@@ -660,6 +644,7 @@ impl Screen {
         self.state.capture = Capture {
             frame: Some(frame),
             buffer: Some(index),
+            asked_ns: monotonic_ns(),
             ..Capture::default()
         };
     }
@@ -683,60 +668,30 @@ impl Screen {
         }
     }
 
-    /// What was captured into `buffer`, upright and cropped. Where the picture
-    /// is upright already nothing is copied: the buffer is not captured into
-    /// again until every reference to the frame is gone.
-    fn picture(&self, buffer: &Buffer, wake: &Arc<Wake>) -> Result<Frame> {
-        let area = self.buffer_area();
-        let (pixels, stride) = match &buffer.memory {
-            Memory::Shared(memory) => {
-                let stride = self.whole.0 as usize * 4;
-                let offset = area.y as usize * stride + area.x as usize * 4;
-                // SAFETY: the area lies inside the mapping.
-                (Some(unsafe { memory.as_ptr().add(offset) }), stride)
-            }
-            Memory::Gpu(picture) => {
-                picture.copy()?;
-                (picture.cpu(), picture.stride)
-            }
-        };
-        if let Some(from) = pixels
-            && !self.turn.is_none()
-        {
-            let mut frame = Frame::video(self.crop.width, self.crop.height, self.pixels)?;
-            // SAFETY: `from` holds the area, which nobody writes any more.
-            unsafe { turn_pixels(from, stride, self.turn, &mut frame) };
-            return Ok(frame);
+    fn shape(&self) -> Shape {
+        Shape {
+            whole: self.whole,
+            area: self.buffer_area(),
+            turn: self.turn,
+            size: self.size(),
+            pixels: self.pixels,
         }
-        let frame = buffer.lend(wake)?;
-        // SAFETY: the frame is ours, and its lease keeps the pixels alive.
-        unsafe {
-            let raw = frame.as_ptr();
-            (*raw).width = area.width as i32;
-            (*raw).height = area.height as i32;
-            if let Some(from) = pixels {
-                (*raw).format = self.pixels as i32;
-                (*raw).data[0] = from.cast_mut();
-                (*raw).linesize[0] = stride as i32;
-            }
-        }
-        if let Memory::Gpu(picture) = &buffer.memory
-            && let Some(memory) = picture.cuda()
-        {
-            memory.describe(&frame, stride)?;
-        }
-        Ok(frame)
     }
 }
 
-/// Fills `frame` with the upright picture at `from`.
+/// Writes the upright picture of `size` pixels at `from` to `to`.
 ///
 /// # Safety
-/// `from` must point at the picture as `turn` lays it out, `stride` bytes a row.
-unsafe fn turn_pixels(from: *const u8, stride: usize, turn: Turn, frame: &mut Frame) {
+/// `from` must point at the picture as `turn` lays it out, `stride` bytes a
+/// row, and `to` at room for it with `to_stride` bytes a row.
+unsafe fn turn_pixels(
+    (from, stride): (*const u8, usize),
+    turn: Turn,
+    (to, to_stride): (*mut u8, usize),
+    size: (u32, u32),
+) {
     /// Small enough that a tile's rows and columns stay in the cache.
     const TILE: usize = 32;
-    let size = (frame.width(), frame.height());
     let place = |x, y| {
         let (x, y) = turn.locate(x, y, size);
         y as isize * stride as isize + x as isize * 4
@@ -745,10 +700,8 @@ unsafe fn turn_pixels(from: *const u8, stride: usize, turn: Turn, frame: &mut Fr
     let start = place(0, 0);
     let (across, down) = (place(1, 0) - start, place(0, 1) - start);
     let (width, height) = (size.0 as usize, size.1 as usize);
-    // SAFETY: `locate` stays inside the picture, and the frame has its buffer.
+    // SAFETY: `locate` stays inside the picture, and `to` has room for it.
     unsafe {
-        let raw = frame.as_ptr();
-        let (to, to_stride) = ((*raw).data[0], (*raw).linesize[0] as usize);
         let from_row = |y: usize| from.offset(start + down * y as isize);
         if across == 4 {
             for y in 0..height {
@@ -771,6 +724,91 @@ unsafe fn turn_pixels(from: *const u8, stride: usize, turn: Turn, frame: &mut Fr
     }
 }
 
+/// Dispatches events, waiting for some at most `timeout_ns`.
+fn wait(
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    wake: Option<&Wake>,
+    timeout_ns: Option<u64>,
+) -> Result<()> {
+    if queue.dispatch_pending(state)? > 0 {
+        return Ok(());
+    }
+    let blocked = match queue.flush() {
+        Err(err) if is_busy(&err) => true,
+        flushed => {
+            flushed.context("lost the compositor")?;
+            false
+        }
+    };
+    let Some(read) = queue.prepare_read() else {
+        return Ok(());
+    };
+    let mut fds = [
+        libc::pollfd {
+            fd: queue.as_fd().as_raw_fd(),
+            events: libc::POLLIN | if blocked { libc::POLLOUT } else { 0 },
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.map_or(-1, |wake| wake.0.as_raw_fd()),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let timeout = timeout_ns.map(|ns| libc::timespec {
+        tv_sec: (ns / 1_000_000_000) as i64,
+        tv_nsec: (ns % 1_000_000_000) as i64,
+    });
+    let timeout = timeout
+        .as_ref()
+        .map_or(std::ptr::null(), std::ptr::from_ref);
+    // SAFETY: both arrays outlive the call; negative descriptors are skipped.
+    let ready = unsafe { libc::ppoll(fds.as_mut_ptr(), 2, timeout, std::ptr::null()) };
+    if ready < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err).context("could not wait for the compositor");
+        }
+        return Ok(());
+    }
+    if fds[1].revents != 0
+        && let Some(wake) = wake
+    {
+        wake.clear();
+    }
+    if fds[0].revents & !libc::POLLOUT != 0 {
+        match read.read() {
+            Err(err) if is_busy(&err) => {}
+            read => {
+                read.context("lost the compositor")?;
+            }
+        }
+        queue.dispatch_pending(state)?;
+    }
+    Ok(())
+}
+
+/// Waits until `answered`, for a while and only as long as `cancel` allows.
+fn await_answer(
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    cancel: &CancellationToken,
+    what: &str,
+    answered: impl Fn(&State) -> bool,
+) -> Result<()> {
+    let deadline = Instant::now() + ANSWER_TIMEOUT;
+    while !answered(state) {
+        super::ensure_wanted(cancel)?;
+        ensure!(
+            Instant::now() < deadline,
+            "the compositor did not {what} in time"
+        );
+        wait(queue, state, None, Some(CANCEL_EVERY_NS))?;
+    }
+    Ok(())
+}
+
 /// The socket has nothing to give or no room right now, which is no error.
 fn is_busy(err: &WaylandError) -> bool {
     matches!(err, WaylandError::Io(err) if err.kind() == std::io::ErrorKind::WouldBlock)
@@ -783,21 +821,47 @@ fn plausible(presented_ns: Option<u64>) -> u64 {
         .unwrap_or(now)
 }
 
+/// How a picture lies in what the compositor filled, and what becomes of it.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    /// The output, as it lies in the buffer.
+    whole: (u32, u32),
+    /// The recorded part of that.
+    area: Crop,
+    turn: Turn,
+    /// The recorded part once upright.
+    size: (u32, u32),
+    pixels: ff::AVPixelFormat,
+}
+
+/// An allocation FFmpeg can read pictures from, [`PADDING`] included.
 #[derive(Clone)]
 enum Memory {
-    /// The whole output.
-    Shared(Arc<MmapRaw>),
-    /// The recorded part, once copied.
+    Mapped(Arc<MmapRaw>),
+    /// Holds the recorded part, once copied.
     Gpu(Arc<GpuPicture>),
 }
 
-struct Buffer {
+impl Memory {
+    fn span(&self) -> (*mut u8, usize) {
+        match self {
+            Self::Mapped(memory) => (memory.as_mut_ptr(), memory.len()),
+            Self::Gpu(picture) => picture.span(),
+        }
+    }
+}
+
+/// Where pictures go, one at a time: not captured into again until FFmpeg has
+/// let go of the last one. That bounds the memory a slow encoder can hold.
+struct Store {
+    /// What the compositor fills.
     memory: Memory,
-    buffer: wl_buffer::WlBuffer,
+    /// Where a turned output is put upright.
+    upright: Option<Arc<MmapRaw>>,
     lent: Arc<AtomicBool>,
 }
 
-/// Keeps a buffer's memory alive and marks it free once FFmpeg lets go.
+/// Keeps a store's memory alive and marks it free once FFmpeg lets go.
 struct Lease {
     _memory: Memory,
     lent: Arc<AtomicBool>,
@@ -816,23 +880,126 @@ unsafe extern "C" fn end_lease(opaque: *mut libc::c_void, _data: *mut u8) {
     drop(unsafe { Box::from_raw(opaque.cast::<Lease>()) });
 }
 
-impl Buffer {
-    fn new(memory: Memory, buffer: wl_buffer::WlBuffer) -> Self {
-        Self {
+impl Store {
+    fn new(memory: Memory, shape: &Shape) -> Result<Self> {
+        let upright = if shape.turn.is_none() {
+            None
+        } else {
+            let length = shape.upright_stride() * shape.size.1 as usize + PADDING;
+            let memory = MmapOptions::new()
+                .len(length)
+                .map_anon()
+                .context("could not allocate a picture")?;
+            Some(Arc::new(MmapRaw::from(memory)))
+        };
+        Ok(Self {
             memory,
-            buffer,
+            upright,
             lent: Arc::new(AtomicBool::new(false)),
-        }
+        })
     }
 
+    fn is_free(&self) -> bool {
+        !self.lent.load(Ordering::Acquire)
+    }
+
+    /// What the compositor left in the memory, upright and cropped.
+    fn picture(&self, shape: &Shape, wake: &Arc<Wake>) -> Result<Frame> {
+        let (offset, stride) = match &self.memory {
+            Memory::Mapped(_) => {
+                let stride = shape.whole.0 as usize * 4;
+                let Crop { x, y, .. } = shape.area;
+                (y as usize * stride + x as usize * 4, stride)
+            }
+            Memory::Gpu(picture) => {
+                picture.copy()?;
+                (0, picture.stride)
+            }
+        };
+        let Some(upright) = &self.upright else {
+            return self.lend(&self.memory, (offset, stride), shape, wake);
+        };
+        let to = (upright.as_mut_ptr(), shape.upright_stride());
+        // SAFETY: the compositor is done with the area, and the store is free,
+        // so nobody reads the upright copy, which has room for the picture.
+        unsafe {
+            let from = self.memory.span().0.add(offset).cast_const();
+            turn_pixels((from, stride), shape.turn, to, shape.size);
+        }
+        self.lend(&Memory::Mapped(Arc::clone(upright)), (0, to.1), shape, wake)
+    }
+
+    /// A frame over `memory` that holds on to this store. Nothing is copied.
+    fn lend(
+        &self,
+        memory: &Memory,
+        (offset, stride): (usize, usize),
+        shape: &Shape,
+        wake: &Arc<Wake>,
+    ) -> Result<Frame> {
+        let (width, height) = shape.size;
+        let (start, length) = memory.span();
+        let end = offset + stride * (height as usize - 1) + width as usize * 4;
+        ensure!(end + PADDING <= length, "a picture outgrows its memory");
+        let frame = Frame::new()?;
+        self.lent.store(true, Ordering::Release);
+        let lease = Box::into_raw(Box::new(Lease {
+            _memory: memory.clone(),
+            lent: Arc::clone(&self.lent),
+            wake: Arc::clone(wake),
+        }));
+        // SAFETY: the reference covers the whole allocation, which the lease
+        // keeps alive until `end_lease`, and the picture lies inside it.
+        unsafe {
+            let raw = frame.as_ptr();
+            (*raw).buf[0] = ff::av_buffer_create(
+                start,
+                length,
+                Some(end_lease),
+                lease.cast(),
+                ff::AV_BUFFER_FLAG_READONLY,
+            );
+            if (*raw).buf[0].is_null() {
+                drop(Box::from_raw(lease));
+                bail!("out of memory for a picture");
+            }
+            (*raw).width = width as i32;
+            (*raw).height = height as i32;
+            (*raw).format = shape.pixels as i32;
+            // CUDA addresses are not ours to do arithmetic on as pointers.
+            (*raw).data[0] = start.wrapping_add(offset);
+            (*raw).linesize[0] = stride as i32;
+        }
+        if let Memory::Gpu(picture) = memory
+            && let Some(cuda) = picture.cuda()
+        {
+            cuda.describe(&frame)?;
+        }
+        Ok(frame)
+    }
+}
+
+impl Shape {
+    fn upright_stride(&self) -> usize {
+        (self.size.0 as usize * 4).next_multiple_of(ROW_ALIGNMENT)
+    }
+}
+
+struct Buffer {
+    store: Store,
+    buffer: wl_buffer::WlBuffer,
+}
+
+impl Buffer {
     fn shared(
         shm: &wl_shm::WlShm,
-        (width, height): (u32, u32),
+        shape: &Shape,
         format: wl_shm::Format,
         handle: &QueueHandle<State>,
     ) -> Result<Self> {
+        let (width, height) = shape.whole;
         let stride = width as usize * 4;
-        let size = stride * height as usize;
+        let size = stride * height as usize + PADDING;
         // SAFETY: a new descriptor that nothing else owns.
         let file = unsafe {
             let fd = libc::memfd_create(c"dictator-capture".as_ptr(), libc::MFD_CLOEXEC);
@@ -847,6 +1014,7 @@ impl Buffer {
             .context("could not allocate a picture")?;
         let memory = MmapRaw::map_raw(&file).context("could not map a picture")?;
         let size = i32::try_from(size).context("the output is too large")?;
+        let store = Store::new(Memory::Mapped(Arc::new(memory)), shape)?;
         let pool = shm.create_pool(file.as_fd(), size, handle, ());
         let buffer = pool.create_buffer(
             0,
@@ -858,40 +1026,7 @@ impl Buffer {
             (),
         );
         pool.destroy();
-        Ok(Self::new(Memory::Shared(Arc::new(memory)), buffer))
-    }
-
-    fn is_free(&self) -> bool {
-        !self.lent.load(Ordering::Acquire)
-    }
-
-    /// An empty frame that holds on to this buffer.
-    fn lend(&self, wake: &Arc<Wake>) -> Result<Frame> {
-        let frame = Frame::new()?;
-        self.lent.store(true, Ordering::Release);
-        let lease = Box::into_raw(Box::new(Lease {
-            _memory: self.memory.clone(),
-            lent: Arc::clone(&self.lent),
-            wake: Arc::clone(wake),
-        }));
-        // SAFETY: FFmpeg only counts references to this buffer; the pixels are
-        // reached through the frame's own pointers. `end_lease` runs when the
-        // last reference goes.
-        unsafe {
-            let reference = ff::av_buffer_create(
-                lease.cast(),
-                size_of::<Lease>(),
-                Some(end_lease),
-                lease.cast(),
-                ff::AV_BUFFER_FLAG_READONLY,
-            );
-            if reference.is_null() {
-                drop(Box::from_raw(lease));
-                bail!("out of memory for a picture");
-            }
-            (*frame.as_ptr()).buf[0] = reference;
-        }
-        Ok(frame)
+        Ok(Self { store, buffer })
     }
 }
 
@@ -911,6 +1046,8 @@ struct State {
     capture: Capture,
     /// The compositor's answer to the last GPU buffer; empty if it refused.
     imported: Option<Option<wl_buffer::WlBuffer>>,
+    /// Everything asked for before the first sync is answered.
+    synced: bool,
 }
 
 struct OutputInfo {
@@ -951,6 +1088,7 @@ struct Capture {
     frame: Option<ExtImageCopyCaptureFrameV1>,
     buffer: Option<usize>,
     damage: Vec<(i32, i32, i32, i32)>,
+    asked_ns: u64,
     presented_ns: Option<u64>,
     result: Option<std::result::Result<(), &'static str>>,
 }
@@ -1174,6 +1312,21 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for State {
     ]);
 }
 
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.synced = true;
+        }
+    }
+}
+
 delegate_noop!(State: ignore ZwpLinuxDmabufV1);
 delegate_noop!(State: ExtImageCopyCaptureManagerV1);
 delegate_noop!(State: ExtOutputImageCaptureSourceManagerV1);
@@ -1199,24 +1352,24 @@ mod tests {
     #[test]
     fn a_region_becomes_even_pixels_of_its_output() {
         let logical = rect(1920.0, 100.0, 1720.0, 720.0);
-        let crop = Crop::new(rect(1930.0, 110.0, 100.5, 50.0), logical, (3440, 1440)).unwrap();
+        let crop = Crop::new(rect(1930.0, 110.0, 100.5, 50.0), logical, (3440, 1440), 2.0).unwrap();
         assert_eq!(
             (crop.x, crop.y, crop.width, crop.height),
             (20, 20, 200, 100)
         );
-        let odd = Crop::new(rect(1920.0, 100.0, 50.5, 33.5), logical, (3440, 1440)).unwrap();
+        let odd = Crop::new(rect(1920.0, 100.0, 50.5, 33.5), logical, (3440, 1440), 2.0).unwrap();
         assert_eq!((odd.width, odd.height), (100, 66));
     }
 
     #[test]
     fn a_region_is_cut_to_its_output() {
         let logical = rect(0.0, 0.0, 1000.0, 500.0);
-        let crop = Crop::new(rect(-50.0, 400.0, 200.0, 200.0), logical, (1500, 750)).unwrap();
+        let crop = Crop::new(rect(-50.0, 400.0, 200.0, 200.0), logical, (1500, 750), 1.5).unwrap();
         assert_eq!(
             (crop.x, crop.y, crop.width, crop.height),
             (0, 600, 224, 150)
         );
-        assert!(Crop::new(rect(2000.0, 0.0, 100.0, 100.0), logical, (1500, 750)).is_err());
+        assert!(Crop::new(rect(2000.0, 0.0, 100.0, 100.0), logical, (1500, 750), 1.5).is_err());
     }
 
     #[test]
@@ -1238,14 +1391,11 @@ mod tests {
                 flipped: value & 4 != 0,
             };
             let width = if turn.quarters % 2 == 1 { 2 } else { 3 };
-            let mut frame = Frame::video(3, 2, ff::AVPixelFormat::AV_PIX_FMT_BGR0).unwrap();
-            // SAFETY: `buffer` holds the picture as `turn` lays it out.
-            unsafe { turn_pixels(buffer.as_ptr().cast(), width * 4, turn, &mut frame) };
-            let upright: Vec<u32> = frame
-                .rows(12)
-                .flat_map(|row| row.as_chunks::<4>().0.iter())
-                .map(|pixel| u32::from_ne_bytes(*pixel))
-                .collect();
+            let mut upright = [9u32; 6];
+            let from = (buffer.as_ptr().cast(), width * 4);
+            // SAFETY: `buffer` holds the picture as `turn` lays it out, and
+            // `upright` has room for it.
+            unsafe { turn_pixels(from, turn, (upright.as_mut_ptr().cast(), 12), (3, 2)) };
             assert_eq!(upright, [0, 1, 2, 3, 4, 5], "transform {value}");
         }
     }
@@ -1265,5 +1415,124 @@ mod tests {
         assert!(!capture(vec![(0, 0, 100, 400), (150, 0, 20, 400)]).touches(area));
         assert!(capture(vec![(0, 0, 10, 10), (149, 149, 5, 5)]).touches(area));
         assert!(capture(Vec::new()).touches(area));
+    }
+
+    #[test]
+    fn a_fractional_scale_loses_no_pixels() {
+        // 2560 pixels at 1.5 are 1706.67 units, which outputs report rounded.
+        for reported in [1706.0, 1707.0] {
+            let logical = rect(100.0, 0.0, reported, 960.0);
+            let size = (2560, 1440);
+            let crop = |x, width| {
+                let crop = Crop::new(rect(100.0 + x, 0.0, width, 960.0), logical, size, 1.5);
+                let crop = crop.unwrap();
+                (crop.x, crop.width)
+            };
+            assert_eq!(crop(0.0, 2560.0 / 1.5), (0, 2560));
+            // The far edge of a region is as exact as the near one.
+            assert_eq!(crop(1600.0, 100.0), (2400, 150));
+        }
+        let whole = Crop::whole((2560, 1441)).unwrap();
+        assert_eq!((whole.width, whole.height), (2560, 1440));
+        // A scale from before the output changed says nothing about it now.
+        let logical = rect(0.0, 0.0, 1280.0, 720.0);
+        let crop = Crop::new(logical, logical, (2560, 1440), 1.5).unwrap();
+        assert_eq!((crop.width, crop.height), (2560, 1440));
+    }
+
+    /// A store as shared memory has it, for the bottom right of a small output.
+    fn corner_store(turn: Turn) -> (Store, Shape) {
+        let whole = (70, 50);
+        let size = (32, 20);
+        let (width, height) = turn.upright(size);
+        let shape = Shape {
+            whole,
+            area: Crop {
+                x: whole.0 - width,
+                y: whole.1 - height,
+                width,
+                height,
+            },
+            turn,
+            size,
+            pixels: ff::AVPixelFormat::AV_PIX_FMT_BGR0,
+        };
+        let length = whole.0 as usize * 4 * whole.1 as usize + PADDING;
+        let memory = MmapOptions::new().len(length).map_anon().unwrap();
+        let memory = Memory::Mapped(Arc::new(MmapRaw::from(memory)));
+        (Store::new(memory, &shape).unwrap(), shape)
+    }
+
+    fn turns() -> impl Iterator<Item = Turn> {
+        (0..8).map(|value| Turn {
+            quarters: value & 3,
+            flipped: value & 4 != 0,
+        })
+    }
+
+    #[test]
+    fn ffmpeg_owns_every_byte_it_may_read() {
+        let wake = Arc::new(Wake::new().unwrap());
+        for turn in turns() {
+            let (store, shape) = corner_store(turn);
+            let frame = store.picture(&shape, &wake).unwrap();
+            // SAFETY: the frame is valid.
+            unsafe {
+                let raw = frame.as_ptr();
+                let buffer = ff::av_frame_get_plane_buffer(raw, 0);
+                assert!(!buffer.is_null(), "{turn:?}: the picture has no owner");
+                let owned = (*buffer).data as usize..(*buffer).data as usize + (*buffer).size;
+                let first = (*raw).data[0] as usize;
+                let rows = (*raw).linesize[0] as usize * (frame.height() as usize - 1);
+                let end = first + rows + frame.width() as usize * 4;
+                assert!(
+                    owned.contains(&first) && end + PADDING <= owned.end,
+                    "{turn:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_the_encoder_holds_is_not_captured_over() {
+        let wake = Arc::new(Wake::new().unwrap());
+        for turn in turns() {
+            let (store, shape) = corner_store(turn);
+            let picture = store.picture(&shape, &wake).unwrap();
+            let held = picture.share().unwrap();
+            drop(picture);
+            assert!(!store.is_free(), "{turn:?}");
+            drop(held);
+            assert!(store.is_free(), "{turn:?}");
+        }
+    }
+
+    #[test]
+    fn a_silent_compositor_does_not_hold_up_a_cancelled_start() {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(ours).unwrap();
+        let mut queue = connection.new_event_queue::<State>();
+        connection.display().sync(&queue.handle(), ());
+        let cancel = CancellationToken::new();
+        std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(100));
+                cancel.cancel();
+            }
+        });
+        let before = Instant::now();
+        let mut state = State::default();
+        let answer = await_answer(&mut queue, &mut state, &cancel, "answer", |state| {
+            state.synced
+        });
+        assert!(answer.unwrap_err().to_string().contains("cancelled"));
+        assert!(before.elapsed() < Duration::from_secs(2));
+
+        let never = CancellationToken::new();
+        let answer = await_answer(&mut queue, &mut state, &never, "answer", |state| {
+            state.synced
+        });
+        assert!(answer.unwrap_err().to_string().contains("in time"));
     }
 }
