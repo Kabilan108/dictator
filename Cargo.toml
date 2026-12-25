@@ -43,6 +43,10 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "4f
 futures-util = { version = "0.3", default-features = false }
 unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "avfilter", "avformat", "swscale"], optional = true }
+memmap2 = { version = "0.9", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -58,7 +62,7 @@ lto = "thin"
 default = []
 gui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode"]
 # Screen capture without its on-screen parts; `dictator-capture` needs both.
-capture = []
+capture = ["dep:ffmpeg-sys-next", "dep:memmap2", "dep:wayland-client", "dep:wayland-protocols"]
 
 [[bin]]
 name = "dictator-gui"

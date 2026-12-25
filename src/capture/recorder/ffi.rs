@@ -1,0 +1,554 @@
+//! Owning wrappers over the parts of FFmpeg's C API the recorder uses, so the
+//! rest of the module neither frees nor leaks by hand.
+
+use std::ffi::{CStr, CString, c_int};
+use std::path::Path;
+use std::ptr;
+
+use anyhow::{Context, Result, anyhow, bail};
+use ffmpeg_sys_next as ff;
+
+/// The movie's video clock: fine enough for any refresh rate, and the one
+/// players expect.
+pub(super) const VIDEO_TIME_BASE: ff::AVRational = ff::AVRational {
+    num: 1,
+    den: 90_000,
+};
+pub(super) const NS_TIME_BASE: ff::AVRational = ff::AVRational {
+    num: 1,
+    den: 1_000_000_000,
+};
+pub(super) const MS_TIME_BASE: ff::AVRational = ff::AVRational { num: 1, den: 1_000 };
+
+pub(super) const EAGAIN: c_int = -libc::EAGAIN;
+
+pub(super) fn rescale(value: i64, from: ff::AVRational, to: ff::AVRational) -> i64 {
+    // SAFETY: a pure function of its arguments.
+    unsafe { ff::av_rescale_q(value, from, to) }
+}
+
+pub(super) fn check(code: c_int, what: &str) -> Result<c_int> {
+    if code >= 0 {
+        return Ok(code);
+    }
+    let mut text = [0; 128];
+    // SAFETY: `text` is writable for its length and always NUL-terminated.
+    let message = unsafe {
+        ff::av_strerror(code, text.as_mut_ptr(), text.len());
+        CStr::from_ptr(text.as_ptr()).to_string_lossy().into_owned()
+    };
+    Err(anyhow!("{what}: {message}"))
+}
+
+pub(super) fn c_path(path: &Path) -> Result<CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    // The `file:` protocol keeps a name with a colon from being read as a URL.
+    let mut bytes = b"file:".to_vec();
+    bytes.extend_from_slice(path.as_os_str().as_bytes());
+    CString::new(bytes).context("a path contains a NUL byte")
+}
+
+/// Keeps FFmpeg's own log to errors; it writes to stderr behind our back.
+pub(super) fn quiet_log() {
+    // SAFETY: sets one global integer.
+    unsafe { ff::av_log_set_level(ff::AV_LOG_ERROR as c_int) };
+}
+
+#[derive(Default)]
+pub(super) struct Options(Vec<(CString, CString)>);
+
+impl Options {
+    pub fn new(pairs: &[(&str, &str)]) -> Result<Self> {
+        pairs
+            .iter()
+            .map(|(key, value)| Ok((CString::new(*key)?, CString::new(*value)?)))
+            .collect::<Result<_>>()
+            .map(Self)
+    }
+
+    /// Runs `open` with the options and fails if it left one unused, which
+    /// means a misspelt or unsupported option.
+    pub fn with(
+        &self,
+        what: &str,
+        open: impl FnOnce(*mut *mut ff::AVDictionary) -> c_int,
+    ) -> Result<()> {
+        let mut dict = ptr::null_mut();
+        for (key, value) in &self.0 {
+            // SAFETY: both strings are NUL-terminated and copied.
+            unsafe { ff::av_dict_set(&mut dict, key.as_ptr(), value.as_ptr(), 0) };
+        }
+        let code = open(&mut dict);
+        // SAFETY: `dict` is null or a dictionary FFmpeg handed back.
+        let unused = unsafe {
+            let entry = ff::av_dict_iterate(dict, ptr::null());
+            let unused = (!entry.is_null())
+                .then(|| CStr::from_ptr((*entry).key).to_string_lossy().into_owned());
+            ff::av_dict_free(&mut dict);
+            unused
+        };
+        check(code, what)?;
+        match unused {
+            Some(option) => bail!("{what}: unknown option {option}"),
+            None => Ok(()),
+        }
+    }
+}
+
+pub(super) struct Frame(*mut ff::AVFrame);
+
+// SAFETY: an AVFrame has no thread affinity, and buffer references are atomic.
+unsafe impl Send for Frame {}
+
+impl Frame {
+    pub fn new() -> Result<Self> {
+        // SAFETY: plain allocation.
+        let frame = unsafe { ff::av_frame_alloc() };
+        if frame.is_null() {
+            bail!("out of memory for a frame");
+        }
+        Ok(Self(frame))
+    }
+
+    pub fn video(width: u32, height: u32, format: ff::AVPixelFormat) -> Result<Self> {
+        let frame = Self::new()?;
+        // SAFETY: the frame is ours, and its size and format are set first.
+        unsafe {
+            (*frame.0).width = width as c_int;
+            (*frame.0).height = height as c_int;
+            (*frame.0).format = format as c_int;
+            check(ff::av_frame_get_buffer(frame.0, 0), "allocate a frame")?;
+        }
+        Ok(frame)
+    }
+
+    pub fn as_ptr(&self) -> *mut ff::AVFrame {
+        self.0
+    }
+
+    pub fn unref(&mut self) {
+        // SAFETY: the frame is valid.
+        unsafe { ff::av_frame_unref(self.0) };
+    }
+
+    /// Another reference to the same pixels.
+    pub fn share(&self) -> Result<Self> {
+        let copy = Self::new()?;
+        // SAFETY: both frames are valid and `copy` is empty.
+        check(unsafe { ff::av_frame_ref(copy.0, self.0) }, "share a frame")?;
+        Ok(copy)
+    }
+
+    pub fn width(&self) -> u32 {
+        // SAFETY: the frame is valid.
+        unsafe { (*self.0).width as u32 }
+    }
+
+    pub fn height(&self) -> u32 {
+        // SAFETY: the frame is valid.
+        unsafe { (*self.0).height as u32 }
+    }
+
+    pub fn format(&self) -> c_int {
+        // SAFETY: the frame is valid.
+        unsafe { (*self.0).format }
+    }
+
+    pub fn pts(&self) -> i64 {
+        // SAFETY: the frame is valid.
+        unsafe { (*self.0).pts }
+    }
+
+    pub fn set_pts(&mut self, pts: i64) {
+        // SAFETY: the frame is valid.
+        unsafe { (*self.0).pts = pts };
+    }
+
+    /// The first plane's rows, without the padding between them.
+    pub fn rows(&self, bytes_per_row: usize) -> impl Iterator<Item = &[u8]> {
+        // SAFETY: plane 0 holds `height` rows of `linesize` bytes, and callers
+        // pass a row length within it.
+        let (data, stride) = unsafe { ((*self.0).data[0], (*self.0).linesize[0] as usize) };
+        assert!(!data.is_null() && bytes_per_row <= stride);
+        (0..self.height() as usize).map(move |y| unsafe {
+            std::slice::from_raw_parts(data.add(y * stride), bytes_per_row)
+        })
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // SAFETY: the frame is ours.
+        unsafe { ff::av_frame_free(&mut self.0) };
+    }
+}
+
+pub(super) struct Packet(*mut ff::AVPacket);
+
+// SAFETY: as for `Frame`.
+unsafe impl Send for Packet {}
+
+impl Packet {
+    pub fn new() -> Result<Self> {
+        // SAFETY: plain allocation.
+        let packet = unsafe { ff::av_packet_alloc() };
+        if packet.is_null() {
+            bail!("out of memory for a packet");
+        }
+        Ok(Self(packet))
+    }
+
+    pub fn as_ptr(&self) -> *mut ff::AVPacket {
+        self.0
+    }
+
+    pub fn pts(&self) -> i64 {
+        // SAFETY: the packet is valid.
+        unsafe { (*self.0).pts }
+    }
+
+    pub fn duration(&self) -> i64 {
+        // SAFETY: the packet is valid.
+        unsafe { (*self.0).duration }
+    }
+
+    pub fn set_duration(&mut self, duration: i64) {
+        // SAFETY: the packet is valid.
+        unsafe { (*self.0).duration = duration };
+    }
+
+    pub fn stream(&self) -> usize {
+        // SAFETY: the packet is valid.
+        unsafe { (*self.0).stream_index as usize }
+    }
+
+    pub fn unref(&mut self) {
+        // SAFETY: the packet is valid.
+        unsafe { ff::av_packet_unref(self.0) };
+    }
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        // SAFETY: the packet is ours.
+        unsafe { ff::av_packet_free(&mut self.0) };
+    }
+}
+
+/// An encoder or decoder.
+pub(super) struct Codec(*mut ff::AVCodecContext);
+
+// SAFETY: a codec context may move between threads; it is only used from one
+// at a time through `&mut self`.
+unsafe impl Send for Codec {}
+
+impl Codec {
+    pub fn encoder(name: &str) -> Result<(Self, *const ff::AVCodec)> {
+        let c_name = CString::new(name)?;
+        // SAFETY: the name is NUL-terminated.
+        let codec = unsafe { ff::avcodec_find_encoder_by_name(c_name.as_ptr()) };
+        if codec.is_null() {
+            bail!("this FFmpeg has no {name} encoder");
+        }
+        Ok((Self::alloc(codec)?, codec))
+    }
+
+    pub fn alloc(codec: *const ff::AVCodec) -> Result<Self> {
+        // SAFETY: `codec` is a registered codec.
+        let context = unsafe { ff::avcodec_alloc_context3(codec) };
+        if context.is_null() {
+            bail!("out of memory for a codec");
+        }
+        Ok(Self(context))
+    }
+
+    pub fn as_ptr(&self) -> *mut ff::AVCodecContext {
+        self.0
+    }
+
+    pub fn open(&mut self, codec: *const ff::AVCodec, options: &Options, what: &str) -> Result<()> {
+        // SAFETY: the context was allocated for `codec` and is not open yet.
+        options.with(what, |dict| unsafe {
+            ff::avcodec_open2(self.0, codec, dict)
+        })
+    }
+
+    pub fn send_frame(&mut self, frame: Option<&Frame>) -> Result<()> {
+        let frame = frame.map_or(ptr::null(), |frame| frame.0.cast_const());
+        // SAFETY: the context is open; a null frame starts draining.
+        check(
+            unsafe { ff::avcodec_send_frame(self.0, frame) },
+            "encode a frame",
+        )?;
+        Ok(())
+    }
+
+    /// The next encoded packet, or `None` until more input arrives.
+    pub fn receive_packet(&mut self) -> Result<Option<Packet>> {
+        let packet = Packet::new()?;
+        // SAFETY: the context is open and the packet empty.
+        match unsafe { ff::avcodec_receive_packet(self.0, packet.0) } {
+            EAGAIN | ff::AVERROR_EOF => Ok(None),
+            code => {
+                check(code, "read an encoded packet")?;
+                Ok(Some(packet))
+            }
+        }
+    }
+}
+
+impl Drop for Codec {
+    fn drop(&mut self) {
+        // SAFETY: the context is ours.
+        unsafe { ff::avcodec_free_context(&mut self.0) };
+    }
+}
+
+/// Converts size, pixel format and colour space, reading all three from the
+/// frames it is given.
+pub(super) struct Scaler(*mut ff::SwsContext);
+
+// SAFETY: used from one thread at a time through `&mut self`.
+unsafe impl Send for Scaler {}
+
+impl Scaler {
+    pub fn new(threads: usize) -> Result<Self> {
+        // SAFETY: plain allocation, then field writes on it.
+        let context = unsafe { ff::sws_alloc_context() };
+        if context.is_null() {
+            bail!("out of memory for a scaler");
+        }
+        // SAFETY: the context was just allocated.
+        unsafe {
+            // Area averaging keeps text legible in small frames.
+            (*context).flags = ff::SwsFlags::SWS_AREA as u32
+                | ff::SwsFlags::SWS_ACCURATE_RND as u32
+                | ff::SwsFlags::SWS_FULL_CHR_H_INT as u32;
+            (*context).threads = threads as c_int;
+        }
+        Ok(Self(context))
+    }
+
+    pub fn convert(&mut self, from: &Frame, to: &mut Frame) -> Result<()> {
+        // SAFETY: both frames have their size and format set and `to` its buffers.
+        check(
+            unsafe { ff::sws_scale_frame(self.0, to.0, from.0) },
+            "convert a frame",
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for Scaler {
+    fn drop(&mut self) {
+        // SAFETY: the context is ours.
+        unsafe { ff::sws_free_context(&mut self.0) };
+    }
+}
+
+/// A filter graph with named `buffer@…` sources and one `buffersink@out`.
+pub(super) struct Graph(*mut ff::AVFilterGraph);
+
+impl Graph {
+    pub fn parse(description: &str) -> Result<Self> {
+        // SAFETY: plain allocation.
+        let graph = Self(unsafe { ff::avfilter_graph_alloc() });
+        if graph.0.is_null() {
+            bail!("out of memory for a filter graph");
+        }
+        let c_description = CString::new(description)?;
+        let (mut inputs, mut outputs) = (ptr::null_mut(), ptr::null_mut());
+        // SAFETY: the graph is ours; both lists are freed below.
+        let parsed = unsafe {
+            let code = ff::avfilter_graph_parse2(
+                graph.0,
+                c_description.as_ptr(),
+                &mut inputs,
+                &mut outputs,
+            );
+            ff::avfilter_inout_free(&mut inputs);
+            ff::avfilter_inout_free(&mut outputs);
+            code
+        };
+        check(parsed, "build a filter graph")?;
+        // SAFETY: the graph is ours and parsed.
+        check(
+            unsafe { ff::avfilter_graph_config(graph.0, ptr::null_mut()) },
+            "configure a filter graph",
+        )?;
+        Ok(graph)
+    }
+
+    fn filter(&self, name: &str) -> Result<*mut ff::AVFilterContext> {
+        let c_name = CString::new(name)?;
+        // SAFETY: the graph is valid and the name NUL-terminated.
+        let filter = unsafe { ff::avfilter_graph_get_filter(self.0, c_name.as_ptr()) };
+        if filter.is_null() {
+            bail!("the filter graph has no {name}");
+        }
+        Ok(filter)
+    }
+
+    /// Feeds a frame, or the end of input, to `source`.
+    pub fn push(&mut self, source: &str, frame: Option<&Frame>) -> Result<()> {
+        let source = self.filter(source)?;
+        let frame = frame.map_or(ptr::null_mut(), |frame| frame.0);
+        // SAFETY: KEEP_REF leaves the caller's reference alone.
+        check(
+            unsafe {
+                ff::av_buffersrc_add_frame_flags(
+                    source,
+                    frame,
+                    ff::AV_BUFFERSRC_FLAG_KEEP_REF as c_int,
+                )
+            },
+            "filter a frame",
+        )?;
+        Ok(())
+    }
+
+    /// The next filtered frame, or `None` until more input arrives.
+    pub fn pull(&mut self) -> Result<Option<Frame>> {
+        let sink = self.filter("buffersink@out")?;
+        let frame = Frame::new()?;
+        // SAFETY: the sink belongs to this graph and the frame is empty.
+        match unsafe { ff::av_buffersink_get_frame(sink, frame.0) } {
+            EAGAIN | ff::AVERROR_EOF => Ok(None),
+            code => {
+                check(code, "read a filtered frame")?;
+                Ok(Some(frame))
+            }
+        }
+    }
+
+    pub fn out_time_base(&self) -> Result<ff::AVRational> {
+        // SAFETY: the sink belongs to this graph.
+        Ok(unsafe { ff::av_buffersink_get_time_base(self.filter("buffersink@out")?) })
+    }
+}
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        // SAFETY: the graph is ours.
+        unsafe { ff::avfilter_graph_free(&mut self.0) };
+    }
+}
+
+/// A file being written.
+pub(super) struct Output {
+    context: *mut ff::AVFormatContext,
+    time_bases: Vec<ff::AVRational>,
+}
+
+// SAFETY: used from one thread at a time through `&mut self`.
+unsafe impl Send for Output {}
+
+impl Output {
+    pub fn create(path: &Path, muxer: &str) -> Result<Self> {
+        let c_path = c_path(path)?;
+        let muxer = CString::new(muxer)?;
+        let mut context = ptr::null_mut();
+        // SAFETY: the strings are NUL-terminated and `context` is an out pointer.
+        check(
+            unsafe {
+                ff::avformat_alloc_output_context2(
+                    &mut context,
+                    ptr::null(),
+                    muxer.as_ptr(),
+                    c_path.as_ptr(),
+                )
+            },
+            "prepare the movie",
+        )?;
+        let output = Self {
+            context,
+            time_bases: Vec::new(),
+        };
+        // SAFETY: the context is valid and has no I/O yet.
+        check(
+            unsafe {
+                ff::avio_open(
+                    &mut (*output.context).pb,
+                    c_path.as_ptr(),
+                    ff::AVIO_FLAG_WRITE as c_int,
+                )
+            },
+            &format!("create {}", path.display()),
+        )?;
+        Ok(output)
+    }
+
+    /// The muxer wants codec headers beside the stream, not inside it.
+    pub fn wants_global_header(&self) -> bool {
+        // SAFETY: the context always has an output format.
+        unsafe { (*(*self.context).oformat).flags & ff::AVFMT_GLOBALHEADER as c_int != 0 }
+    }
+
+    /// Adds a stream encoded by `codec`, which must be open.
+    pub fn add_stream(&mut self, codec: &Codec, name: Option<&str>) -> Result<usize> {
+        // SAFETY: the context is valid, the codec open, and FFmpeg copies strings.
+        unsafe {
+            let stream = ff::avformat_new_stream(self.context, ptr::null());
+            if stream.is_null() {
+                bail!("out of memory for a stream");
+            }
+            check(
+                ff::avcodec_parameters_from_context((*stream).codecpar, codec.as_ptr()),
+                "describe a stream",
+            )?;
+            (*stream).time_base = (*codec.as_ptr()).time_base;
+            (*stream).avg_frame_rate = (*codec.as_ptr()).framerate;
+            if let Some(name) = name {
+                let name = CString::new(name)?;
+                for key in [c"title", c"handler_name"] {
+                    ff::av_dict_set(&mut (*stream).metadata, key.as_ptr(), name.as_ptr(), 0);
+                }
+            }
+            self.time_bases.push((*codec.as_ptr()).time_base);
+            Ok((*stream).index as usize)
+        }
+    }
+
+    pub fn begin(&mut self, options: &Options) -> Result<()> {
+        // SAFETY: the context has its streams and I/O.
+        options.with("start the movie", |dict| unsafe {
+            ff::avformat_write_header(self.context, dict)
+        })
+    }
+
+    pub fn write(&mut self, stream: usize, packet: Packet) -> Result<()> {
+        // SAFETY: the header is written and `stream` came from `add_stream`;
+        // the muxer takes the packet's contents and leaves it empty.
+        unsafe {
+            let to = (**(*self.context).streams.add(stream)).time_base;
+            ff::av_packet_rescale_ts(packet.0, self.time_bases[stream], to);
+            (*packet.0).stream_index = stream as c_int;
+            check(
+                ff::av_interleaved_write_frame(self.context, packet.0),
+                "write the movie",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        // SAFETY: the header is written; closing the file flushes it.
+        unsafe {
+            let trailer = ff::av_write_trailer(self.context);
+            let closed = ff::avio_closep(&mut (*self.context).pb);
+            check(trailer, "finish the movie")?;
+            check(closed, "close the movie")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        // SAFETY: the context is ours; `avio_closep` accepts a null `pb`.
+        unsafe {
+            ff::avio_closep(&mut (*self.context).pb);
+            ff::avformat_free_context(self.context);
+        }
+    }
+}

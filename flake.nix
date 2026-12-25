@@ -90,10 +90,12 @@
           };
 
           guiArgs = coreArgs // {
-            cargoExtraArgs = "--locked --features gui";
+            cargoExtraArgs = "--locked --features gui,capture";
+            nativeBuildInputs = coreArgs.nativeBuildInputs ++ [ pkgs.rustPlatform.bindgenHook ];
             buildInputs =
               coreArgs.buildInputs
               ++ (with pkgs; [
+                ffmpeg
                 fontconfig
                 libxcb
                 freetype
@@ -128,7 +130,7 @@
           );
 
           # Starts from dictator-deps to reuse ~186 core crates. Feature
-          # unification under `--features gui` still rebuilds ~60 shared crates
+          # unification under `--features gui,capture` still rebuilds ~60 shared crates
           # (including tract, reqwest, zbus, and rusqlite), which is still
           # faster combined than building both graphs independently.
           dictator-gui-deps = craneLib.mkCargoDerivation (
@@ -190,6 +192,9 @@
                     ]
                   } \
                   --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
+                wrapProgram $out/bin/dictator-capture \
+                  --prefix PATH : ${lib.makeBinPath [ pkgs.pulseaudio ]} \
+                  --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
                 wrapProgram $out/bin/dictator-osd --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
               '';
 
@@ -230,6 +235,7 @@
             ffmpeg
             pulseaudio
             pkg-config
+            rustPlatform.bindgenHook # libclang for ffmpeg-sys-next
             libxcb
             fontconfig
             freetype

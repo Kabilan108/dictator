@@ -1,0 +1,258 @@
+//! H.264 encoding on the GPU when it can, on the CPU when it can't.
+
+use std::ptr;
+
+use anyhow::{Result, anyhow, bail};
+use ffmpeg_sys_next as ff;
+use tracing::{info, warn};
+
+use super::ffi::{Codec, Frame, Options, Packet, Scaler, VIDEO_TIME_BASE, check};
+
+/// A keyframe at least this often keeps seeking quick, however rarely the
+/// screen changes.
+const KEYFRAME_EVERY: i64 = 2 * VIDEO_TIME_BASE.den as i64;
+const CONVERT_THREADS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoder {
+    Nvenc,
+    Vaapi,
+    X264,
+}
+
+impl Encoder {
+    /// The order they are tried in.
+    pub const ALL: [Self; 3] = [Self::Nvenc, Self::Vaapi, Self::X264];
+
+    /// FFmpeg's name for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Nvenc => "h264_nvenc",
+            Self::Vaapi => "h264_vaapi",
+            Self::X264 => "libx264",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VideoFormat {
+    pub width: u32,
+    pub height: u32,
+    /// What [`VideoEncoder::encode`] will be given, in system memory.
+    pub pixels: ff::AVPixelFormat,
+    pub fps: u32,
+}
+
+pub(super) struct VideoEncoder {
+    pub kind: Encoder,
+    pub codec: Codec,
+    /// Between the captured pixels and what the encoder takes, if they differ.
+    converter: Option<Converter>,
+    last_key: Option<i64>,
+}
+
+struct Converter {
+    scaler: Scaler,
+    format: ff::AVPixelFormat,
+    /// Uploads to the GPU after converting.
+    upload: bool,
+}
+
+impl VideoEncoder {
+    /// Opens the first of `order` that works.
+    pub fn open(format: VideoFormat, order: &[Encoder], global_header: bool) -> Result<Self> {
+        let mut failures = Vec::new();
+        for &kind in order {
+            match Self::open_one(kind, format, global_header) {
+                Ok(encoder) => {
+                    info!(encoder = kind.name(), "video encoder opened");
+                    return Ok(encoder);
+                }
+                Err(err) => {
+                    warn!(encoder = kind.name(), err = %err, "video encoder unavailable");
+                    failures.push(format!("{err:#}"));
+                }
+            }
+        }
+        Err(anyhow!("no video encoder works: {}", failures.join("; ")))
+    }
+
+    fn open_one(kind: Encoder, format: VideoFormat, global_header: bool) -> Result<Self> {
+        let (mut codec, encoder) = Codec::encoder(kind.name())?;
+        let (pixels, conversion) = match kind {
+            // The GPU converts RGB itself, so no CPU time goes into it.
+            Encoder::Nvenc => (format.pixels, None),
+            Encoder::Vaapi => (
+                ff::AVPixelFormat::AV_PIX_FMT_VAAPI,
+                Some((ff::AVPixelFormat::AV_PIX_FMT_NV12, true)),
+            ),
+            Encoder::X264 => (
+                ff::AVPixelFormat::AV_PIX_FMT_YUV420P,
+                Some((ff::AVPixelFormat::AV_PIX_FMT_YUV420P, false)),
+            ),
+        };
+        // SAFETY: the context is ours and not open yet.
+        unsafe {
+            let context = codec.as_ptr();
+            (*context).width = format.width as i32;
+            (*context).height = format.height as i32;
+            (*context).pix_fmt = pixels;
+            (*context).time_base = VIDEO_TIME_BASE;
+            (*context).framerate = ff::AVRational {
+                num: format.fps as i32,
+                den: 1,
+            };
+            (*context).gop_size = (format.fps * 10) as i32;
+            // Reordered frames would delay the file's newest second.
+            (*context).max_b_frames = 0;
+            (*context).colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
+            (*context).color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
+            (*context).color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            (*context).color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
+            if global_header {
+                (*context).flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
+            }
+        }
+        let options = match kind {
+            Encoder::Nvenc => Options::new(&[
+                ("preset", "p4"),
+                ("tune", "hq"),
+                ("profile", "high"),
+                ("rc", "vbr"),
+                ("cq", "23"),
+                ("b", "0"),
+                ("spatial-aq", "1"),
+                ("forced-idr", "1"),
+                ("delay", "0"),
+            ])?,
+            Encoder::Vaapi => {
+                attach_vaapi_frames(&mut codec, format)?;
+                Options::new(&[("rc_mode", "CQP"), ("qp", "22"), ("profile", "high")])?
+            }
+            Encoder::X264 => {
+                // Above 2560x1440 "superfast" cannot be relied on for 60 fps.
+                let fast = u64::from(format.width) * u64::from(format.height) <= 2560 * 1440;
+                Options::new(&[
+                    ("preset", if fast { "superfast" } else { "ultrafast" }),
+                    ("crf", "23"),
+                    ("forced-idr", "1"),
+                ])?
+            }
+        };
+        codec.open(encoder, &options, &format!("open {}", kind.name()))?;
+        let converter = conversion
+            .map(|(format, upload)| {
+                anyhow::Ok(Converter {
+                    scaler: Scaler::new(CONVERT_THREADS)?,
+                    format,
+                    upload,
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            kind,
+            codec,
+            converter,
+            last_key: None,
+        })
+    }
+
+    /// Encodes `picture` as shown from `pts` on, in [`VIDEO_TIME_BASE`].
+    pub fn encode(&mut self, picture: &Frame, pts: i64) -> Result<()> {
+        let mut frame = match &mut self.converter {
+            Some(converter) => converter.convert(picture, &self.codec)?,
+            None => picture.share()?,
+        };
+        frame.set_pts(pts);
+        let key = self
+            .last_key
+            .is_none_or(|last| pts - last >= KEYFRAME_EVERY);
+        if key {
+            self.last_key = Some(pts);
+        }
+        // SAFETY: the frame is valid.
+        unsafe {
+            (*frame.as_ptr()).pict_type = if key {
+                ff::AVPictureType::AV_PICTURE_TYPE_I
+            } else {
+                ff::AVPictureType::AV_PICTURE_TYPE_NONE
+            };
+        }
+        self.codec.send_frame(Some(&frame))
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        self.codec.send_frame(None)
+    }
+
+    pub fn receive(&mut self) -> Result<Option<Packet>> {
+        self.codec.receive_packet()
+    }
+}
+
+impl Converter {
+    fn convert(&mut self, picture: &Frame, codec: &Codec) -> Result<Frame> {
+        let mut converted = Frame::video(picture.width(), picture.height(), self.format)?;
+        // SAFETY: both frames are valid; the scaler reads these fields.
+        unsafe {
+            let frame = converted.as_ptr();
+            (*frame).colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
+            (*frame).color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
+            (*frame).color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            (*frame).color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
+        }
+        self.scaler.convert(picture, &mut converted)?;
+        if !self.upload {
+            return Ok(converted);
+        }
+        let uploaded = Frame::new()?;
+        // SAFETY: the codec carries the frame pool its surfaces come from.
+        unsafe {
+            check(
+                ff::av_hwframe_get_buffer((*codec.as_ptr()).hw_frames_ctx, uploaded.as_ptr(), 0),
+                "get a GPU surface",
+            )?;
+            check(
+                ff::av_hwframe_transfer_data(uploaded.as_ptr(), converted.as_ptr(), 0),
+                "upload a frame",
+            )?;
+        }
+        Ok(uploaded)
+    }
+}
+
+/// Gives `codec` a pool of NV12 surfaces on the default render device.
+fn attach_vaapi_frames(codec: &mut Codec, format: VideoFormat) -> Result<()> {
+    let mut device = ptr::null_mut();
+    // SAFETY: `device` is an out pointer; each reference is released here or
+    // handed to the codec, which releases it.
+    unsafe {
+        check(
+            ff::av_hwdevice_ctx_create(
+                &mut device,
+                ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+            ),
+            "open VA-API",
+        )?;
+        let mut frames = ff::av_hwframe_ctx_alloc(device);
+        ff::av_buffer_unref(&mut device);
+        if frames.is_null() {
+            bail!("out of memory for GPU surfaces");
+        }
+        let context = (*frames).data.cast::<ff::AVHWFramesContext>();
+        (*context).format = ff::AVPixelFormat::AV_PIX_FMT_VAAPI;
+        (*context).sw_format = ff::AVPixelFormat::AV_PIX_FMT_NV12;
+        (*context).width = format.width as i32;
+        (*context).height = format.height as i32;
+        (*context).initial_pool_size = 8;
+        if let Err(err) = check(ff::av_hwframe_ctx_init(frames), "allocate GPU surfaces") {
+            ff::av_buffer_unref(&mut frames);
+            return Err(err);
+        }
+        (*codec.as_ptr()).hw_frames_ctx = frames;
+    }
+    Ok(())
+}
