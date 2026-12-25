@@ -123,10 +123,11 @@ fn each_mark_and_the_scroll_get_a_keyframe_cropped_to_their_window() {
             (KeyframeReason::Speech, "Now scroll."),
         ]
     );
+    let drawn = ink::drawn(&session.strokes);
     for (mark, keyframe) in analysis.marks.iter().zip(&analysis.keyframes) {
         assert!(mark_on_keyframe(mark, keyframe));
         for &s in &mark.strokes {
-            assert_eq!(ink::opacity(&session.strokes[s], keyframe.t), 1.0);
+            assert_eq!(drawn[s].opacity(keyframe.t), 1.0);
         }
         let [x0, y0, x1, y1] = keyframe.crop.unwrap();
         let ink = mark.box_norm;

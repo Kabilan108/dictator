@@ -1614,12 +1614,7 @@ mod tests {
         let mut candidates = Candidates::new(&target(TargetMode::Display, 1728.0, 1117.0));
         candidates.push(frame);
         let look = OverlayLook::default();
-        let overlay = Overlay {
-            strokes: &[],
-            events: &[],
-            look: &look,
-            size: SCREEN,
-        };
+        let overlay = Overlay::new(&[], &[], &[], &look, SCREEN);
         Content::new(&candidates, &candidates.screens[0], &overlay)
     }
 
