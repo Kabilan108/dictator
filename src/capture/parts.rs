@@ -197,7 +197,7 @@ impl Recording for ScreenRecording {
             all.extend(extra);
             (!all.is_empty()).then(|| all.join(" "))
         };
-        let done = match self.recorder.stop() {
+        let done = match self.recorder.stop(crate::capture::clock::monotonic_ns()) {
             Ok(done) => done,
             Err(error) => {
                 // What was written before it failed is often still a movie.

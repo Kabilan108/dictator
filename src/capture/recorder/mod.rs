@@ -327,14 +327,18 @@ impl Recorder {
         Ok((clock.clone(), clock.is_paused() != was_paused))
     }
 
-    /// Ends the recording now and finishes its files, which can take a moment.
+    /// Ends the recording at this `CLOCK_MONOTONIC` time and finishes its files,
+    /// which can take a moment. The time may have passed: pictures and sound
+    /// from after it are not in the files, even if they were already. Taking
+    /// those out costs one copy of the movie.
+    ///
     /// If they could not be written to the end, say because the disk filled up,
     /// this still returns the movie of what was, with
     /// [`Recording::ended_early`] set. Such a movie may need [`recover`] once
     /// there is room; [`probe`] tells. An error means nothing playable is left.
-    pub fn stop(mut self) -> Result<Recording> {
+    pub fn stop(mut self, at_ns: u64) -> Result<Recording> {
         self.end(Input::Stop {
-            at_ns: monotonic_ns(),
+            at_ns: at_ns.min(monotonic_ns()),
         })?
         .context("the recording was cancelled")
     }

@@ -42,6 +42,8 @@ enum Work {
     },
     /// The file is complete up to here once everything before is written.
     Mark(u64),
+    /// Drop what is after this.
+    Cut(u64),
 }
 
 pub(super) struct DiskFile {
@@ -111,6 +113,13 @@ impl DiskFile {
         }
     }
 
+    /// Shortens the file to `length` bytes.
+    pub fn cut(&self, length: u64) {
+        if let Some(writes) = &self.writes {
+            let _ = writes.send(Work::Cut(length));
+        }
+    }
+
     /// Waits until everything is written.
     pub fn finish(&mut self) -> Result<()> {
         self.join()?;
@@ -152,14 +161,14 @@ fn copy(err: &std::io::Error) -> std::io::Error {
 fn write_all(file: &impl Storage, queue: &Receiver<Work>, state: &State) {
     let mut complete = 0;
     for work in queue {
-        let (at, bytes) = match work {
-            Work::Write { at, bytes } => (at, bytes),
+        let (result, size) = match work {
+            Work::Write { at, bytes } => (file.write_all_at(&bytes, at), bytes.len()),
             Work::Mark(length) => {
                 complete = length;
                 continue;
             }
+            Work::Cut(length) => (file.set_len(length), 0),
         };
-        let result = file.write_all_at(&bytes, at);
         let failed = result.is_err();
         if failed && let Err(err) = file.set_len(complete) {
             warn!(err = %err, "could not cut an incomplete file");
@@ -168,7 +177,7 @@ fn write_all(file: &impl Storage, queue: &Receiver<Work>, state: &State) {
             .progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        progress.queued -= bytes.len();
+        progress.queued -= size;
         if let Err(err) = result {
             progress.failed = Some(err);
         }

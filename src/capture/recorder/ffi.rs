@@ -471,12 +471,28 @@ impl Drop for Graph {
 pub(super) struct Output {
     context: *mut ff::AVFormatContext,
     time_bases: Vec<ff::AVRational>,
+    /// For a file in fragments, where each ended.
+    marks: Vec<Mark>,
+    /// Up to when each stream was written, in nanoseconds.
+    reached: Vec<u64>,
+    /// The same as of before the last packet, which can start a new fragment.
+    flushed: Vec<u64>,
     /// What `context` writes to; boxed because FFmpeg holds its address.
     sink: Box<Sink>,
 }
 
 // SAFETY: used from one thread at a time through `&mut self`.
 unsafe impl Send for Output {}
+
+/// The end of a fragment, up to which the file is whole.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Mark {
+    pub length: u64,
+    /// Every stream has all it had up to this time.
+    pub all_ns: u64,
+    /// No stream has anything from after this time.
+    pub none_after_ns: u64,
+}
 
 /// A muxer's view of a [`DiskFile`]: it seeks back to fill in sizes.
 struct Sink {
@@ -537,6 +553,9 @@ impl Output {
         let mut output = Self {
             context: ptr::null_mut(),
             time_bases: Vec::new(),
+            marks: Vec::new(),
+            reached: Vec::new(),
+            flushed: Vec::new(),
             sink: Box::new(Sink {
                 file: Some(DiskFile::new(file)?),
                 at: 0,
@@ -662,12 +681,18 @@ impl Output {
     /// Writes a packet to a fragmented file whatever the other streams are at.
     /// A fragment that this completes goes to the file at once.
     pub fn write_now(&mut self, stream: usize, packet: &Packet) -> Result<()> {
+        let end = packet.pts() + packet.duration();
+        let end_ns = rescale(end, self.time_bases[stream], NS_TIME_BASE).max(0) as u64;
+        self.reached.resize(self.time_bases.len(), 0);
+        self.flushed.clone_from(&self.reached);
+        self.reached[stream] = self.reached[stream].max(end_ns);
         self.address(stream, packet);
         self.write_through(packet.0)
     }
 
     /// Ends the current fragment here. Every stream must have had a packet.
     pub fn end_fragment(&mut self) -> Result<()> {
+        self.flushed.clone_from(&self.reached);
         self.write_through(ptr::null_mut())
     }
 
@@ -686,8 +711,19 @@ impl Output {
             if let Some(file) = &self.sink.file {
                 file.mark(self.sink.length);
             }
+            // A fragment never holds more than was written by then, which is
+            // what matters: it can hold a little less.
+            self.marks.push(Mark {
+                length: self.sink.length,
+                all_ns: self.flushed.iter().copied().min().unwrap_or(0),
+                none_after_ns: self.reached.iter().copied().max().unwrap_or(0),
+            });
         }
         Ok(())
+    }
+
+    pub fn marks(&self) -> &[Mark] {
+        &self.marks
     }
 
     fn address(&self, stream: usize, packet: &Packet) {
