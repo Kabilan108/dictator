@@ -1,8 +1,8 @@
 //! Puts pictures and sound on capture time and into the movie.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use tracing::{info, warn};
 
 use super::audio::{Aligned, Heard, Listener, Source, ns_to_samples};
 use super::ffi::Frame;
-use super::movie::Movie;
+use super::movie::{Movie, SAMPLE_RATE};
 use super::narration::Narration;
 use super::screen::{Control, Picture};
 use super::{AudioRole, AudioTrack, Event, Recording};
@@ -21,6 +21,8 @@ use crate::capture::clock::{CaptureClock, monotonic_ns};
 const TICK: Duration = Duration::from_millis(50);
 /// Inputs handled before sound is written, however many wait.
 const MOST_INPUTS: usize = 64;
+/// About a minute of both sources, in samples.
+pub(super) const MOST_QUEUED: usize = 60 * 3 * SAMPLE_RATE as usize;
 /// A still picture is repeated this often, so that the file on disk keeps up
 /// with the recording and seeking stays quick.
 const REPEAT_EVERY_NS: u64 = 1_000_000_000;
@@ -32,13 +34,93 @@ const AUDIO_LAG_NS: u64 = 3_000_000_000;
 const AUDIO_START_TIMEOUT_NS: u64 = 1_500_000_000;
 /// How long stopping waits for the sound up to the stop.
 const AUDIO_END_TIMEOUT_NS: u64 = 700_000_000;
+/// How much sound from after the stop it takes to place the last from before.
+const AUDIO_BEYOND_END_NS: u64 = 200_000_000;
+/// Sound kept while nothing is recorded yet.
+const AUDIO_BEFORE_START_NS: u64 = 5_000_000_000;
 
 pub(super) enum Input {
     Picture(Picture),
     ScreenEnded(Result<()>),
     Heard(Source, Heard),
-    Stop { at_ns: u64 },
+    /// Record what was held back.
+    Begin,
+    Stop {
+        at_ns: u64,
+    },
     Cancel,
+}
+
+/// Where everything for the engine goes. Pictures are bounded by their
+/// buffers; sound is bounded here, because `parec` never waits. Past that it is
+/// dropped, which later sound shows as a loss, so commands always get through.
+#[derive(Clone)]
+pub(super) struct Inbox {
+    inputs: Sender<Input>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// The engine's end of an [`Inbox`].
+pub(super) struct Outbox {
+    inputs: Receiver<Input>,
+    queued: Arc<AtomicUsize>,
+}
+
+pub(super) fn inbox() -> (Inbox, Outbox) {
+    let (sender, inputs) = channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let inbox = Inbox {
+        inputs: sender,
+        queued: Arc::clone(&queued),
+    };
+    (inbox, Outbox { inputs, queued })
+}
+
+impl Inbox {
+    pub fn send(&self, input: Input) {
+        if let Input::Heard(source, Heard::Chunk(chunk)) = &input {
+            let size = chunk.samples.len();
+            if self.queued.fetch_add(size, Ordering::Relaxed) + size > MOST_QUEUED {
+                self.queued.fetch_sub(size, Ordering::Relaxed);
+                warn!(
+                    source = source.name(),
+                    "the recorder is behind; sound was dropped"
+                );
+                return;
+            }
+        }
+        // The engine only goes away once it was told to.
+        let _ = self.inputs.send(input);
+    }
+}
+
+impl Outbox {
+    fn count(&self, input: Input) -> Input {
+        if let Input::Heard(_, Heard::Chunk(chunk)) = &input {
+            self.queued
+                .fetch_sub(chunk.samples.len(), Ordering::Relaxed);
+        }
+        input
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<Input, RecvTimeoutError> {
+        self.inputs
+            .recv_timeout(timeout)
+            .map(|input| self.count(input))
+    }
+
+    fn try_recv(&self) -> Result<Input, RecvTimeoutError> {
+        match self.inputs.try_recv() {
+            Ok(input) => Ok(self.count(input)),
+            Err(TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
+            Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+        }
+    }
+
+    /// Waits for as long as it takes. `None` once nobody can send.
+    pub fn recv(&self) -> Option<Input> {
+        self.inputs.recv().ok().map(|input| self.count(input))
+    }
 }
 
 pub(super) type SharedClock = Arc<Mutex<Option<CaptureClock>>>;
@@ -64,8 +146,13 @@ pub(super) struct Engine {
     pub listeners: Vec<Listener>,
     screen: Option<JoinHandle<()>>,
     pub events: Sender<Event>,
-    pub inputs: Receiver<Input>,
+    pub inputs: Outbox,
     tracks: Vec<Track>,
+    /// Pictures that wait for [`Input::Begin`], if it has not come yet. There
+    /// are never more than the screen has buffers.
+    held: Option<Vec<Picture>>,
+    /// Every input from before this moment has been handled.
+    seen_ns: u64,
     /// Kept to repeat, and when it was last shown.
     shown: Option<(Frame, u64)>,
     /// How much sound the movie has, in samples of capture time.
@@ -85,7 +172,9 @@ pub(super) struct Parts {
     pub listeners: Vec<Listener>,
     pub screen: JoinHandle<()>,
     pub events: Sender<Event>,
-    pub inputs: Receiver<Input>,
+    pub inputs: Outbox,
+    /// Record nothing before [`Input::Begin`].
+    pub hold: bool,
 }
 
 enum End {
@@ -120,6 +209,8 @@ impl Engine {
                     heard_ns: 0,
                 })
                 .collect(),
+            held: parts.hold.then(Vec::new),
+            seen_ns: 0,
             shown: None,
             heard: 0,
             ended_early: None,
@@ -153,13 +244,14 @@ impl Engine {
             End::Stop { at_ns } => {
                 self.await_last_sound(at_ns);
                 self.close();
-                if self.clock().is_none() {
+                let saved = saved_so_far(&self.movie_path);
+                self.take_the_rest(at_ns).with_context(|| saved.clone())?;
+                if self.movie.pictures == 0 {
                     let why = self.ended_early.take();
                     self.delete();
-                    let why = why.unwrap_or_else(|| "the screen gave no picture".to_owned());
+                    let why = why.unwrap_or_else(|| "there was no picture to keep".to_owned());
                     bail!("nothing was recorded: {why}");
                 }
-                let saved = saved_so_far(&self.movie_path);
                 self.finish(at_ns).context(saved).map(Some)
             }
         }
@@ -203,10 +295,10 @@ impl Engine {
     fn wait_for_end(&self) -> End {
         loop {
             match self.inputs.recv() {
-                Ok(Input::Stop { at_ns }) => return End::Stop { at_ns },
-                Ok(Input::Cancel) => return End::Cancel,
-                Ok(_) => {}
-                Err(_) => {
+                Some(Input::Stop { at_ns }) => return End::Stop { at_ns },
+                Some(Input::Cancel) => return End::Cancel,
+                Some(_) => {}
+                None => {
                     return End::Stop {
                         at_ns: monotonic_ns(),
                     };
@@ -229,14 +321,12 @@ impl Engine {
                 self.control.capture();
             }
             let mut caught_up = false;
+            let before_ns = monotonic_ns();
             for turn in 0..MOST_INPUTS {
                 let input = if turn == 0 {
                     self.inputs.recv_timeout(TICK)
                 } else {
-                    self.inputs.try_recv().map_err(|err| match err {
-                        TryRecvError::Empty => RecvTimeoutError::Timeout,
-                        TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
-                    })
+                    self.inputs.try_recv()
                 };
                 match input {
                     Ok(Input::Stop { at_ns }) => {
@@ -257,8 +347,10 @@ impl Engine {
                         self.listeners.clear();
                     }
                     Ok(Input::Heard(source, heard)) => self.hear(source, heard),
+                    Ok(Input::Begin) => self.begin()?,
                     Err(RecvTimeoutError::Timeout) => {
                         caught_up = true;
+                        self.seen_ns = self.seen_ns.max(before_ns);
                         break;
                     }
                     Err(RecvTimeoutError::Disconnected) => bail!("the recorder was abandoned"),
@@ -282,6 +374,14 @@ impl Engine {
             .clone()
     }
 
+    /// Records what was held back, except for what a pause has taken out since.
+    fn begin(&mut self) -> Result<()> {
+        for picture in self.held.take().into_iter().flatten() {
+            self.show(picture)?;
+        }
+        Ok(())
+    }
+
     fn show(&mut self, picture: Picture) -> Result<()> {
         let clock = {
             let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -295,14 +395,16 @@ impl Engine {
                 }
             }
         };
-        // A session's first picture may be stamped with when the screen last
-        // changed, before a resume.
-        let at = clock.at_ns(picture.at_ns).or_else(|| {
-            (picture.first && !clock.is_paused()).then(|| elapsed_ns(&clock, monotonic_ns()))
-        });
-        let Some(at) = at else {
+        if let Some(held) = &mut self.held {
+            held.push(picture);
+            return Ok(());
+        }
+        let Some(at) = clock.at_ns(picture.at_ns) else {
             return Ok(());
         };
+        // After a pause from the very start, the first picture comes a moment
+        // into capture time, where a movie would begin with nothing.
+        let at = if self.movie.pictures == 0 { 0 } else { at };
         self.movie.show(&picture.frame, at)?;
         self.shown = Some((picture.frame, at));
         Ok(())
@@ -316,6 +418,8 @@ impl Engine {
             Heard::Chunk(chunk) => {
                 track.begun = true;
                 track.heard_ns = chunk.arrived_ns;
+                // Sound is queued in the order it arrives.
+                self.seen_ns = self.seen_ns.max(chunk.arrived_ns);
                 if std::mem::take(&mut track.lost) {
                     let _ = self
                         .events
@@ -348,12 +452,21 @@ impl Engine {
 
     fn tick(&mut self) -> Result<()> {
         let Some(clock) = self.clock() else {
+            let from = self.seen_ns.saturating_sub(AUDIO_BEFORE_START_NS);
+            for track in &mut self.tracks {
+                track.aligned.forget_before(from);
+            }
             return Ok(());
         };
-        let now = monotonic_ns();
-        let overdue = ns_to_samples(elapsed_ns(&clock, now.saturating_sub(AUDIO_LAG_NS)));
+        if self.held.is_some() {
+            return Ok(());
+        }
+        // Not the present: after a stall, sound that came in time may still be
+        // queued, and silence must not take its place.
+        let seen = self.seen_ns;
+        let overdue = ns_to_samples(elapsed_ns(&clock, seen.saturating_sub(AUDIO_LAG_NS)));
         for track in &mut self.tracks {
-            track.aligned.settle(now, &clock);
+            track.aligned.settle(seen, &clock);
             track.aligned.pad_to(overdue);
         }
         let ready = self.tracks.iter().map(|track| track.aligned.end()).min();
@@ -400,8 +513,9 @@ impl Engine {
         Ok(())
     }
 
-    fn finish(mut self, at_ns: u64) -> Result<Recording> {
-        // Pictures taken before the stop may still be queued.
+    /// Takes in what was queued behind the stop but came before it.
+    fn take_the_rest(&mut self, at_ns: u64) -> Result<()> {
+        self.begin()?;
         while let Ok(input) = self.inputs.try_recv() {
             match input {
                 Input::Picture(picture) if picture.at_ns < at_ns => self.show(picture)?,
@@ -409,6 +523,10 @@ impl Engine {
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    fn finish(mut self, at_ns: u64) -> Result<Recording> {
         let clock = self.clock().context("the recording never started")?;
         let shown = self.shown.as_ref().map_or(0, |(_, at)| *at);
         // A picture can be stamped a refresh ahead of the stop.
@@ -460,7 +578,7 @@ impl Engine {
         while self
             .tracks
             .iter()
-            .any(|track| !track.lost && track.begun && track.heard_ns < at_ns + 60_000_000)
+            .any(|track| !track.lost && track.begun && track.heard_ns < at_ns + AUDIO_BEYOND_END_NS)
         {
             let now = monotonic_ns();
             if now >= deadline || self.listeners.is_empty() {
