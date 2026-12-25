@@ -1,9 +1,10 @@
-//! What niri's config says about input, for what niri cannot be asked.
+//! What niri's config says about pointers, which niri cannot be asked.
 //!
 //! Read with the rules niri 87b894424 has (`niri-config/src/{lib,input}.rs`):
 //! a later section replaces an earlier one of the same name whole, and
-//! `include` counts where it stands. Only the input sections are kept, and
-//! nothing from the file is ever logged.
+//! `include` counts where it stands. Only the pointer sections are kept, and
+//! nothing from the file is ever logged. The file is where niri looks by
+//! default; a wrong one costs a tap or a scroll at most.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,34 +14,6 @@ use kdl::{KdlDocument, KdlNode, KdlValue};
 
 const INCLUDE_DEPTH: usize = 10;
 const SIZE_LIMIT: u64 = 4 << 20;
-
-/// How niri repeats a held key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RepeatRate {
-    pub(super) delay_ms: u32,
-    pub(super) per_second: u32,
-}
-
-impl Default for RepeatRate {
-    fn default() -> Self {
-        Self {
-            delay_ms: 600,
-            per_second: 25,
-        }
-    }
-}
-
-/// The layout niri gives physical keyboards.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Xkb {
-    pub(super) rules: String,
-    pub(super) model: String,
-    pub(super) layout: String,
-    pub(super) variant: String,
-    pub(super) options: Option<String>,
-    /// A whole keymap, which goes before the names.
-    pub(super) keymap: Option<String>,
-}
 
 /// One pointer section. The default is what niri does for an empty one.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -64,8 +37,6 @@ pub(super) struct Section {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct InputSettings {
-    pub(super) xkb: Xkb,
-    pub(super) repeat: RepeatRate,
     pub(super) touchpad: Section,
     pub(super) mouse: Section,
     pub(super) trackpoint: Section,
@@ -85,24 +56,23 @@ impl InputSettings {
         }
     }
 
-    /// `before` hears of every file before it is read, or found missing.
-    pub(super) fn load(path: &Path, before: Before<'_>) -> io::Result<Self> {
+    pub(super) fn load(path: &Path) -> io::Result<Self> {
         let mut settings = Self::default();
-        settings.read(path, 0, before)?;
+        settings.read(path, 0)?;
         Ok(settings)
     }
 
-    fn read(&mut self, path: &Path, depth: usize, before: Before<'_>) -> io::Result<()> {
+    fn read(&mut self, path: &Path, depth: usize) -> io::Result<()> {
         if depth >= INCLUDE_DEPTH {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let document: KdlDocument = read_text(path, before)?
+        let document: KdlDocument = read_text(path)?
             .parse()
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         for node in document.nodes() {
             match node.name().value() {
-                "input" => self.merge(node, path, before)?,
-                "include" => self.include(node, path, depth, before)?,
+                "input" => self.merge(node),
+                "include" => self.include(node, path, depth)?,
                 _ => {}
             }
         }
@@ -111,44 +81,21 @@ impl InputSettings {
 
     /// niri goes on without a missing optional file and refuses a config
     /// whose includes are broken in any other way.
-    fn include(
-        &mut self,
-        node: &KdlNode,
-        from: &Path,
-        depth: usize,
-        before: Before<'_>,
-    ) -> io::Result<()> {
+    fn include(&mut self, node: &KdlNode, from: &Path, depth: usize) -> io::Result<()> {
         let path = text(node)
             .and_then(|name| resolve(name, from))
             .ok_or(io::ErrorKind::InvalidData)?;
         let optional = node.get("optional").and_then(|v| v.value().as_bool()) == Some(true);
         if optional && !path.exists() {
-            before(&path);
             return Ok(());
         }
-        self.read(&path, depth + 1, before)
+        self.read(&path, depth + 1)
             .map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
-    fn merge(&mut self, input: &KdlNode, from: &Path, before: Before<'_>) -> io::Result<()> {
+    fn merge(&mut self, input: &KdlNode) {
         for node in children(input) {
             let section = match node.name().value() {
-                "keyboard" => {
-                    for node in children(node) {
-                        let number = || value(node)?.as_i64()?.try_into().ok();
-                        match node.name().value() {
-                            "xkb" => self.xkb = Xkb::read(node, from, before)?,
-                            "repeat-delay" => {
-                                self.repeat.delay_ms = number().unwrap_or(self.repeat.delay_ms);
-                            }
-                            "repeat-rate" => {
-                                self.repeat.per_second = number().unwrap_or(self.repeat.per_second);
-                            }
-                            _ => {}
-                        }
-                    }
-                    continue;
-                }
                 "touchpad" => &mut self.touchpad,
                 "mouse" => &mut self.mouse,
                 "trackpoint" => &mut self.trackpoint,
@@ -157,38 +104,20 @@ impl InputSettings {
             };
             *section = Section::read(node);
         }
-        Ok(())
     }
 }
 
-impl Xkb {
-    /// The names a keymap is made from.
-    pub(super) fn fields(&self) -> impl Iterator<Item = &str> {
-        [&self.rules, &self.model, &self.layout, &self.variant]
-            .into_iter()
-            .chain(&self.options)
-            .map(String::as_str)
+/// Where niri's config is unless it was started with another one.
+pub(super) fn config_path() -> PathBuf {
+    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(path) = variable("NIRI_CONFIG") {
+        return path.into();
     }
-
-    fn read(node: &KdlNode, from: &Path, before: Before<'_>) -> io::Result<Self> {
-        let mut xkb = Self::default();
-        for setting in children(node) {
-            let value = || text(setting).unwrap_or_default().to_owned();
-            match setting.name().value() {
-                "rules" => xkb.rules = value(),
-                "model" => xkb.model = value(),
-                "layout" => xkb.layout = value(),
-                "variant" => xkb.variant = value(),
-                "options" => xkb.options = Some(value()),
-                "file" => {
-                    let path = resolve(&value(), from).ok_or(io::ErrorKind::InvalidData)?;
-                    xkb.keymap = Some(read_text(&path, before)?);
-                }
-                _ => {}
-            }
-        }
-        Ok(xkb)
-    }
+    let home = || Some(PathBuf::from(variable("HOME")?).join(".config"));
+    let user = variable("XDG_CONFIG_HOME").map(PathBuf::from).or_else(home);
+    user.map(|directory| directory.join("niri/config.kdl"))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| "/etc/niri/config.kdl".into())
 }
 
 impl Section {
@@ -242,10 +171,7 @@ impl Section {
     }
 }
 
-type Before<'a> = &'a mut dyn FnMut(&Path);
-
-fn read_text(path: &Path, before: Before<'_>) -> io::Result<String> {
-    before(path);
+fn read_text(path: &Path) -> io::Result<String> {
     let kind = std::fs::metadata(path)?;
     if !kind.is_file() || kind.len() > SIZE_LIMIT {
         return Err(io::ErrorKind::InvalidData.into());
@@ -281,40 +207,7 @@ mod tests {
         for (name, text) in files {
             std::fs::write(directory.path().join(name), text).unwrap();
         }
-        InputSettings::load(&directory.path().join("config.kdl"), &mut |_| {})
-    }
-
-    #[test]
-    fn the_layout_is_read_out_of_a_real_looking_config() {
-        let config = r#"
-            // Comments, raw strings and slashdash are all in real configs.
-            spawn-at-startup "sh" "-c" r"echo \d"
-            input {
-                keyboard {
-                    xkb {
-                        layout "us,de"
-                        /-variant "dvorak"
-                        options "ctrl:swapcaps,grp:win_space_toggle"
-                    }
-                    repeat-rate 25
-                }
-            }
-            binds { Mod+T { spawn "foot"; }; }
-        "#;
-        let xkb = load(&[("config.kdl", config)]).unwrap().xkb;
-        assert_eq!(xkb.layout, "us,de");
-        assert_eq!(xkb.variant, "");
-        assert_eq!(
-            xkb.options.as_deref(),
-            Some("ctrl:swapcaps,grp:win_space_toggle")
-        );
-    }
-
-    #[test]
-    fn repeat_settings_are_read_and_kept_apart() {
-        let config = "input { keyboard { repeat-delay 300; }; }";
-        let repeat = load(&[("config.kdl", config)]).unwrap().repeat;
-        assert_eq!((repeat.delay_ms, repeat.per_second), (300, 25));
+        InputSettings::load(&directory.path().join("config.kdl"))
     }
 
     #[test]
@@ -357,27 +250,25 @@ mod tests {
 
     #[test]
     fn a_later_section_replaces_an_earlier_one_whole_across_includes() {
-        let host = r#"input { keyboard { xkb { layout "de"; }; }; }"#;
-        let own = r#"input { keyboard { xkb { layout "us"; variant "intl"; }; }; }"#;
+        let host = "input { mouse { left-handed; }; }";
+        let own = "input { mouse { natural-scroll; }; }";
         let include = "include \"host.kdl\"";
-        let layout = |config: String| {
-            let xkb = load(&[("config.kdl", &config), ("host.kdl", host)])
+        let mouse = |config: String| {
+            let mouse = load(&[("config.kdl", &config), ("host.kdl", host)])
                 .unwrap()
-                .xkb;
-            (xkb.layout, xkb.variant)
+                .mouse;
+            (mouse.left_handed, mouse.natural_scroll)
         };
-        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
-        assert_eq!(layout(format!("{include}\n{own}")), pair("us", "intl"));
-        assert_eq!(layout(format!("{own}\n{include}")), pair("de", ""));
+        assert_eq!(mouse(format!("{include}\n{own}")), (false, true));
+        assert_eq!(mouse(format!("{own}\n{include}")), (true, false));
     }
 
     #[test]
     fn a_config_niri_would_refuse_is_an_error() {
         for config in [
-            "input { keyboard {",
+            "input { mouse {",
             "include \"gone.kdl\"",
             "include \"config.kdl\"",
-            "input { keyboard { xkb { file \"gone.xkb\"; }; }; }",
         ] {
             assert!(load(&[("config.kdl", config)]).is_err(), "{config}");
         }

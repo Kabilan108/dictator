@@ -33,6 +33,14 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
 - Key events the mode does not show are dropped in memory. They are never
   logged or written to a bundle. `Event` and `Session` can hold shown text, so
   never print them with `{:?}`.
+- Keys are read with the keymap niri itself announces. While that is not known,
+  while there is more than one seat, and in a layout where the draw key types
+  something, shortcuts or the draw key are off.
+- One limit is accepted: niri can stop counting a modifier that is still held
+  down, when a program with a virtual keyboard clears it, or when the keymap
+  changes and the same key goes down on a second keyboard. A letter typed while
+  Ctrl, Alt or Super stays down then shows as a shortcut. Ordinary typing holds
+  none of them, so it cannot get out this way.
 - Locking the session or suspending pauses the recording, so nothing typed at a
   lock screen is ever read into a capture.
 - Niri only for windows and outputs.

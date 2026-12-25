@@ -8,6 +8,12 @@
 //! niri takes all keyboards for one: the first release of a key ends it, on
 //! whichever keyboard, and so it does here.
 //!
+//! One thing cannot be seen: niri can stop counting a modifier that is still
+//! held down, when a program with a virtual keyboard clears it, or when the
+//! keymap changes and the same key goes down on a second keyboard. A letter
+//! typed while Ctrl, Alt or Super stays down then shows as a shortcut. Ordinary
+//! typing holds none of them, so it cannot get out this way.
+//!
 //! Nothing here logs, and the types that hold a key have no `Debug`.
 
 use std::collections::BTreeSet;
@@ -15,15 +21,31 @@ use std::ffi::OsString;
 
 use xkbcommon::xkb::{self, Keycode};
 
-use super::keymap::{Keymap, keycode};
-use super::settings::RepeatRate;
+use super::keymap::{Keymap, is_on_keypad, keycode};
 
 const MS: u64 = 1_000_000;
 /// How long a press waits before it is shown, so that everything other
-/// keyboards did around then has arrived.
+/// keyboards did around then has arrived. It also has to cover a change of
+/// niri's keymap, which niri uses a moment before it tells of it.
 const HOLD_NS: u64 = 30 * MS;
 /// Two keyboards' events closer together than this have no certain order.
 const CLEAR_NS: u64 = 5 * MS;
+
+/// How niri repeats a held key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RepeatRate {
+    pub(super) delay_ms: u32,
+    pub(super) per_second: u32,
+}
+
+impl Default for RepeatRate {
+    fn default() -> Self {
+        Self {
+            delay_ms: 600,
+            per_second: 25,
+        }
+    }
+}
 
 /// What a press shows. No `Debug`: it can hold typed text.
 #[derive(Clone, PartialEq, Eq)]
@@ -62,11 +84,6 @@ impl Default for DrawKey {
 }
 
 impl DrawKey {
-    /// F13 to F24 are on no keyboard's typing keys, whatever the layout.
-    pub(super) fn never_types(self) -> bool {
-        (183..=194).contains(&self.0)
-    }
-
     /// `None` for names that are not a modifier, function or other key that
     /// types nothing.
     pub fn parse(name: &str) -> Option<Self> {
@@ -140,6 +157,18 @@ impl Keys {
         }
     }
 
+    /// While niri may hear a keyboard that is not read here, a modifier that
+    /// is held can end without anyone telling.
+    pub(super) fn set_unseen(&mut self, unseen: bool, at_ns: u64) {
+        let changed = match self {
+            Self::Shortcuts(keys) => std::mem::replace(&mut keys.unseen, unseen) != unseen,
+            Self::All(_) => false,
+        };
+        if changed {
+            self.lost(at_ns);
+        }
+    }
+
     /// Forgets every key, as at a pause: what is down now counts for nothing
     /// until it is pressed again.
     pub(super) fn forget(&mut self) {
@@ -153,6 +182,12 @@ impl Keys {
                 keys.forget();
                 keys.pending.clear();
             }
+        }
+    }
+
+    pub(super) fn set_repeat(&mut self, repeat: RepeatRate) {
+        if let Self::All(keys) = self {
+            keys.repeat = repeat;
         }
     }
 
@@ -217,6 +252,8 @@ pub(super) struct Shortcuts {
     pending: Vec<Pending>,
     /// When a modifier last went up or a keyboard was lost.
     disturbed_ns: Option<u64>,
+    /// niri may hear a keyboard that is not read here.
+    unseen: bool,
 }
 
 impl Shortcuts {
@@ -227,6 +264,7 @@ impl Shortcuts {
             held: Vec::new(),
             pending: Vec::new(),
             disturbed_ns: None,
+            unseen: false,
         }
     }
 
@@ -278,6 +316,9 @@ impl Shortcuts {
     }
 
     fn consider(&self, code: u16, at_ns: u64) -> Option<Pending> {
+        if is_on_keypad(code) {
+            return None;
+        }
         let named = self.keymap.named(code);
         // `<`: the kernel's microseconds are rounded down.
         let settled = self
@@ -287,7 +328,8 @@ impl Shortcuts {
             .chain(self.disturbed_ns)
             .all(|before| before + CLEAR_NS < at_ns);
         let held = self.held.iter().map(|held| held.code);
-        let mods = settled.then(|| self.keymap.mods(held, code)).flatten();
+        let certain = settled && !self.unseen;
+        let mods = certain.then(|| self.keymap.mods(held, code)).flatten();
         let label = match named {
             Some(name) => mods.unwrap_or_default().join(name),
             None => {
@@ -324,7 +366,7 @@ struct Repeating {
 }
 
 impl Typing {
-    pub(super) fn new(keymap: Keymap, repeat: RepeatRate) -> Self {
+    pub(super) fn new(keymap: Keymap) -> Self {
         let compose = compose_table(&keymap.context)
             .map(|table| xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS));
         Self {
@@ -333,10 +375,19 @@ impl Typing {
             keymap,
             layout: 0,
             compose,
-            repeat,
+            repeat: RepeatRate::default(),
             repeating: None,
             pending: Vec::new(),
         }
+    }
+
+    /// Caps Lock and Num Lock, which outlast a keymap.
+    pub(super) fn locks(&self) -> (bool, bool) {
+        let locked = |name: &str| {
+            let state = &self.state;
+            state.mod_name_is_active(name, xkb::STATE_MODS_LOCKED)
+        };
+        (locked(xkb::MOD_NAME_CAPS), locked(xkb::MOD_NAME_NUM))
     }
 
     /// Caps Lock and Num Lock as the keyboard's lights show them.
