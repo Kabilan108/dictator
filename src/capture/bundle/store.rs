@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tracing::{debug, warn};
 
 use super::canvas::decode_png;
 use super::summary::summary_markdown;
@@ -155,7 +156,7 @@ impl Bundle {
             .with_context(|| format!("{} is not a finished capture", dir.display()))?;
         let manifest: Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("{} is not valid JSON", path.display()))?;
-        let annotation =
+        let (annotation, whole) =
             parse(&manifest).with_context(|| format!("could not read {}", path.display()))?;
         let named = [&annotation.contact_sheet]
             .into_iter()
@@ -166,11 +167,32 @@ impl Bundle {
         for name in named.filter(|name| !name.is_empty()) {
             inside(&dir, name)?;
         }
-        Ok(Self {
+        let bundle = Self {
             dir,
             annotation,
             manifest,
-        })
+        };
+        // What a newer version wrote about things this one can't read stays.
+        if whole && let Err(error) = bundle.repair_summary(&bytes) {
+            debug!(err = %format!("{error:#}"), "the summary could not be brought up to date");
+        }
+        Ok(bundle)
+    }
+
+    /// Rewrites `summary.md` when it says something else than the manifest: an
+    /// update was cut short between the two, or the bundle was moved.
+    fn repair_summary(&self, manifest: &[u8]) -> Result<()> {
+        let path = self.dir.join(SUMMARY);
+        let summary = summary_markdown(&self.annotation, &self.dir);
+        if read_limited(&path, MAX_MANIFEST_BYTES).is_ok_and(|old| old == summary.as_bytes()) {
+            return Ok(());
+        }
+        // Another process may have updated both files since the manifest was
+        // read, and its summary is the right one.
+        if read_limited(&self.dir.join(MANIFEST), MAX_MANIFEST_BYTES)? == manifest {
+            write_private(&path, summary.as_bytes())?;
+        }
+        Ok(())
     }
 
     /// The path of a file the manifest names, if it is inside the bundle.
@@ -195,7 +217,8 @@ impl Bundle {
     }
 
     /// Changes the annotation and publishes it with its summary, keeping
-    /// every field this version doesn't know.
+    /// every field this version doesn't know. The manifest is what counts: a
+    /// summary that did not follow it is rebuilt when the bundle is opened.
     pub fn update(&mut self, change: impl FnOnce(&mut Annotation)) -> Result<()> {
         let before = serde_json::to_value(&self.annotation)?;
         let mut annotation = self.annotation.clone();
@@ -206,25 +229,15 @@ impl Bundle {
             .get_mut("annotation")
             .context("the manifest has no annotation")?;
         *slot = merge(slot.take(), &before, after);
-        let path = self.dir.join(SUMMARY);
-        // Everything is on disk before anything is replaced, so running out
-        // of space changes nothing.
-        let previous = fs::symlink_metadata(&path)
-            .is_ok()
-            .then(|| stage(&path, &read_limited(&path, MAX_MANIFEST_BYTES)?))
-            .transpose()?;
-        let summary = stage(&path, summary_markdown(&annotation, &self.dir).as_bytes())?;
-        let staged = stage(&self.dir.join(MANIFEST), &manifest_bytes(&manifest)?)?;
-        summary.replace()?;
-        if let Err(error) = staged.replace() {
-            let restored = match previous {
-                Some(previous) => previous.replace(),
-                None => fs::remove_file(&path).map_err(Into::into),
-            };
-            return Err(match restored {
-                Ok(()) => error,
-                Err(also) => error.context(format!("the summary was not restored: {also:#}")),
-            });
+        // Both are on disk before either is replaced, so running out of space
+        // changes nothing.
+        let summary = stage(
+            &self.dir.join(SUMMARY),
+            summary_markdown(&annotation, &self.dir).as_bytes(),
+        )?;
+        stage(&self.dir.join(MANIFEST), &manifest_bytes(&manifest)?)?.replace()?;
+        if let Err(error) = summary.replace() {
+            warn!(err = %format!("{error:#}"), "the summary does not follow the capture yet");
         }
         File::open(&self.dir)?.sync_all()?;
         self.annotation = annotation;
@@ -308,7 +321,8 @@ fn inside(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn parse(manifest: &Value) -> Result<Annotation> {
+/// The annotation, and whether all of it could be read.
+fn parse(manifest: &Value) -> Result<(Annotation, bool)> {
     let version = manifest
         .get("formatVersion")
         .and_then(Value::as_u64)
@@ -322,11 +336,11 @@ fn parse(manifest: &Value) -> Result<Annotation> {
         .and_then(Value::as_object)
         .context("it has no annotation")?
         .clone();
-    drop_unknown::<Mark>(&mut annotation, "marks");
-    drop_unknown::<Event>(&mut annotation, "events");
-    drop_unknown::<Keyframe>(&mut annotation, "keyframes");
-    drop_unknown::<WindowSnapshot>(&mut annotation, "windows");
-    drop_unknown::<CursorSample>(&mut annotation, "cursor");
+    let mut dropped = drop_unknown::<Mark>(&mut annotation, "marks")
+        + drop_unknown::<Event>(&mut annotation, "events")
+        + drop_unknown::<Keyframe>(&mut annotation, "keyframes")
+        + drop_unknown::<WindowSnapshot>(&mut annotation, "windows")
+        + drop_unknown::<CursorSample>(&mut annotation, "cursor");
     // Marks point at strokes by position, so one that can't be read is
     // emptied rather than removed.
     if let Some(Value::Array(strokes)) = annotation.get_mut("strokes") {
@@ -335,9 +349,12 @@ fn parse(manifest: &Value) -> Result<Annotation> {
                 continue;
             }
             *stroke = json!({"t0": 0, "t1": 0, "points": []});
+            dropped += 1;
         }
     }
-    serde_json::from_value(Value::Object(annotation)).context("its annotation is not valid")
+    let annotation =
+        serde_json::from_value(Value::Object(annotation)).context("its annotation is not valid")?;
+    Ok((annotation, dropped == 0))
 }
 
 fn reads<T: DeserializeOwned>(value: &Value) -> bool {
@@ -345,11 +362,14 @@ fn reads<T: DeserializeOwned>(value: &Value) -> bool {
 }
 
 /// A newer version may add kinds of marks and events; the rest of the
-/// capture is still worth reading.
-fn drop_unknown<T: DeserializeOwned>(annotation: &mut Map<String, Value>, key: &str) {
-    if let Some(Value::Array(items)) = annotation.get_mut(key) {
-        items.retain(reads::<T>);
-    }
+/// capture is still worth reading. Gives how many were dropped.
+fn drop_unknown<T: DeserializeOwned>(annotation: &mut Map<String, Value>, key: &str) -> usize {
+    let Some(Value::Array(items)) = annotation.get_mut(key) else {
+        return 0;
+    };
+    let count = items.len();
+    items.retain(reads::<T>);
+    count - items.len()
 }
 
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -530,8 +550,12 @@ mod tests {
         write_manifest(&dir, &manifest()).unwrap();
         assert_eq!(mode(&dir.join(MANIFEST)), 0o600);
         assert_eq!(library.captures().count(), 1);
-        let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
-        assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [MANIFEST], "and no temporary files");
 
         let older = library.create(5).unwrap();
         write_manifest(&older, &manifest()).unwrap();
@@ -679,6 +703,33 @@ mod tests {
         fs::remove_file(dir.join(SUMMARY)).unwrap();
         assert!(bundle.update(|a| a.title = "New".into()).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no new summary");
+    }
+
+    #[test]
+    fn opening_repairs_a_summary_an_interrupted_update_left_behind() {
+        let (_root, library, dir) = on_disk(&manifest());
+        fs::write(dir.join(SUMMARY), b"by a newer version").unwrap();
+        let mut bundle = library.latest().unwrap();
+        assert_eq!(
+            fs::read(dir.join(SUMMARY)).unwrap(),
+            b"by a newer version",
+            "which knows marks this one can't read"
+        );
+        let annotation = &mut bundle.manifest["annotation"];
+        for key in ["strokes", "marks", "events"] {
+            annotation[key] = json!([]);
+        }
+        write_manifest(&dir, &bundle.manifest).unwrap();
+        let mut bundle = library.latest().unwrap();
+        bundle.update(|a| a.title = "Before".into()).unwrap();
+        let before = fs::read(dir.join(SUMMARY)).unwrap();
+        bundle.update(|a| a.title = "After".into()).unwrap();
+        // As if the machine died between replacing the two files.
+        fs::write(dir.join(SUMMARY), before).unwrap();
+        library.latest().unwrap();
+        let summary = fs::read_to_string(dir.join(SUMMARY)).unwrap();
+        assert!(summary.contains("“After”"), "{summary}");
+        assert_eq!(mode(&dir.join(SUMMARY)), 0o600);
     }
 
     #[test]
