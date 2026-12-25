@@ -74,3 +74,9 @@ required-features = ["gui"]
 name = "dictator-capture"
 path = "src/bin/dictator-capture.rs"
 required-features = ["gui", "capture"]
+
+# The picker alone: `--snap out.png --scene <name>` draws a still.
+[[example]]
+name = "capture-picker"
+path = "src/gui/capture/picker/example.rs"
+required-features = ["gui", "capture"]
