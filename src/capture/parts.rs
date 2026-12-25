@@ -208,18 +208,22 @@ impl Recording for ScreenRecording {
     }
 
     fn stop(self: Box<Self>, at_ns: u64) -> Result<Movie, String> {
-        if let Err(error) = self.recorder.pause(at_ns) {
-            tracing::warn!("the recorder did not stop on time: {error:#}");
-        }
-        let stopped = self.recorder.stop();
+        let Self {
+            recorder,
+            movie,
+            narration,
+            warnings,
+            watcher,
+            ..
+        } = *self;
+        let stopped = recorder.stop(at_ns);
         // It ends with the recorder. Until then the last warnings may be on
         // their way.
-        if self.watcher.join().is_err() {
+        if watcher.join().is_err() {
             tracing::warn!("the recorder's warnings could not be read");
         }
-        let warnings = |ended_early: Option<&String>| {
-            let mut all = self
-                .warnings
+        let all_warnings = |ended_early: Option<&String>| {
+            let mut all = warnings
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
@@ -232,9 +236,9 @@ impl Recording for ScreenRecording {
                 // What was written before it failed is often still a movie.
                 let why = sentence(error);
                 let saved =
-                    recovered(&self.movie, self.narration.as_deref()).map_err(|_| why.clone())?;
+                    recovered(&movie, narration.as_deref()).map_err(|_| why.clone())?;
                 return Ok(Movie {
-                    warnings: warnings(Some(&why)),
+                    warnings: all_warnings(Some(&why)),
                     ..saved
                 });
             }
@@ -252,7 +256,7 @@ impl Recording for ScreenRecording {
             duration_ms: done.duration_ms,
             narrated: done.narration.is_some(),
             unfinished: recorder::probe(&done.movie).is_ok_and(|info| info.unfinished),
-            warnings: warnings(done.ended_early.as_ref()),
+            warnings: all_warnings(done.ended_early.as_ref()),
         })
     }
 

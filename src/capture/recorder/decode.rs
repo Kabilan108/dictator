@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use ffmpeg_sys_next as ff;
 
 use super::ffi::{
-    Codec, EAGAIN, Frame, MS_TIME_BASE, Options, Packet, Scaler, c_path, check, quiet_log, rescale,
+    Codec, EAGAIN, Frame, MS_TIME_BASE, NS_TIME_BASE, Options, Packet, Scaler, c_path, check,
+    quiet_log, rescale,
 };
 use super::recover::scan;
 use crate::capture::model;
@@ -311,6 +312,20 @@ impl Input {
             }
         }
         Ok(ends.into_iter().map(|end| end.max(0) as u64).collect())
+    }
+
+    /// Whether a packet has nothing from after `until_ns`, once a picture is
+    /// shown no longer than to there.
+    pub fn trim(&self, packet: &mut Packet, until_ns: u64) -> bool {
+        let stream = packet.stream();
+        let until = rescale(until_ns as i64, NS_TIME_BASE, self.time_base(stream));
+        if stream == self.video {
+            packet.set_duration(packet.duration().min(until - packet.pts()));
+            return packet.pts() < until;
+        }
+        // The codec spreads each stretch of sound over two packets, so one
+        // tells of as much sound again after its own.
+        packet.pts() + 2 * packet.duration() <= until
     }
 
     /// When a packet of this input ends, in milliseconds.

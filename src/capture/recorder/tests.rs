@@ -9,10 +9,10 @@ use tokio_util::sync::CancellationToken;
 use super::audio::{Chunk, Heard, Source};
 use super::disk::SmallDisk;
 use super::engine::{Engine, Inbox, Input, MOST_QUEUED, Parts, SharedClock, inbox};
-use super::ffi::Frame;
+use super::ffi::{Frame, Packet};
 use super::movie::{AudioFormat, Movie, SAMPLE_RATE};
 use super::narration::Narration;
-use super::recover::{recover_on_a_full_disk, scan};
+use super::recover::{cut_without_room, recover_on_a_full_disk, scan};
 use super::screen::{Control, Crop, Picture};
 use super::video::{Encoder, VideoFormat};
 use super::*;
@@ -471,6 +471,7 @@ fn picture(colour: [u8; 3], at_ns: u64) -> Input {
     Input::Picture(Picture {
         frame: solid(colour),
         at_ns,
+        taken_ns: at_ns,
     })
 }
 
@@ -652,6 +653,7 @@ fn recorded(start: u64, tenths: u64) -> Vec<Input> {
             let shown = Input::Picture(Picture {
                 frame: noise(tenth as u32),
                 at_ns: at,
+                taken_ns: at,
             });
             std::iter::once(shown).chain((1..=10).map(move |n| sound(at + n * 10 * MS)))
         })
@@ -754,7 +756,7 @@ fn what_the_caller_never_allowed_is_not_kept() {
         driven.events.recv().unwrap();
         let recorder = driven.into_recorder();
         if stop {
-            let err = recorder.stop().unwrap_err();
+            let err = recorder.stop(monotonic_ns()).unwrap_err();
             assert!(err.to_string().contains("nothing was recorded"), "{err}");
         } else {
             drop(recorder);
@@ -780,4 +782,101 @@ fn a_source_that_never_starts_does_not_keep_the_rest_off_the_disk() {
     assert!(info.duration_ms >= 800, "{info:?}");
     driven.inputs.send(Input::Cancel);
     driven.engine.join().unwrap().unwrap();
+}
+
+/// Sound of this strength, a second of it ending at `at_ns`.
+fn loud(at_ns: u64, strength: f32) -> Vec<Input> {
+    (1..=100)
+        .map(|n| {
+            Input::Heard(
+                Source::Microphone,
+                Heard::Chunk(Chunk {
+                    samples: vec![strength; SAMPLE_RATE as usize / 100],
+                    arrived_ns: at_ns - (100 - n) * 10 * MS,
+                    stream: 1,
+                }),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_stop_in_the_past_takes_back_what_was_already_written() {
+    let directory = tempfile::tempdir().unwrap();
+    let start = monotonic_ns() - 5_000 * MS;
+    let mut queued = Vec::new();
+    for second in 0..4 {
+        // The user asks for the stop at 2 s; blue and loud come after it.
+        let (colour, strength) = if second < 2 { (RED, 0.1) } else { (BLUE, 0.8) };
+        for tenth in 0..10 {
+            let at = start + second * 1_000 * MS + tenth * 100 * MS;
+            queued.push(picture(colour, at));
+        }
+        queued.extend(loud(start + (second + 1) * 1_000 * MS, strength));
+    }
+    let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
+    // Everything is encoded and in the file by the time the stop comes.
+    std::thread::sleep(Duration::from_millis(1_500));
+    let before = probe(&directory.path().join("driven.mp4")).unwrap();
+    assert!(before.duration_ms > 3_500, "{before:?}");
+    let done = driven.stop(start + 2_000 * MS).unwrap().unwrap();
+
+    let info = probe(&done.movie).unwrap();
+    assert_eq!((done.duration_ms, info.duration_ms), (2_000, 2_000));
+    assert!(!info.unfinished);
+    let sound = info.audio[0].duration_ms;
+    assert!((1_935..=2_000).contains(&sound), "{sound} ms of sound");
+    for frame in frames_every(&done.movie, 50, 0).unwrap() {
+        assert_colour(&frame, RED);
+    }
+    // Nor is it in parts of the file that no reader shows.
+    let mut input = super::decode::Input::open(&done.movie).unwrap();
+    let mut packet = Packet::new().unwrap();
+    let mut told = 0;
+    while input.read(&mut packet).unwrap() {
+        // SAFETY: the packet was just read.
+        told += unsafe { (*packet.as_ptr()).size } as u64;
+    }
+    let untold = done.size_bytes - told;
+    assert!(untold < 6_000, "{untold} bytes besides pictures and sound");
+
+    let wav = std::fs::read(done.narration.unwrap()).unwrap();
+    assert_eq!(wav.len(), 44 + 2 * 16_000 * 2);
+    let loudest = wav[44..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|sample| i16::from_le_bytes(*sample))
+        .max();
+    // The filter leans on half a millisecond from after the stop.
+    assert!(
+        wav[44..44 + 2 * 31_980]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|sample| i16::from_le_bytes(*sample) < 4_000),
+        "{loudest:?}"
+    );
+}
+
+#[test]
+fn a_cut_without_room_keeps_whole_fragments_from_before_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cut.mp4");
+    let file = File::create(&path).unwrap();
+    let mut movie = Movie::create(file, format(), &[Encoder::X264], None, &[]).unwrap();
+    for tenth in 0..40 {
+        let colour = if tenth < 20 { RED } else { BLUE };
+        movie.show(&solid(colour), tenth * 100 * MS).unwrap();
+    }
+    let marks = movie.finish_in_fragments();
+    let info = cut_without_room(&path, &marks, 2_000 * MS).unwrap();
+    assert!(
+        info.unfinished && (1_500..=2_000).contains(&info.duration_ms),
+        "{info:?}"
+    );
+    assert_whole(&path);
+    for frame in frames_every(&path, 100, 0).unwrap() {
+        assert_colour(&frame, RED);
+    }
 }

@@ -9,7 +9,7 @@ use ffmpeg_sys_next as ff;
 use tracing::warn;
 
 use super::decode::{Input, MovieInfo, probe};
-use super::ffi::{Options, Output, Packet, is_out_of_space};
+use super::ffi::{Mark, Options, Output, Packet, is_out_of_space};
 
 /// How much shorter a copied track may look, by rounding and the encoder's
 /// lead-in. More means the copy went wrong.
@@ -47,7 +47,7 @@ fn recover_with(movie: &Path, finish: impl Fn(&Path) -> Result<()>) -> Result<Mo
 
 fn replace_by_copy(movie: &Path) -> Result<()> {
     let copy = Copy::beside(movie)?;
-    let read = remux(movie, &copy.0)?;
+    let read = remux(movie, &copy.0, None)?;
     let written = Input::open(&copy.0)
         .and_then(|mut copy| copy.stream_ends())
         .context("check the recovered movie")?;
@@ -67,6 +67,45 @@ fn replace_by_copy(movie: &Path) -> Result<()> {
         File::open(directory)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Removes everything from after `end_ns` from a movie in fragments, which end
+/// at `marks`, and finishes it. Pictures are exact. A sound packet that reaches
+/// past the end goes as a whole, so sound can end up to 43 ms early. This costs
+/// one copy of the movie; without room for that, or if it fails, the movie is
+/// cut to its last fragment from before the end instead, and left unfinished.
+pub(super) fn cut(movie: &Path, marks: &[Mark], end_ns: u64) -> Result<MovieInfo> {
+    cut_with(movie, marks, end_ns, |movie| {
+        let copy = Copy::beside(movie)?;
+        remux(movie, &copy.0, Some(end_ns))?;
+        std::fs::rename(&copy.0, movie)?;
+        Ok(())
+    })
+}
+
+fn cut_with(
+    movie: &Path,
+    marks: &[Mark],
+    end_ns: u64,
+    finish: impl FnOnce(&Path) -> Result<()>,
+) -> Result<MovieInfo> {
+    let file = File::options().write(true).open(movie)?;
+    let length = file.metadata()?.len();
+    // First, so that a kill from here on leaves next to nothing of it.
+    if let Some(needed) = marks.iter().find(|mark| mark.all_ns >= end_ns)
+        && needed.length < length
+    {
+        file.set_len(needed.length)?;
+    }
+    if let Err(err) = finish(movie) {
+        warn!(err = format!("{err:#}"), "a movie ends a little early");
+        let whole = marks
+            .iter()
+            .rev()
+            .find(|mark| mark.none_after_ns <= end_ns && mark.length <= length);
+        file.set_len(whole.map_or(0, |mark| mark.length))?;
+    }
+    probe(movie)
 }
 
 /// What a movie file's outermost boxes tell.
@@ -113,8 +152,9 @@ pub(super) fn scan(movie: &Path) -> std::io::Result<Boxes> {
 }
 
 /// Copies every complete packet, and returns when each track's last one ends.
-/// The file's own idea of its length counts what was never written.
-fn remux(from: &Path, to: &Path) -> Result<Vec<u64>> {
+/// The file's own idea of its length counts what was never written. With
+/// `until_ns`, nothing from after that is copied.
+fn remux(from: &Path, to: &Path, until_ns: Option<u64>) -> Result<Vec<u64>> {
     let mut input = Input::open(from)?;
     let mut output = Output::create(super::create_private(to)?, "mp4")?;
     for index in 0..input.stream_count() {
@@ -127,7 +167,7 @@ fn remux(from: &Path, to: &Path) -> Result<Vec<u64>> {
     while input.read(&mut packet)? {
         // SAFETY: the packet was just read.
         let torn = unsafe { (*packet.as_ptr()).flags & ff::AV_PKT_FLAG_CORRUPT != 0 };
-        if !torn {
+        if !torn && until_ns.is_none_or(|until| input.trim(&mut packet, until)) {
             let end = &mut ends[packet.stream()];
             *end = input.end_of(&packet).max(*end);
             let packet = std::mem::replace(&mut packet, Packet::new()?);
@@ -165,5 +205,12 @@ impl Drop for Copy {
 pub(super) fn recover_on_a_full_disk(movie: &Path) -> Result<MovieInfo> {
     recover_with(movie, |_| {
         Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context("write the movie")
+    })
+}
+
+#[cfg(test)]
+pub(super) fn cut_without_room(movie: &Path, marks: &[Mark], end_ns: u64) -> Result<MovieInfo> {
+    cut_with(movie, marks, end_ns, |_| {
+        Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into())
     })
 }

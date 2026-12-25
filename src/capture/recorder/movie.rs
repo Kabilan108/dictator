@@ -8,7 +8,8 @@ use ffmpeg_sys_next as ff;
 use super::cuda::Cuda;
 use super::disk::Storage;
 use super::ffi::{
-    Codec, Frame, NS_TIME_BASE, Options, Output, Packet, VIDEO_TIME_BASE, check, quiet_log, rescale,
+    Codec, Frame, Mark, NS_TIME_BASE, Options, Output, Packet, VIDEO_TIME_BASE, check, quiet_log,
+    rescale,
 };
 use super::gpu::GpuPicture;
 use super::video::{Encoder, VideoEncoder, VideoFormat};
@@ -143,15 +144,40 @@ impl Movie {
         Ok(())
     }
 
+    /// When the newest picture is shown.
+    pub fn newest_ns(&self) -> u64 {
+        let pts = self.last_pts.unwrap_or(0);
+        rescale(pts, VIDEO_TIME_BASE, NS_TIME_BASE) as u64
+    }
+
     /// Ends the movie at `end_ns` of capture time.
     pub fn finish(&mut self, end_ns: u64) -> Result<()> {
+        self.write_the_rest(end_ns)?;
+        self.output.finish()
+    }
+
+    /// Writes everything there is but leaves the file in fragments, and tells
+    /// where they are.
+    pub fn finish_in_fragments(mut self) -> Vec<Mark> {
+        let end_ns = self.newest_ns() + 1_000_000;
+        let written = self
+            .write_the_rest(end_ns)
+            .and_then(|()| self.output.end_fragment());
+        if let Err(err) = written {
+            // Then the file ends with an earlier fragment.
+            tracing::warn!(err = %err, "the end of a movie was not written");
+        }
+        self.output.marks().to_vec()
+    }
+
+    fn write_the_rest(&mut self, end_ns: u64) -> Result<()> {
         self.video.finish()?;
         self.drain_video()?;
         self.release_held(end_ns)?;
         for track in &mut self.audio {
             track.finish(&mut self.output)?;
         }
-        self.output.finish()
+        Ok(())
     }
 }
 

@@ -1,7 +1,7 @@
 //! Puts pictures and sound on capture time and into the movie.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -14,7 +14,7 @@ use super::audio::{Aligned, Heard, Listener, SETTLE_NS, Source, ns_to_samples};
 use super::ffi::Frame;
 use super::movie::{Movie, SAMPLE_RATE};
 use super::narration::Narration;
-use super::recover::recover;
+use super::recover;
 use super::screen::{Control, Picture};
 use super::{AudioRole, AudioTrack, Event, Recording};
 use crate::capture::clock::{CaptureClock, monotonic_ns};
@@ -35,6 +35,8 @@ const AUDIO_LAG_NS: u64 = 3_000_000_000;
 const LOST_AUDIO_LAG_NS: u64 = SETTLE_NS;
 /// When the last sound from before a pause is in place.
 const PAUSE_SETTLED_NS: u64 = SETTLE_NS + 100_000_000;
+/// The longest a refresh takes.
+const REFRESH_NS: u64 = 20_000_000;
 /// How long starting waits for audio, so that the first words are not lost.
 const AUDIO_START_TIMEOUT_NS: u64 = 1_500_000_000;
 /// How long stopping waits for the sound up to the stop.
@@ -63,22 +65,33 @@ pub(super) enum Input {
 pub(super) struct Inbox {
     inputs: Sender<Input>,
     queued: Arc<AtomicUsize>,
+    /// Nothing from after this moment is recorded any more. Known before the
+    /// stop itself gets through what is queued.
+    stop_ns: Arc<AtomicU64>,
 }
 
 /// The engine's end of an [`Inbox`].
 pub(super) struct Outbox {
     inputs: Receiver<Input>,
     queued: Arc<AtomicUsize>,
+    stop_ns: Arc<AtomicU64>,
 }
 
 pub(super) fn inbox() -> (Inbox, Outbox) {
     let (sender, inputs) = channel();
     let queued = Arc::new(AtomicUsize::new(0));
+    let stop_ns = Arc::new(AtomicU64::new(u64::MAX));
     let inbox = Inbox {
         inputs: sender,
         queued: Arc::clone(&queued),
+        stop_ns: Arc::clone(&stop_ns),
     };
-    (inbox, Outbox { inputs, queued })
+    let outbox = Outbox {
+        inputs,
+        queued,
+        stop_ns,
+    };
+    (inbox, outbox)
 }
 
 impl Inbox {
@@ -94,12 +107,19 @@ impl Inbox {
                 return;
             }
         }
+        if let Input::Stop { at_ns } = &input {
+            self.stop_ns.fetch_min(*at_ns, Ordering::Relaxed);
+        }
         // The engine only goes away once it was told to.
         let _ = self.inputs.send(input);
     }
 }
 
 impl Outbox {
+    fn stop_ns(&self) -> u64 {
+        self.stop_ns.load(Ordering::Relaxed)
+    }
+
     fn count(&self, input: Input) -> Input {
         if let Input::Heard(_, Heard::Chunk(chunk)) = &input {
             self.queued
@@ -163,6 +183,8 @@ pub(super) struct Engine {
     was_paused: bool,
     /// Kept to repeat, and when it was last shown.
     shown: Option<(Frame, u64)>,
+    /// When the last picture was on screen, and when it was captured.
+    newest: Option<(u64, u64)>,
     /// How much sound the movie has, in samples of capture time.
     heard: u64,
     ended_early: Option<String>,
@@ -222,6 +244,7 @@ impl Engine {
             pausing_ns: None,
             was_paused: false,
             shown: None,
+            newest: None,
             heard: 0,
             ended_early: None,
         }
@@ -261,9 +284,75 @@ impl Engine {
                     let why = why.unwrap_or_else(|| "there was no picture to keep".to_owned());
                     bail!("nothing was recorded: {why}");
                 }
-                self.finish(at_ns).map(Some)
+                if self.is_past(at_ns) {
+                    self.cut(at_ns).map(Some)
+                } else {
+                    self.finish(at_ns).map(Some)
+                }
             }
         }
+    }
+
+    /// The movie already has something from after `at_ns`.
+    fn is_past(&self, at_ns: u64) -> bool {
+        let Some(clock) = self.clock() else {
+            return false;
+        };
+        let end_ns = elapsed_ns(&clock, at_ns);
+        // A picture can be stamped a refresh ahead of when it was captured,
+        // which makes it no newer.
+        self.newest
+            .is_some_and(|(shown, taken)| shown >= at_ns && taken > at_ns)
+            || self.movie.newest_ns() > end_ns + REFRESH_NS
+            || self.heard > ns_to_samples(end_ns)
+    }
+
+    /// Ends a recording at a time it has already gone past.
+    fn cut(mut self, at_ns: u64) -> Result<Recording> {
+        let clock = self.clock().context("the recording never started")?;
+        let end_ns = elapsed_ns(&clock, at_ns);
+        if end_ns < 1_000_000 {
+            self.delete();
+            bail!("nothing was recorded: it ended before it began");
+        }
+        for track in &mut self.tracks {
+            track.aligned.settle_all(&clock);
+            track.aligned.pad_to(ns_to_samples(end_ns));
+        }
+        let mut written = self.write_audio(ns_to_samples(end_ns));
+        if let Some(narration) = &mut self.narration {
+            written = written.and(narration.finish_at(end_ns));
+        }
+        if let Err(err) = written {
+            warn!(err = %err, "some sound was not written");
+            self.ended_early.get_or_insert(format!("{err:#}"));
+        }
+        let Self {
+            movie,
+            narration,
+            shown,
+            ..
+        } = self;
+        let (pictures, encoder) = (movie.pictures, movie.encoder());
+        // The pictures' memory goes after the encoder that used it.
+        let marks = movie.finish_in_fragments();
+        drop((narration, shown));
+        let info = recover::cut(&self.movie_path, &marks, end_ns)?;
+        info!(duration_ms = info.duration_ms, "recording cut to its stop");
+        Ok(Recording {
+            size_bytes: std::fs::metadata(&self.movie_path)?.len(),
+            movie: self.movie_path,
+            narration: self.narration_path,
+            duration_ms: info.duration_ms,
+            width: info.width,
+            height: info.height,
+            encoder,
+            audio_tracks: self.layout,
+            pictures,
+            dropped: self.control.dropped.load(Ordering::Relaxed),
+            clock,
+            ended_early: self.ended_early,
+        })
     }
 
     /// Makes the most of a movie that could not be written to its end. The
@@ -281,7 +370,7 @@ impl Engine {
         // after the encoder that used it.
         drop((movie, narration, shown, tracks));
         let reason = self.ended_early.unwrap_or_else(|| format!("{err:#}"));
-        let info = match recover(&self.movie_path) {
+        let info = match recover::recover(&self.movie_path) {
             Ok(info) => info,
             Err(unusable) => {
                 return Err(err.context(format!(
@@ -390,7 +479,7 @@ impl Engine {
                 match input {
                     Ok(Input::Stop { at_ns }) => {
                         return Ok(End::Stop {
-                            at_ns: last_ns.unwrap_or(at_ns),
+                            at_ns: last_ns.unwrap_or(u64::MAX).min(at_ns),
                         });
                     }
                     Ok(Input::Cancel) => return Ok(End::Cancel),
@@ -418,7 +507,7 @@ impl Engine {
             if last_ns.is_none() {
                 // A repeat is stamped with the present, so one made while
                 // pictures wait would jump ahead of them.
-                if caught_up {
+                if caught_up && self.inputs.stop_ns() == u64::MAX {
                     self.repeat()?;
                 }
                 self.tick()?;
@@ -454,6 +543,9 @@ impl Engine {
                 }
             }
         };
+        if picture.at_ns >= self.inputs.stop_ns() {
+            return Ok(());
+        }
         if let Some(held) = &mut self.held {
             held.push(picture);
             return Ok(());
@@ -466,6 +558,7 @@ impl Engine {
         let at = if self.movie.pictures == 0 { 0 } else { at };
         self.movie.show(&picture.frame, at)?;
         self.shown = Some((picture.frame, at));
+        self.newest = Some((picture.at_ns, picture.taken_ns));
         Ok(())
     }
 
@@ -535,6 +628,11 @@ impl Engine {
             track.aligned.pad_to(ns_to_samples(overdue));
         }
         let ready = self.tracks.iter().map(|track| track.aligned.end()).min();
+        let stop_ns = self.inputs.stop_ns();
+        if stop_ns < u64::MAX {
+            let end = ns_to_samples(elapsed_ns(&clock, stop_ns));
+            return self.write_audio(ready.unwrap_or(0).min(end));
+        }
         self.write_audio(ready.unwrap_or(0))?;
         self.flush_before_pause(&clock)
     }

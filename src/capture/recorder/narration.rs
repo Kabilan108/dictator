@@ -71,6 +71,20 @@ impl Narration {
     }
 }
 
+impl Narration {
+    /// Ends the file `end_ns` into the recording, dropping what is after that.
+    pub fn finish_at(&mut self, end_ns: u64) -> Result<()> {
+        self.push(&[0.0; TAPS / 2])?;
+        let samples = u128::from(end_ns) * u128::from(RATE) / 1_000_000_000;
+        self.written = self.written.min(u32::try_from(samples * 2)?);
+        let length = HEADER as u64 + u64::from(self.written);
+        self.file.write_at(0, &header(self.written))?;
+        self.file.cut(length);
+        self.file.mark(length);
+        self.file.finish().context("write the narration")
+    }
+}
+
 /// A windowed sinc that keeps speech and removes what 16 kHz cannot hold.
 fn low_pass() -> [f32; TAPS] {
     let cutoff = 7_200.0 / f64::from(SAMPLE_RATE);
