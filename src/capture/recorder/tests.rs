@@ -397,6 +397,50 @@ struct Driven {
     events: Receiver<Event>,
 }
 
+/// An engine for an x264 movie and a narration, on disks with room for so many
+/// bytes.
+pub(super) fn build_engine(
+    directory: &Path,
+    format: VideoFormat,
+    (movie_room, narration_room): (u64, u64),
+    sources: &[Source],
+    hold: bool,
+) -> (Engine, Inbox, SharedClock, Receiver<Event>) {
+    let movie_path = directory.join("movie.mp4");
+    let layout = audio_layout(sources);
+    let formats: Vec<_> = layout.iter().map(AudioTrack::format).collect();
+    let disk = |path: &Path, room| SmallDisk {
+        file: File::create(path).unwrap(),
+        room,
+    };
+    let file = disk(&movie_path, movie_room);
+    let movie = Movie::create(file, format, &[Encoder::X264], None, &formats).unwrap();
+    let narration = sources.contains(&Source::Microphone).then(|| {
+        let path = directory.join("audio.wav");
+        let narration = Narration::on(disk(&path, narration_room)).unwrap();
+        (narration, path)
+    });
+    let (inputs, engine_inputs) = inbox();
+    let (sender, events) = channel();
+    let clock = SharedClock::default();
+    let engine = Engine::new(Parts {
+        movie,
+        movie_path,
+        narration,
+        size: (format.width, format.height),
+        layout,
+        sources: sources.to_vec(),
+        clock: clock.clone(),
+        control: Control::new().unwrap(),
+        listeners: Vec::new(),
+        screen: std::thread::spawn(|| {}),
+        events: sender,
+        inputs: engine_inputs,
+        hold,
+    });
+    (engine, inputs, clock, events)
+}
+
 impl Driven {
     fn new(directory: &Path, sources: &[Source], hold: bool, queued: Vec<Input>) -> Self {
         Self::on_disks(directory, (u64::MAX, u64::MAX), sources, hold, queued)
@@ -406,48 +450,18 @@ impl Driven {
     /// disks of the movie and the narration take only so many bytes.
     fn on_disks(
         directory: &Path,
-        (movie_room, narration_room): (u64, u64),
+        rooms: (u64, u64),
         sources: &[Source],
         hold: bool,
         queued: Vec<Input>,
     ) -> Self {
-        let movie_path = directory.join("driven.mp4");
-        let layout = audio_layout(sources);
-        let formats: Vec<_> = layout.iter().map(AudioTrack::format).collect();
-        let file = File::create(&movie_path).unwrap();
-        let room = movie_room;
-        let file = SmallDisk { file, room };
-        let movie = Movie::create(file, format(), &[Encoder::X264], None, &formats).unwrap();
-        let narration = sources.contains(&Source::Microphone).then(|| {
-            let path = directory.join("driven.wav");
-            let file = File::create(&path).unwrap();
-            let room = narration_room;
-            (Narration::on(SmallDisk { file, room }).unwrap(), path)
-        });
-        let (inputs, engine_inputs) = inbox();
-        let (sender, events) = channel();
-        let clock = SharedClock::default();
+        let (engine, inputs, clock, events) =
+            build_engine(directory, format(), rooms, sources, hold);
         for input in queued {
             inputs.send(input);
         }
-        let control = Control::new().unwrap();
-        let engine = Engine::new(Parts {
-            movie,
-            movie_path,
-            narration,
-            size: (WIDTH, HEIGHT),
-            layout,
-            sources: sources.to_vec(),
-            clock: clock.clone(),
-            control: Arc::clone(&control),
-            listeners: Vec::new(),
-            screen: std::thread::spawn(|| {}),
-            events: sender,
-            inputs: engine_inputs,
-            hold,
-        });
         Self {
-            control,
+            control: Arc::clone(&engine.control),
             inputs,
             clock,
             engine: std::thread::spawn(move || engine.run()),
@@ -728,17 +742,25 @@ fn what_the_caller_never_allowed_is_not_kept() {
 
 #[test]
 fn a_source_that_never_starts_does_not_keep_the_rest_off_the_disk() {
-    let directory = tempfile::tempdir_in("/dev/shm").unwrap();
-    let start = monotonic_ns();
-    let sources = [Source::Desktop, Source::Microphone];
-    let driven = Driven::new(directory.path(), &sources, false, vec![picture(RED, start)]);
-    std::thread::sleep(Duration::from_millis(1_500));
-    let path = directory.path().join("left.mp4");
-    std::fs::copy(directory.path().join("driven.mp4"), &path).unwrap();
-    let info = recover(&path).unwrap();
-    assert!(info.duration_ms >= 800, "{info:?}");
-    driven.inputs.send(Input::Cancel);
-    driven.engine.join().unwrap().unwrap();
+    // The engine also gets no time to run for a while.
+    for stall in [None, Some(400..1_300)] {
+        let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+        let sources = [Source::Desktop, Source::Microphone];
+        let (mut engine, _clock) = simulated(directory.path(), &sources);
+        engine.take(picture(RED, START)).unwrap();
+        for ms in (0..=1_500).step_by(50) {
+            if stall.as_ref().is_none_or(|stall| !stall.contains(&ms)) {
+                let now = START + ms * MS;
+                engine.advance(now, now, true).unwrap();
+            }
+        }
+        let movie = directory.path().join("movie.mp4");
+        await_quiet(&movie);
+        let left = directory.path().join("left.mp4");
+        std::fs::copy(&movie, &left).unwrap();
+        let info = recover(&left).unwrap();
+        assert!(info.duration_ms >= 800, "stall {stall:?}: {info:?}");
+    }
 }
 
 /// Sound of this strength, a second of it ending at `at_ns`.
@@ -773,9 +795,12 @@ fn a_stop_in_the_past_takes_back_what_was_already_written() {
     }
     let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
     // Everything is encoded and in the file by the time the stop comes.
-    std::thread::sleep(Duration::from_millis(1_500));
-    let before = probe(&directory.path().join("driven.mp4")).unwrap();
-    assert!(before.duration_ms > 3_500, "{before:?}");
+    let movie = directory.path().join("movie.mp4");
+    let waiting = std::time::Instant::now();
+    while probe(&movie).map_or(0, |info| info.duration_ms) <= 3_500 {
+        assert!(waiting.elapsed() < Duration::from_secs(30), "still missing");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let done = driven.stop(start + 2_000 * MS).unwrap().unwrap();
 
     let info = probe(&done.movie).unwrap();
@@ -838,13 +863,23 @@ fn a_cut_without_room_keeps_whole_fragments_from_before_it() {
     }
 }
 
-/// A steadily moving screen, sent as it happens for `lasts`.
-fn move_for(driven: &Driven, colour: [u8; 3], lasts: Duration) {
-    let until = std::time::Instant::now() + lasts;
-    while std::time::Instant::now() < until {
-        driven.inputs.send(picture(colour, monotonic_ns()));
-        std::thread::sleep(Duration::from_millis(10));
-        driven.inputs.send(sound(monotonic_ns()));
+/// When recordings on simulated time start.
+const START: u64 = 1_000_000 * MS;
+
+/// An engine on simulated time.
+fn simulated(directory: &Path, sources: &[Source]) -> (Engine, SharedClock) {
+    let rooms = (u64::MAX, u64::MAX);
+    let (engine, _, clock, _) = build_engine(directory, format(), rooms, sources, false);
+    (engine, clock)
+}
+
+/// A steadily moving screen, `during` these milliseconds.
+fn move_for(engine: &mut Engine, colour: [u8; 3], during: std::ops::Range<u64>) {
+    for ms in during.step_by(10) {
+        let now = START + ms * MS;
+        engine.take(picture(colour, now)).unwrap();
+        engine.take(sound(now)).unwrap();
+        engine.advance(now, now, true).unwrap();
     }
 }
 
@@ -852,22 +887,19 @@ fn move_for(driven: &Driven, colour: [u8; 3], lasts: Duration) {
 fn a_stop_that_comes_a_little_late_needs_no_copy() {
     use std::os::unix::fs::MetadataExt as _;
     let directory = tempfile::tempdir_in("/dev/shm").unwrap();
-    let file = directory.path().join("driven.mp4");
-    let sources = [Source::Microphone];
-    let queued = vec![picture(RED, monotonic_ns())];
-    let driven = Driven::new(directory.path(), &sources, false, queued);
-    move_for(&driven, RED, Duration::from_millis(900));
-    let asked = monotonic_ns();
-    move_for(&driven, BLUE, Duration::from_millis(100));
+    let file = directory.path().join("movie.mp4");
+    let (mut engine, _clock) = simulated(directory.path(), &[Source::Microphone]);
+    move_for(&mut engine, RED, 0..900);
+    move_for(&mut engine, BLUE, 900..1_000);
     let before = file.metadata().unwrap().ino();
-    let done = driven.stop(asked).unwrap().unwrap();
+    let done = engine.end(START + 900 * MS, None).unwrap();
     assert_eq!(
         file.metadata().unwrap().ino(),
         before,
         "the movie was copied"
     );
-    assert!(probe(&file).unwrap().duration_ms.abs_diff(done.duration_ms) <= 1);
-    assert_eq!(done.clock.elapsed_ms(asked), done.duration_ms);
+    assert_eq!(done.duration_ms, 900);
+    assert!(probe(&file).unwrap().duration_ms.abs_diff(900) <= 1);
     for frame in frames_every(&file, 20, 0).unwrap() {
         assert_colour(&frame, RED);
     }
@@ -876,30 +908,17 @@ fn a_stop_that_comes_a_little_late_needs_no_copy() {
 #[test]
 fn a_pause_that_comes_a_little_late_leaves_no_trace_of_it() {
     let directory = tempfile::tempdir_in("/dev/shm").unwrap();
-    let sources = [Source::Microphone];
-    let queued = vec![picture(RED, monotonic_ns())];
-    let driven = Driven::new(directory.path(), &sources, false, queued);
-    move_for(&driven, RED, Duration::from_millis(500));
-    let asked = monotonic_ns();
-    move_for(&driven, BLUE, Duration::from_millis(100));
-    driven.clock.pause(asked).unwrap();
-    move_for(&driven, BLUE, Duration::from_millis(150));
-    let resumed = monotonic_ns();
-    driven.clock.resume(resumed).unwrap();
-    move_for(&driven, WHITE, Duration::from_millis(400));
-    let done = driven.stop(monotonic_ns()).unwrap().unwrap();
-    let paused_at = done.clock.at_ms(asked - 1).unwrap();
-    let frames = frames_every(&done.movie, 10, 0).unwrap();
-    for frame in &frames {
-        // The one picture around the cut is the last before or first after.
-        if frame.t.abs_diff(paused_at) > 30 {
-            assert_colour(frame, if frame.t < paused_at { RED } else { WHITE });
-        }
-        assert!(
-            frame.rgba[2] < 200 || frame.rgba[0] > 200,
-            "blue at {}",
-            frame.t
-        );
+    let (mut engine, clock) = simulated(directory.path(), &[Source::Microphone]);
+    move_for(&mut engine, RED, 0..500);
+    move_for(&mut engine, BLUE, 500..600);
+    clock.pause(START + 500 * MS).unwrap();
+    move_for(&mut engine, BLUE, 600..750);
+    clock.resume(START + 750 * MS).unwrap();
+    move_for(&mut engine, WHITE, 750..1_150);
+    let done = engine.end(START + 1_150 * MS, None).unwrap();
+    assert_eq!(done.duration_ms, 900);
+    for frame in frames_every(&done.movie, 10, 0).unwrap() {
+        assert_colour(&frame, if frame.t < 500 { RED } else { WHITE });
     }
 }
 
@@ -925,18 +944,6 @@ pub(super) fn await_quiet(file: &Path) {
     }
 }
 
-/// Waits until the file of a running recording has its first `ms`.
-fn await_written(file: &Path, ms: u64) {
-    let begun = std::time::Instant::now();
-    while probe(file).map_or(0, |info| info.duration_ms) < ms {
-        assert!(
-            begun.elapsed() < Duration::from_secs(20),
-            "it never got there"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 struct Ending {
     name: &'static str,
     /// When the stop is asked for, in microseconds from the start.
@@ -948,21 +955,51 @@ struct Ending {
     narration_room: u64,
 }
 
+/// Records 3 s of pictures every 100 ms and steady sound, and goes on until all
+/// of it is in the files or a disk is full.
+fn record_for_3_s(
+    directory: &Path,
+    rooms: (u64, u64),
+    start: u64,
+    pause: Option<(u64, u64)>,
+) -> (Engine, CaptureClock, Option<anyhow::Error>) {
+    let sources = [Source::Microphone];
+    let (mut engine, _, clock, _) = build_engine(directory, format(), rooms, &sources, false);
+    let full = rooms != (u64::MAX, u64::MAX);
+    let mut failure = None;
+    for number in 0u64.. {
+        let at = start + number * 100 * MS;
+        let mut step = || {
+            if number < 30 {
+                engine.take(numbered(number, start))?;
+            }
+            for n in 1..=10 {
+                engine.take(sound(at + n * 10 * MS))?;
+            }
+            engine.advance(at + 100 * MS, at + 100 * MS, true)
+        };
+        failure = step().err();
+        if let Some((from, to)) = pause.filter(|_| number == 0) {
+            clock.pause(from).unwrap();
+            clock.resume(to).unwrap();
+        }
+        // Writing takes its own time, and only a later write tells it failed.
+        std::thread::sleep(Duration::from_millis(1));
+        if failure.is_some() || (!full && number == 40) {
+            break;
+        }
+        assert!(number < 2_000, "the disk was large enough");
+    }
+    (engine, clock.get().unwrap(), failure)
+}
+
 impl Ending {
     /// Records 3 s of pictures every 100 ms and steady sound, all of which is
     /// in the files by the time of the stop, and checks what is left.
     fn check(&self, (movie_size, narration_size): (u64, u64)) {
         let name = self.name;
         let directory = tempfile::tempdir_in("/dev/shm").unwrap();
-        let start = monotonic_ns() - 5_000 * MS;
-        let mut clock = CaptureClock::new(start);
-        let mut queued: Vec<Input> = Vec::new();
-        for number in 0..30 {
-            queued.push(numbered(number, start));
-            let at = start + number * 100 * MS;
-            queued.extend((1..=10).map(|n| sound(at + n * 10 * MS)));
-        }
-        let first = queued.remove(0);
+        let start = 1_000_000 * MS;
         let room = |percent, size: u64| match percent {
             100 => u64::MAX,
             percent => size * percent / 100,
@@ -971,38 +1008,12 @@ impl Ending {
             room(self.movie_room, movie_size),
             room(self.narration_room, narration_size),
         );
-        let driven = Driven::on_disks(
-            directory.path(),
-            rooms,
-            &[Source::Microphone],
-            false,
-            vec![first],
-        );
-        driven.events.recv().unwrap();
-        if let Some((from, to)) = self.pause_us {
-            clock.pause(start + from * 1_000);
-            clock.resume(start + to * 1_000);
-            driven.clock.pause(start + from * 1_000).unwrap();
-            driven.clock.resume(start + to * 1_000).unwrap();
-        }
-        for input in queued {
-            driven.inputs.send(input);
-        }
-        if self.movie_room < 100 || self.narration_room < 100 {
-            // Then it is the failure to wait for.
-            let limit = Duration::from_secs(20);
-            loop {
-                match driven.events.recv_timeout(limit) {
-                    Ok(Event::Failed(_)) => break,
-                    Ok(_) => {}
-                    Err(_) => panic!("{name}: the disk was large enough"),
-                }
-            }
-        } else {
-            await_written(&directory.path().join("driven.mp4"), 3_000);
-        }
+        let pause = self
+            .pause_us
+            .map(|(from, to)| (start + from * 1_000, start + to * 1_000));
+        let (engine, clock, failure) = record_for_3_s(directory.path(), rooms, start, pause);
         let stop = start + self.stop_us * 1_000;
-        let done = driven.stop(stop).unwrap().unwrap();
+        let done = engine.end(stop, failure).unwrap();
 
         let end_ns = clock.elapsed_ns(stop);
         let shown: Vec<(u64, u64)> = (0..30)
@@ -1102,20 +1113,11 @@ fn every_file_ends_where_the_recording_was_stopped() {
     ];
     let sizes = {
         let directory = tempfile::tempdir_in("/dev/shm").unwrap();
-        let start = monotonic_ns() - 5_000 * MS;
-        let mut queued = Vec::new();
-        for number in 0..30 {
-            queued.push(numbered(number, start));
-            let at = start + number * 100 * MS;
-            queued.extend((1..=10).map(|n| sound(at + n * 10 * MS)));
-        }
-        let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
-        await_written(&directory.path().join("driven.mp4"), 3_000);
-        let size = |name| directory.path().join(name).metadata().unwrap().len();
-        let sizes = (size("driven.mp4"), size("driven.wav"));
-        driven.inputs.send(Input::Cancel);
-        driven.engine.join().unwrap().unwrap();
-        sizes
+        let room = (u64::MAX, u64::MAX);
+        let (engine, ..) = record_for_3_s(directory.path(), room, 1_000_000 * MS, None);
+        let done = engine.end(1_003_000 * MS, None).unwrap();
+        let narration = done.narration.unwrap().metadata().unwrap().len();
+        (done.size_bytes, narration)
     };
     std::thread::scope(|scope| {
         for ending in &endings {
@@ -1181,17 +1183,17 @@ fn a_copy_that_came_out_short_does_not_replace_the_movie() {
 #[test]
 fn a_picture_stamped_with_the_stop_is_not_kept() {
     let directory = tempfile::tempdir_in("/dev/shm").unwrap();
-    let stop = monotonic_ns();
-    let start = stop - 1_000 * MS;
+    let (mut engine, _clock) = simulated(directory.path(), &[]);
     // The last one belongs to the very moment of the stop, and none follow.
-    let queued = (0..=10).map(|number| numbered(number, start)).collect();
-    let driven = Driven::new(directory.path(), &[], false, queued);
-    while driven.events.try_recv().is_err() {
-        std::thread::sleep(Duration::from_millis(1));
+    for number in 0..=10 {
+        engine.take(numbered(number, START)).unwrap();
     }
+    let stop = START + 1_000 * MS;
     // Time to encode it, but not to put it in the file.
-    std::thread::sleep(Duration::from_millis(60));
-    let done = driven.stop(stop).unwrap().unwrap();
+    engine
+        .advance(stop + 60 * MS, stop + 60 * MS, true)
+        .unwrap();
+    let done = engine.end(stop, None).unwrap();
     assert_eq!((done.duration_ms, done.pictures), (1_000, 10));
     let frames = frames_at(&done.movie, &[5_000], 0).unwrap();
     assert_eq!(number_of(&frames[0]), 9);
@@ -1273,18 +1275,22 @@ fn a_failed_encoder_does_not_cost_the_pictures_it_made() {
 #[test]
 fn the_last_picture_before_a_pause_lasts_until_the_next() {
     let directory = tempfile::tempdir_in("/dev/shm").unwrap();
-    let start = monotonic_ns() - 100 * MS;
-    let queued = (0..=1).map(|number| numbered(number, start)).collect();
-    let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
-    driven.events.recv().unwrap();
+    let (mut engine, clock) = simulated(directory.path(), &[Source::Microphone]);
+    for number in 0..=1 {
+        engine.take(numbered(number, START)).unwrap();
+    }
     // Late, so that picture 1 is taken back and 0 written as ending there.
-    driven.clock.pause(start + 90 * MS).unwrap();
-    std::thread::sleep(Duration::from_millis(700));
-    let resumed = monotonic_ns();
-    driven.clock.resume(resumed).unwrap();
-    // The compositor gives no picture before the stop.
-    std::thread::sleep(Duration::from_millis(100));
-    let done = driven.stop(resumed + 60 * MS).unwrap().unwrap();
+    clock.pause(START + 90 * MS).unwrap();
+    for ms in (100..=900).step_by(50) {
+        if ms == 800 {
+            clock.resume(START + ms * MS).unwrap();
+        }
+        // The compositor gives no picture before the stop.
+        engine
+            .advance(START + ms * MS, START + ms * MS, true)
+            .unwrap();
+    }
+    let done = engine.end(START + 860 * MS, None).unwrap();
     assert_eq!((done.duration_ms, done.pictures), (150, 2));
     assert!(probe(&done.movie).unwrap().duration_ms.abs_diff(150) <= 1);
     for frame in frames_at(&done.movie, &[0, 89, 91, 149], 0).unwrap() {

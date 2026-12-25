@@ -554,9 +554,16 @@ impl Screen {
         let mut due = 0;
         let mut failures = 0;
         let mut blocked_since: Option<u64> = None;
+        let count_missed = |since: Option<u64>| {
+            if let Some(since) = since {
+                let missed = monotonic_ns().saturating_sub(since) / interval;
+                control.dropped.fetch_add(missed, Ordering::Relaxed);
+            }
+        };
         loop {
             match control.mode() {
                 Mode::Stopped => {
+                    count_missed(blocked_since);
                     self.close_session();
                     let _ = self.queue.flush();
                     return Ok(());
@@ -564,7 +571,7 @@ impl Screen {
                 Mode::Waiting => {}
                 Mode::Paused => {
                     self.close_session();
-                    blocked_since = None;
+                    count_missed(blocked_since.take());
                 }
                 Mode::Capturing { session: wanted } => {
                     if session != wanted {
@@ -618,10 +625,7 @@ impl Screen {
                 if now < due {
                     timeout = Some(due - now);
                 } else if let Some(index) = free {
-                    if let Some(since) = blocked_since.take() {
-                        let missed = now.saturating_sub(since) / interval;
-                        control.dropped.fetch_add(missed, Ordering::Relaxed);
-                    }
+                    count_missed(blocked_since.take());
                     // Adding to when the last one was due rather than to now
                     // keeps the average rate at `fps` on a faster output.
                     due = (due + interval).max(now.saturating_sub(interval));

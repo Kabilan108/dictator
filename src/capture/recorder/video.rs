@@ -7,7 +7,7 @@ use ffmpeg_sys_next as ff;
 use tracing::{info, warn};
 
 use super::cuda::Cuda;
-use super::ffi::{Codec, Frame, Options, Packet, Scaler, VIDEO_TIME_BASE, check};
+use super::ffi::{Codec, EAGAIN, Frame, Options, Packet, Scaler, VIDEO_TIME_BASE, check};
 
 /// A keyframe at least this often keeps seeking quick, however rarely the
 /// screen changes.
@@ -257,6 +257,9 @@ impl VideoEncoder {
             }
             let mut codec = Codec::alloc(decoder)?;
             let mut parameters = ff::avcodec_parameters_alloc();
+            if parameters.is_null() {
+                bail!("out of memory for a video format");
+            }
             let described = check(
                 ff::avcodec_parameters_from_context(parameters, self.codec.as_ptr()),
                 "describe the video",
@@ -279,9 +282,10 @@ impl VideoEncoder {
                 )?;
                 loop {
                     let frame = Frame::new()?;
-                    if ff::avcodec_receive_frame(codec.as_ptr(), frame.as_ptr()) < 0 {
-                        break;
-                    }
+                    match ff::avcodec_receive_frame(codec.as_ptr(), frame.as_ptr()) {
+                        EAGAIN | ff::AVERROR_EOF => break,
+                        code => check(code, "decode a picture")?,
+                    };
                     last = Some(frame);
                 }
             }
