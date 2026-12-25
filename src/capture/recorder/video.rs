@@ -237,6 +237,11 @@ impl VideoEncoder {
         self.codec.send_frame(Some(&frame))
     }
 
+    /// Makes the next picture one that needs no other.
+    pub fn restart(&mut self) {
+        self.last_key = None;
+    }
+
     pub fn finish(&mut self) -> Result<()> {
         self.codec.send_frame(None)
     }

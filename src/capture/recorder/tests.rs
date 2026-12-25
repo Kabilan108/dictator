@@ -9,10 +9,10 @@ use tokio_util::sync::CancellationToken;
 use super::audio::{Chunk, Heard, Source};
 use super::disk::SmallDisk;
 use super::engine::{Engine, Inbox, Input, MOST_QUEUED, Parts, SharedClock, inbox};
-use super::ffi::{Frame, Packet};
+use super::ffi::{Frame, Mark, Packet};
 use super::movie::{AudioFormat, Movie, SAMPLE_RATE};
 use super::narration::Narration;
-use super::recover::{cut_without_room, recover_on_a_full_disk, scan};
+use super::recover::{cut, cut_without_room, recover_on_a_full_disk, scan};
 use super::screen::{Control, Crop, Picture};
 use super::video::{Encoder, VideoFormat};
 use super::*;
@@ -326,6 +326,7 @@ fn killed_movie(path: &Path) {
         movie
             .hear(0, &vec![0.1; SAMPLE_RATE as usize / 10])
             .unwrap();
+        movie.release(tenth * 100 * MS).unwrap();
     }
     // Dropped without `finish`: the file ends wherever writing got to.
 }
@@ -398,14 +399,14 @@ struct Driven {
 
 impl Driven {
     fn new(directory: &Path, sources: &[Source], hold: bool, queued: Vec<Input>) -> Self {
-        Self::on_disk(directory, u64::MAX, sources, hold, queued)
+        Self::on_disks(directory, (u64::MAX, u64::MAX), sources, hold, queued)
     }
 
     /// `queued` is waiting before the engine runs, as after a stall, and the
-    /// movie's disk only takes `room` bytes.
-    fn on_disk(
+    /// disks of the movie and the narration take only so many bytes.
+    fn on_disks(
         directory: &Path,
-        room: u64,
+        (movie_room, narration_room): (u64, u64),
         sources: &[Source],
         hold: bool,
         queued: Vec<Input>,
@@ -414,11 +415,14 @@ impl Driven {
         let layout = audio_layout(sources);
         let formats: Vec<_> = layout.iter().map(AudioTrack::format).collect();
         let file = File::create(&movie_path).unwrap();
+        let room = movie_room;
         let file = SmallDisk { file, room };
         let movie = Movie::create(file, format(), &[Encoder::X264], None, &formats).unwrap();
         let narration = sources.contains(&Source::Microphone).then(|| {
             let path = directory.join("driven.wav");
-            (Narration::create(&path).unwrap(), path)
+            let file = File::create(&path).unwrap();
+            let room = narration_room;
+            (Narration::on(SmallDisk { file, room }).unwrap(), path)
         });
         let (inputs, engine_inputs) = inbox();
         let (sender, events) = channel();
@@ -471,7 +475,6 @@ fn picture(colour: [u8; 3], at_ns: u64) -> Input {
     Input::Picture(Picture {
         frame: solid(colour),
         at_ns,
-        taken_ns: at_ns,
     })
 }
 
@@ -531,6 +534,7 @@ fn any_torn_end_is_recovered() {
         movie
             .hear(0, &vec![0.1; SAMPLE_RATE as usize / 10])
             .unwrap();
+        movie.release(u64::from(tenth) * 100 * MS).unwrap();
     }
     drop(movie);
     let whole = std::fs::read(&path).unwrap();
@@ -653,7 +657,6 @@ fn recorded(start: u64, tenths: u64) -> Vec<Input> {
             let shown = Input::Picture(Picture {
                 frame: noise(tenth as u32),
                 at_ns: at,
-                taken_ns: at,
             });
             std::iter::once(shown).chain((1..=10).map(move |n| sound(at + n * 10 * MS)))
         })
@@ -666,7 +669,7 @@ fn a_disk_that_fills_up_leaves_a_whole_movie_and_the_reason() {
     let record = |directory: &Path, room| {
         let queued = recorded(start, 55);
         let sources = [Source::Microphone];
-        let driven = Driven::on_disk(directory, room, &sources, false, queued);
+        let driven = Driven::on_disks(directory, (room, u64::MAX), &sources, false, queued);
         driven.stop(start + 5_500 * MS).unwrap().unwrap()
     };
     let directory = tempfile::tempdir().unwrap();
@@ -869,8 +872,8 @@ fn a_cut_without_room_keeps_whole_fragments_from_before_it() {
         let colour = if tenth < 20 { RED } else { BLUE };
         movie.show(&solid(colour), tenth * 100 * MS).unwrap();
     }
-    let marks = movie.finish_in_fragments();
-    let info = cut_without_room(&path, &marks, 2_000 * MS).unwrap();
+    let marks = movie.finish_in_fragments(4_000 * MS);
+    let info = cut_without_room(&path, &marks, 2_000 * MS).unwrap().info;
     assert!(
         info.unfinished && (1_500..=2_000).contains(&info.duration_ms),
         "{info:?}"
@@ -878,5 +881,360 @@ fn a_cut_without_room_keeps_whole_fragments_from_before_it() {
     assert_whole(&path);
     for frame in frames_every(&path, 100, 0).unwrap() {
         assert_colour(&frame, RED);
+    }
+}
+
+/// A steadily moving screen, sent as it happens for `lasts`.
+fn move_for(driven: &Driven, colour: [u8; 3], lasts: Duration) {
+    let until = std::time::Instant::now() + lasts;
+    while std::time::Instant::now() < until {
+        driven.inputs.send(picture(colour, monotonic_ns()));
+        std::thread::sleep(Duration::from_millis(10));
+        driven.inputs.send(sound(monotonic_ns()));
+    }
+}
+
+#[test]
+fn a_stop_that_comes_a_little_late_needs_no_copy() {
+    use std::os::unix::fs::MetadataExt as _;
+    let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let file = directory.path().join("driven.mp4");
+    let sources = [Source::Microphone];
+    let queued = vec![picture(RED, monotonic_ns())];
+    let driven = Driven::new(directory.path(), &sources, false, queued);
+    move_for(&driven, RED, Duration::from_millis(900));
+    let asked = monotonic_ns();
+    move_for(&driven, BLUE, Duration::from_millis(100));
+    let before = file.metadata().unwrap().ino();
+    let done = driven.stop(asked).unwrap().unwrap();
+    assert_eq!(
+        file.metadata().unwrap().ino(),
+        before,
+        "the movie was copied"
+    );
+    assert!(probe(&file).unwrap().duration_ms.abs_diff(done.duration_ms) <= 1);
+    assert_eq!(done.clock.elapsed_ms(asked), done.duration_ms);
+    for frame in frames_every(&file, 20, 0).unwrap() {
+        assert_colour(&frame, RED);
+    }
+}
+
+#[test]
+fn a_pause_that_comes_a_little_late_leaves_no_trace_of_it() {
+    let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let sources = [Source::Microphone];
+    let queued = vec![picture(RED, monotonic_ns())];
+    let driven = Driven::new(directory.path(), &sources, false, queued);
+    move_for(&driven, RED, Duration::from_millis(500));
+    let asked = monotonic_ns();
+    move_for(&driven, BLUE, Duration::from_millis(100));
+    change_clock(&driven, |clock| clock.pause(asked));
+    move_for(&driven, BLUE, Duration::from_millis(150));
+    let resumed = monotonic_ns();
+    change_clock(&driven, |clock| clock.resume(resumed));
+    move_for(&driven, WHITE, Duration::from_millis(400));
+    let done = driven.stop(monotonic_ns()).unwrap().unwrap();
+    let paused_at = done.clock.at_ms(asked - 1).unwrap();
+    let frames = frames_every(&done.movie, 10, 0).unwrap();
+    for frame in &frames {
+        // The one picture around the cut is the last before or first after.
+        if frame.t.abs_diff(paused_at) > 30 {
+            assert_colour(frame, if frame.t < paused_at { RED } else { WHITE });
+        }
+        assert!(
+            frame.rgba[2] < 200 || frame.rgba[0] > 200,
+            "blue at {}",
+            frame.t
+        );
+    }
+}
+
+/// A picture that tells which one it is, `number` times 100 ms into a test.
+fn numbered(number: u64, start: u64) -> Input {
+    picture([(number * 8) as u8; 3], start + number * 100 * MS)
+}
+
+fn number_of(frame: &crate::capture::model::Frame) -> u64 {
+    let centre = (frame.height / 2 * frame.width + frame.width / 2) as usize * 4;
+    (u64::from(frame.rgba[centre]) + 4) / 8
+}
+
+struct Ending {
+    name: &'static str,
+    /// When the stop is asked for, in microseconds from the start.
+    stop_us: u64,
+    /// From when to when it was paused.
+    pause_us: Option<(u64, u64)>,
+    /// How much of what they would take the disks have room for, in percent.
+    movie_room: u64,
+    narration_room: u64,
+}
+
+impl Ending {
+    /// Records 3 s of pictures every 100 ms and steady sound, all of which is
+    /// in the files by the time of the stop, and checks what is left.
+    fn check(&self, (movie_size, narration_size): (u64, u64)) {
+        let name = self.name;
+        let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+        let start = monotonic_ns() - 5_000 * MS;
+        let mut clock = CaptureClock::new(start);
+        let mut queued: Vec<Input> = Vec::new();
+        for number in 0..30 {
+            queued.push(numbered(number, start));
+            let at = start + number * 100 * MS;
+            queued.extend((1..=10).map(|n| sound(at + n * 10 * MS)));
+        }
+        let first = queued.remove(0);
+        let room = |percent, size: u64| match percent {
+            100 => u64::MAX,
+            percent => size * percent / 100,
+        };
+        let rooms = (
+            room(self.movie_room, movie_size),
+            room(self.narration_room, narration_size),
+        );
+        let driven = Driven::on_disks(
+            directory.path(),
+            rooms,
+            &[Source::Microphone],
+            false,
+            vec![first],
+        );
+        driven.events.recv().unwrap();
+        if let Some((from, to)) = self.pause_us {
+            clock.pause(start + from * 1_000);
+            clock.resume(start + to * 1_000);
+            change_clock(&driven, |shared| *shared = clock.clone());
+        }
+        for input in queued {
+            driven.inputs.send(input);
+        }
+        std::thread::sleep(Duration::from_millis(1_200));
+        let stop = start + self.stop_us * 1_000;
+        let done = driven.stop(stop).unwrap().unwrap();
+
+        let end_ns = clock.elapsed_ns(stop);
+        let shown: Vec<(u64, u64)> = (0..30)
+            .filter_map(|number| Some((clock.at_ns(start + number * 100 * MS)?, number)))
+            .filter(|(at, _)| *at < end_ns)
+            .collect();
+        let full = self.movie_room < 100 || self.narration_room < 100;
+        assert_eq!(
+            done.ended_early.is_some(),
+            full,
+            "{name}: {:?}",
+            done.ended_early
+        );
+
+        let info = probe(&done.movie).unwrap();
+        let end_ms = end_ns / 1_000_000;
+        assert!(
+            info.duration_ms.abs_diff(end_ms) <= 1,
+            "{name}: {info:?} not {end_ms}"
+        );
+        assert!(
+            done.duration_ms.abs_diff(info.duration_ms) <= 1,
+            "{name}: {}",
+            done.duration_ms
+        );
+        assert!(!info.unfinished, "{name}");
+        assert_eq!(done.pictures, shown.len() as u64, "{name}: pictures");
+        let sound_ms = info.audio[0].duration_ms;
+        assert!(
+            (end_ms - 50..=end_ms + 1).contains(&sound_ms),
+            "{name}: {sound_ms} ms of sound"
+        );
+
+        let times: Vec<u64> = (0..end_ms).step_by(20).chain([end_ms - 1]).collect();
+        for frame in frames_at(&done.movie, &times, 0).unwrap() {
+            // At a change, rounding to milliseconds decides.
+            let from = frame.t * 1_000_000;
+            let fits = [from, from + 1_000_000].map(|at| {
+                let shown = shown.iter().rev().find(|(shown, _)| *shown <= at);
+                shown.unwrap().1
+            });
+            let number = number_of(&frame);
+            assert!(fits.contains(&number), "{name}: {number} at {} ms", frame.t);
+        }
+
+        let wav = std::fs::read(done.narration.unwrap()).unwrap();
+        let samples = (end_ns * 16_000 / 1_000_000_000) as usize;
+        assert_eq!(
+            (wav.len() - 44) / 2,
+            samples,
+            "{name}: samples of narration"
+        );
+        let told = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+        assert_eq!(
+            told,
+            samples * 2,
+            "{name}: what the narration says it holds"
+        );
+    }
+}
+
+#[test]
+fn every_file_ends_where_the_recording_was_stopped() {
+    let ending = |name, stop_us| Ending {
+        name,
+        stop_us,
+        pause_us: None,
+        movie_room: 100,
+        narration_room: 100,
+    };
+    let paused = |name, stop_us| Ending {
+        pause_us: Some((1_500_750, 2_000_000)),
+        ..ending(name, stop_us)
+    };
+    let endings = [
+        ending("on a picture", 1_000_000),
+        ending("just after a picture", 1_010_000),
+        ending("just before a picture", 990_000),
+        ending("within a millisecond", 1_000_750),
+        ending("at the end of a fragment", 1_200_000),
+        ending("after the last picture, before the last sound", 2_950_000),
+        ending("with the last sound", 3_000_000),
+        paused("inside a pause", 1_700_000),
+        paused("after a pause", 2_450_000),
+        Ending {
+            movie_room: 85,
+            ..ending("before the movie's disk was full", 1_010_000)
+        },
+        Ending {
+            narration_room: 85,
+            ..ending("before the narration's disk was full", 1_010_000)
+        },
+        Ending {
+            movie_room: 70,
+            ..paused("inside a pause before the disk was full", 1_700_000)
+        },
+    ];
+    let sizes = {
+        let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+        let start = monotonic_ns() - 5_000 * MS;
+        let mut queued = Vec::new();
+        for number in 0..30 {
+            queued.push(numbered(number, start));
+            let at = start + number * 100 * MS;
+            queued.extend((1..=10).map(|n| sound(at + n * 10 * MS)));
+        }
+        let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
+        std::thread::sleep(Duration::from_millis(1_200));
+        let size = |name| directory.path().join(name).metadata().unwrap().len();
+        let sizes = (size("driven.mp4"), size("driven.wav"));
+        driven.inputs.send(Input::Cancel);
+        driven.engine.join().unwrap().unwrap();
+        sizes
+    };
+    std::thread::scope(|scope| {
+        for ending in &endings {
+            scope.spawn(move || ending.check(sizes));
+        }
+    });
+}
+
+/// Pictures every 100 ms for `tenths` tenths of a second, in fragments.
+fn fragments(path: &Path, tenths: u64) -> Vec<Mark> {
+    let file = File::create(path).unwrap();
+    let mut movie = Movie::create(file, format(), &[Encoder::X264], None, &[]).unwrap();
+    for tenth in 0..tenths {
+        let shade = (tenth * 8) as u8;
+        movie.show(&solid([shade; 3]), tenth * 100 * MS).unwrap();
+    }
+    movie.finish_in_fragments(tenths * 100 * MS)
+}
+
+#[test]
+fn a_fragment_that_ends_with_the_stop_is_kept_without_room_for_a_copy() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("movie.mp4");
+    let marks = fragments(&path, 10);
+    let first = marks[0];
+    assert_eq!((first.none_after_ns, first.pictures), (200 * MS, 2));
+    let cut = cut_without_room(&path, &marks, 200 * MS).unwrap();
+    assert_eq!((cut.info.duration_ms, cut.pictures), (200, 2));
+    assert!(cut.info.unfinished);
+    assert_whole(&path);
+}
+
+#[test]
+fn a_copy_that_came_out_short_does_not_replace_the_movie() {
+    use std::os::unix::fs::MetadataExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("movie.mp4");
+    let marks = fragments(&path, 28);
+    // Damage in the middle reads like the end of the file.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let damaged = marks[4].length as usize;
+    bytes[damaged..damaged + 4].fill(0xff);
+    std::fs::write(&path, &bytes).unwrap();
+    let before = path.metadata().unwrap().ino();
+    let _ = cut(&path, &marks, 2_500 * MS);
+    let after = path.metadata().unwrap();
+    assert_eq!(after.ino(), before, "a short copy replaced the movie");
+    assert!(
+        after.len() > marks[10].length,
+        "{} bytes are left",
+        after.len()
+    );
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_picture_stamped_with_the_stop_is_not_kept() {
+    let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let stop = monotonic_ns();
+    let start = stop - 1_000 * MS;
+    // The last one belongs to the very moment of the stop, and none follow.
+    let queued = (0..=10).map(|number| numbered(number, start)).collect();
+    let driven = Driven::new(directory.path(), &[], false, queued);
+    while driven.events.try_recv().is_err() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Time to encode it, but not to put it in the file.
+    std::thread::sleep(Duration::from_millis(60));
+    let done = driven.stop(stop).unwrap().unwrap();
+    assert_eq!((done.duration_ms, done.pictures), (1_000, 10));
+    let frames = frames_at(&done.movie, &[5_000], 0).unwrap();
+    assert_eq!(number_of(&frames[0]), 9);
+}
+
+#[test]
+fn the_last_picture_lasts_to_the_end_of_a_cut() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("movie.mp4");
+    let tracks = [AudioFormat {
+        channels: 1,
+        title: "Microphone",
+    }];
+    let file = File::create(&path).unwrap();
+    let mut movie = Movie::create(file, format(), &[Encoder::X264], None, &tracks).unwrap();
+    movie.show(&solid(RED), 0).unwrap();
+    movie.show(&solid(BLUE), 100 * MS).unwrap();
+    // Only the sound has gone past the stop.
+    movie.hear(0, &vec![0.1; SAMPLE_RATE as usize]).unwrap();
+    let marks = movie.finish_in_fragments(500 * MS);
+    let info = cut(&path, &marks, 500 * MS).unwrap().info;
+    assert_eq!(info.duration_ms, 500);
+    assert!(info.audio[0].duration_ms <= 500, "{info:?}");
+}
+
+#[test]
+fn a_narration_is_cut_even_when_its_disk_is_full() {
+    let second = vec![0.1; SAMPLE_RATE as usize];
+    // Room for all that was written but nothing more, for the first second and
+    // a part of the next, and for no sound at all.
+    for (room, kept_ms) in [(44 + 2 * 31_985, 1_000), (44 + 2 * 20_000, 999), (44, 0)] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audio.wav");
+        let file = File::create(&path).unwrap();
+        let mut narration = Narration::on(SmallDisk { file, room }).unwrap();
+        let _ = narration.push(&second);
+        let _ = narration.push(&second);
+        let _ = narration.finish_at(1_000 * MS);
+        let wav = std::fs::read(&path).unwrap();
+        let told = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+        assert_eq!(told + 44, wav.len(), "room for {room}");
+        assert_eq!(told / 32, kept_ms, "room for {room}");
     }
 }
