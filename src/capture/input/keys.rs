@@ -32,6 +32,9 @@ const MS: u64 = 1_000_000;
 /// How long a press waits before it is shown, so that everything other
 /// keyboards did around then has arrived.
 const HOLD_NS: u64 = 30 * MS;
+/// A look at the keyboard, or a release, later than this after a press says
+/// nothing about the press: whoever let go before it may have pressed again.
+const LOOK_NS: u64 = 60 * MS;
 /// How long the compositor may take to confirm a chord.
 const ANSWER_NS: u64 = 250 * MS;
 /// Two keyboards' events closer together than this have no certain order.
@@ -139,11 +142,21 @@ struct Claim {
     code: u16,
     /// Its release was heard after the press it goes with, so it was down then.
     released: bool,
-    /// When it turned out not to be down. Its release may be on the way.
+    /// When it turned out not to be down, or 0 if nothing can explain that.
+    /// Otherwise its release may be on the way.
     up_ns: Option<u64>,
 }
 
 impl Claim {
+    fn is_on(&self, device: u32, code: u16) -> bool {
+        (self.device, self.code) == (device, code)
+    }
+
+    /// Its release explains why it is up only if it came before that was seen.
+    fn release(&mut self, at_ns: u64) {
+        self.released |= self.up_ns.is_none_or(|up_ns| at_ns <= up_ns + MARGIN_NS);
+    }
+
     fn unexplained_ns(&self) -> Option<u64> {
         self.up_ns.filter(|_| !self.released)
     }
@@ -200,9 +213,12 @@ impl Pending {
     /// again unheard in that time.
     fn question(&mut self, number: Option<u64>, witness: &dyn Witness) {
         for claim in self.claims.iter_mut().filter(|claim| !claim.released) {
-            claim.up_ns = match witness.is_down(claim.device, claim.code) {
+            let is_down = witness.is_down(claim.device, claim.code);
+            let now_ns = witness.now_ns();
+            claim.up_ns = match is_down {
+                _ if now_ns > self.at_ns + LOOK_NS => Some(0),
                 Some(true) => None,
-                Some(false) => Some(witness.now_ns()),
+                Some(false) => Some(now_ns),
                 None => Some(0),
             };
         }
@@ -212,17 +228,18 @@ impl Pending {
         };
     }
 
-    /// Whether it is confirmed, once that is certain.
-    fn verdict(&self, looked_ns: u64, answered: u64) -> Option<bool> {
+    /// Whether it is confirmed, once that is certain. An answer that is read
+    /// too late does not count, whenever it came.
+    fn verdict(&self, looked_ns: u64, answered: u64, now_ns: u64) -> Option<bool> {
         let Step::Asked { number, at_ns } = self.step else {
             return None;
         };
         let unexplained = self.claims.iter().filter_map(Claim::unexplained_ns);
         match (unexplained.min(), number) {
+            _ if at_ns + ANSWER_NS <= now_ns => Some(false),
             (Some(up_ns), _) if up_ns + MARGIN_NS <= looked_ns => Some(false),
             (_, None) => Some(false),
             (None, Some(number)) if number <= answered => Some(true),
-            _ if at_ns + ANSWER_NS <= looked_ns => Some(false),
             _ => None,
         }
     }
@@ -361,7 +378,7 @@ impl Keys {
                     pending.question(number, witness);
                 }
             }
-            match pending.verdict(looked_ns, answered) {
+            match pending.verdict(looked_ns, answered, witness.now_ns()) {
                 None => true,
                 Some(true) => {
                     pending.step = Step::Settled;
@@ -438,6 +455,13 @@ impl Shortcuts {
                 // So close to a release it may really have come before it, and
                 // then niri has the key up.
                 let ended = self.disturbed_ns.is_some_and(|at| at_ns <= at + CLEAR_NS);
+                // If it is thought to be down already, it went up unheard.
+                self.held
+                    .retain(|held| (held.device, held.code) != (device, code));
+                self.spoil(|pending| {
+                    let mut claims = pending.claims.iter();
+                    claims.any(|claim| claim.is_on(device, code) && !claim.released)
+                });
                 if !ended {
                     let later = self.held.partition_point(|held| held.at_ns <= at_ns);
                     let held = Held {
@@ -453,10 +477,13 @@ impl Shortcuts {
                 self.held.retain(|held| held.code != code);
                 self.disturbed_ns = self.disturbed_ns.max(Some(at_ns));
                 self.spoil(|pending| at_ns <= pending.at_ns + HOLD_NS);
-                // Any press left came clearly before it.
-                let claims = self.pending.iter_mut().flat_map(|p| &mut p.claims);
-                for claim in claims.filter(|c| (c.device, c.code) == (device, code)) {
-                    claim.released = true;
+                // Any press left came clearly before it. One long before it
+                // is not explained by it, as with a late look.
+                let near = |pending: &&mut Pending| at_ns <= pending.at_ns + LOOK_NS;
+                let claims = self.pending.iter_mut().filter(near);
+                let claims = claims.flat_map(|pending| &mut pending.claims);
+                for claim in claims.filter(|claim| claim.is_on(device, code)) {
+                    claim.release(at_ns);
                 }
             }
             Motion::Press => self.pending.extend(self.consider(code, at_ns)),

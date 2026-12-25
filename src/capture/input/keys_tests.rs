@@ -446,6 +446,85 @@ fn a_quick_chord_shows_although_its_modifier_is_up_by_then() {
     assert_eq!(board.told(&told, 132, 1), [""; 0]);
 }
 
+/// Ctrl went up unheard before the letter, which the look at the keyboard
+/// shows. Nothing that is heard later makes up for that.
+#[test]
+fn a_failed_look_is_final_whatever_comes_after_it() {
+    let later: [&[(Motion, u64)]; 4] = [
+        &[(Press, 600_000), (Release, 690_000)],
+        &[(Release, 690_000)],
+        &[(Release, 545_000)],
+        &[(Press, 531_000), (Release, 531_500)],
+    ];
+    for events in later {
+        let told = Told::new(&[]);
+        let mut board = Board::new(shortcuts("us"));
+        board.at(1, CTRL, Press, 10_000);
+        board.at(2, A, Press, 500_000);
+        assert_eq!(board.told(&told, 530, 0), [""; 0]);
+        for &(motion, us) in events {
+            board.at(1, CTRL, motion, us);
+        }
+        assert_eq!(board.told(&told, 705, 1), [""; 0]);
+        assert_eq!(board.told(&told, 900, 1), [""; 0]);
+        assert!(!remembers_typing(&board.keys));
+    }
+}
+
+/// Down when the keyboard is looked at, but it had to be pressed again for
+/// that: the first press went up unheard.
+#[test]
+fn a_modifier_pressed_anew_confirms_nothing_from_before() {
+    for looked in [true, false] {
+        let told = Told::new(&[(1, CTRL)]);
+        let mut board = chord_with(A);
+        if looked {
+            assert_eq!(board.told(&told, 130, 0), [""; 0]);
+        }
+        board.at(1, CTRL, Press, 131_000);
+        assert_eq!(board.told(&told, 135, 1), [""; 0]);
+        board.at(2, C, Press, 200_000);
+        assert_eq!(board.told(&told, 230, 2), ["Ctrl+C"]);
+    }
+    // Heard to go up first, it was down at the letter.
+    let told = Told::new(&[]);
+    let mut board = chord_with(C);
+    assert_eq!(board.told(&told, 130, 0), [""; 0]);
+    board.at(1, CTRL, Release, 131_000);
+    board.at(1, CTRL, Press, 150_000);
+    assert_eq!(board.told(&told, 160, 1), ["Ctrl+C"]);
+}
+
+#[test]
+fn a_late_look_at_the_keyboard_proves_nothing() {
+    for (ms, shown) in [(130, true), (160, true), (161, false), (600, false)] {
+        let told = Told::new(&[(1, CTRL)]);
+        let shows = board_shows(&mut chord_with(C), &told, ms);
+        assert_eq!(shows, shown, "{ms}");
+    }
+    // A release that was heard needs no look, unless it came as late.
+    for (release_us, shown) in [(140_000, true), (160_000, true), (161_000, false)] {
+        let told = Told::new(&[]);
+        let mut board = chord_with(C);
+        board.at(1, CTRL, Release, release_us);
+        assert_eq!(board_shows(&mut board, &told, 600), shown, "{release_us}");
+    }
+}
+
+fn board_shows(board: &mut Board, told: &Told, ms: u64) -> bool {
+    !board.told(told, ms, 1).is_empty()
+}
+
+#[test]
+fn an_answer_that_is_read_too_late_does_not_count() {
+    for (ms, shown) in [(379, true), (380, false), (400, false)] {
+        let told = Told::new(&[(1, CTRL)]);
+        let mut board = chord_with(C);
+        assert_eq!(board.told(&told, 130, 0), [""; 0]);
+        assert_eq!(board_shows(&mut board, &told, ms), shown, "{ms}");
+    }
+}
+
 #[test]
 fn an_uncertain_named_key_shows_without_modifiers() {
     let mut board = Board::new(shortcuts("us"));
