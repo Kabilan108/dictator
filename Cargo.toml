@@ -92,6 +92,7 @@ required-features = ["gui", "capture"]
 [[example]]
 name = "capture-picker"
 path = "src/gui/capture/picker/example.rs"
+required-features = ["gui", "capture"]
 
 # Pictures and a live harness for the overlay's own development.
 [[example]]
