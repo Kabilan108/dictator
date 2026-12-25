@@ -11,22 +11,24 @@
 pub mod demo;
 mod geometry;
 mod state;
+mod turns;
 mod view;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use rune::{
-    AppHandle, Availability, Cursor, Cx, DisplayTarget, El, KeyEvent, KeyPolicy, OverlayHandle,
-    OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Phase, el,
+    AppHandle, Availability, Cursor, Cx, DisplayId, DisplayTarget, El, KeyEvent, KeyPolicy,
+    OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Phase, el,
 };
 use tokio::sync::oneshot;
 
 use super::super::controls::Paint;
-use crate::capture::model::{Rect, Target, TargetMode};
+use crate::capture::model::{Rect, Target};
 use crate::capture::protocol::TargetKind;
 use geometry::Grab;
 use state::{Key, Pointer, Session};
+use turns::{Connected, Gone, Host, Live, Pane, Stage, lock};
 
 /// The layer-shell namespace, for compositor rules.
 const NAMESPACE: &str = "dictator-picker";
@@ -95,12 +97,13 @@ impl Picker {
     pub fn install<S: 'static>(app: &AppHandle<S>) -> Self {
         let app = app.clone();
         let host = app.clone().overlay(move || {
-            let make: MakeSurface =
-                Box::new(move || app.overlay(|| (surface(), Surface::default())));
             let host = Host {
-                make,
-                surfaces: HashMap::new(),
+                make: Box::new(move || Arc::new(app.overlay(|| (surface(), Surface::default())))),
+                connected: Box::new(connected),
+                wake: Arc::new(|| {}),
+                stages: HashMap::new(),
                 live: None,
+                waiting: None,
             };
             // Never shown. It is where picks are started, and its display
             // hook is what keeps `rune::displays` current.
@@ -108,7 +111,14 @@ impl Picker {
                 .on_displays(|host: &mut Host, _, _, _| host.displays_changed());
             (spec, host)
         });
-        host.update_if(|host, _| {
+        let handle = host.clone();
+        host.update_if(move |host, _| {
+            host.wake = Arc::new(move || {
+                handle.update_if(|host, _| {
+                    host.advance();
+                    false
+                });
+            });
             host.warm();
             false
         });
@@ -116,12 +126,13 @@ impl Picker {
     }
 
     /// Opens the picker and sends one [`Choice`] once it is off the screen.
-    /// An open picker is cancelled first. With one output, choosing a monitor
-    /// needs no picker and answers at once.
+    /// An open picker is cancelled and leaves the screen first. With one
+    /// output, choosing a monitor shows nothing. A pick cancelled before it
+    /// opened answers at once, so the screen is clear only after a target.
     pub fn pick(&self, request: PickRequest) -> oneshot::Receiver<Choice> {
         let (reply, choice) = oneshot::channel();
         self.host.update_if(move |host, _| {
-            host.open(request, reply);
+            host.pick(request, reply);
             false
         });
         choice
@@ -130,212 +141,30 @@ impl Picker {
     /// Closes an open picker as Escape would.
     pub fn cancel(&self) {
         self.host.update_if(|host, _| {
-            if let Some(live) = &host.live {
-                live.finish(Choice::Cancelled);
-            }
+            host.cancel();
             false
         });
     }
 }
 
-type MakeSurface = Box<dyn Fn() -> OverlayHandle<Surface> + Send>;
-
-struct Host {
-    make: MakeSurface,
-    /// By output name. Kept between picks, so that opening does not build
-    /// a renderer.
-    surfaces: HashMap<String, OverlayHandle<Surface>>,
-    /// The latest pick, which may be over.
-    live: Option<Arc<Live>>,
-}
-
-impl Host {
-    fn warm(&mut self) {
-        for name in rune::displays().into_iter().filter_map(|d| d.name) {
-            self.surface(&name);
-        }
-    }
-
-    fn surface(&mut self, name: &str) -> OverlayHandle<Surface> {
-        self.surfaces
-            .entry(name.to_owned())
-            .or_insert_with(|| (self.make)())
-            .clone()
-    }
-
-    fn displays_changed(&mut self) {
-        if let Some(live) = &self.live {
-            // The rectangles it was given no longer describe the desktop.
-            live.finish(Choice::Cancelled);
-        }
-        let connected: Vec<String> = rune::displays()
-            .into_iter()
-            .filter_map(|d| d.name)
-            .collect();
-        self.surfaces.retain(|name, surface| {
-            let keep = connected.contains(name);
-            if !keep {
-                surface.close();
-            }
-            keep
-        });
-        self.warm();
-    }
-
-    fn open(&mut self, request: PickRequest, reply: oneshot::Sender<Choice>) {
-        if let Some(live) = self.live.take() {
-            live.supersede();
-        }
-        if request.kind == TargetKind::Monitor
-            && let [only] = request.outputs.as_slice()
-        {
-            let _ = reply.send(Choice::Target(whole(only)));
-            return;
-        }
-        let displays = rune::displays();
-        let mut outputs = Vec::new();
-        let mut surfaces = Vec::new();
-        for output in request.outputs {
-            let Some((id, size)) = displays
-                .iter()
-                .find(|display| display.name.as_deref() == Some(&output.name))
-                .and_then(|display| Some((display.id.clone()?, display.size)))
-            else {
-                continue;
-            };
-            let surface = self.surface(&output.name);
-            surface.set_display(DisplayTarget::Id(id));
-            surfaces.push(surface);
-            outputs.push((output, Some(size)));
-        }
-        if surfaces.is_empty() {
-            let _ = reply.send(Choice::Failed("no output to choose from".into()));
-            return;
-        }
-        let live = Arc::new(Live {
-            session: Mutex::new(Session::new(
-                request.kind,
-                outputs,
-                request.windows,
-                request.focused_output.as_deref(),
-            )),
-            ending: Mutex::new(Ending {
-                reply: Some(reply),
-                choice: None,
-                on_screen: surfaces.len(),
-            }),
-            surfaces,
-        });
-        for (screen, surface) in live.surfaces.iter().enumerate() {
-            let pane = Pane {
-                live: live.clone(),
-                screen,
-            };
-            surface.update(move |surface, _| surface.pane = Some(pane));
-            surface.show();
-            // On every output: niri gives the keys only to a surface on the
-            // output it has active.
-            surface.request_keys();
-        }
-        self.live = Some(live);
-    }
-}
-
-/// The choice of a whole output, made without showing anything.
-fn whole(output: &Output) -> Target {
-    Target {
-        mode: TargetMode::Display,
-        output: output.name.clone(),
-        frame: output.frame,
-        scale: output.scale,
-        ..Target::default()
-    }
-}
-
-/// One open picker, shared by its surfaces.
-struct Live {
-    session: Mutex<Session>,
-    surfaces: Vec<OverlayHandle<Surface>>,
-    ending: Mutex<Ending>,
-}
-
-struct Ending {
-    reply: Option<oneshot::Sender<Choice>>,
-    /// Set once: what to send when nothing is on screen.
-    choice: Option<Choice>,
-    on_screen: usize,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Live {
-    fn finish(self: &Arc<Self>, choice: Choice) {
-        {
-            let mut ending = lock(&self.ending);
-            if ending.choice.is_some() {
-                return;
-            }
-            ending.choice = Some(choice);
-        }
-        for surface in &self.surfaces {
-            let gone = Gone(self.clone());
-            surface.hide();
-            surface.after_hidden(move |surface, _| {
-                surface.leave(&gone.0);
-                drop(gone);
-            });
-        }
-    }
-
-    /// Ends this pick for a newer one, which may use the same surfaces.
-    fn supersede(&self) {
-        let reply = {
-            let mut ending = lock(&self.ending);
-            ending.choice.get_or_insert(Choice::Cancelled);
-            ending.reply.take()
-        };
-        for surface in &self.surfaces {
-            surface.hide();
-        }
-        if let Some(reply) = reply {
-            let _ = reply.send(Choice::Cancelled);
-        }
-    }
-
-    fn one_gone(&self) {
-        let mut ending = lock(&self.ending);
-        ending.on_screen = ending.on_screen.saturating_sub(1);
-        if ending.on_screen == 0
-            && let (Some(reply), Some(choice)) = (ending.reply.take(), ending.choice.clone())
-        {
-            let _ = reply.send(choice);
-        }
-    }
-}
-
-/// Counts one surface off the screen when dropped. Rune drops a hide's
-/// callback unrun when the surface or the connection is lost, and the caller
-/// must hear back then too.
-struct Gone(Arc<Live>);
-
-impl Drop for Gone {
-    fn drop(&mut self) {
-        self.0.one_gone();
-    }
-}
-
-/// One output's part in an open picker.
-#[derive(Clone)]
-struct Pane {
-    live: Arc<Live>,
-    screen: usize,
+fn connected() -> Vec<Connected> {
+    rune::displays()
+        .into_iter()
+        .filter_map(|display| {
+            Some(Connected {
+                name: display.name?,
+                id: display.id?,
+                size: display.size,
+            })
+        })
+        .collect()
 }
 
 #[derive(Default)]
 struct Surface {
     pane: Option<Pane>,
+    /// Its own handle, to ask why it failed.
+    handle: Option<OverlayHandle<Surface>>,
 }
 
 impl Surface {
@@ -345,26 +174,70 @@ impl Surface {
     }
 
     fn act(&mut self, step: impl FnOnce(&mut Session, usize) -> Option<Choice>) {
-        let Some(Pane { live, screen }) = self.pane.clone() else {
-            return;
-        };
-        let (choice, stale) = {
-            let mut session = lock(&live.session);
-            let before = session.scenes();
-            let choice = step(&mut session, screen);
-            let after = session.scenes();
-            let stale: Vec<usize> = (0..after.len())
-                .filter(|&other| other != screen && before[other] != after[other])
-                .collect();
-            (choice, stale)
-        };
-        if let Some(choice) = choice {
-            live.finish(choice);
-            return;
+        if let Some(Pane { live, screen }) = self.pane.clone() {
+            live.act(screen, step);
         }
-        for other in stale {
-            live.surfaces[other].update(|_, _| {});
+    }
+
+    fn failed(&self) {
+        if let (Some(pane), Some(handle)) = (&self.pane, &self.handle) {
+            let why = handle
+                .failure()
+                .unwrap_or_else(|| "the compositor closed it".into());
+            let why = format!("could not show the picker: {why}");
+            pane.live.finish(Choice::Failed(why));
         }
+    }
+}
+
+impl Stage for OverlayHandle<Surface> {
+    fn usable(&self) -> bool {
+        self.availability() != Availability::Unavailable
+    }
+
+    fn show(&self, pane: Pane, display: DisplayId) {
+        self.set_display(DisplayTarget::Id(display));
+        let handle = self.clone();
+        self.update(move |surface, _| {
+            surface.pane = Some(pane);
+            surface.handle = Some(handle);
+        });
+        OverlayHandle::show(self);
+        // On every output: niri gives the keys only to a surface on the
+        // output it has active.
+        self.request_keys();
+        // `on_availability` tells only of changes, and prewarming may have
+        // used one up before there was a pane to hear it. An output that is
+        // asleep commits nothing either, so ask whether the surface failed,
+        // after Rune has recorded it.
+        let handle = self.clone();
+        self.after_committed(move |_, outcome, _| {
+            if outcome.is_not_committed() {
+                let shown = handle.clone();
+                handle.update_if(move |surface, _| {
+                    if !shown.usable() {
+                        surface.failed();
+                    }
+                    false
+                });
+            }
+        });
+    }
+
+    fn hide(&self, gone: Gone) {
+        OverlayHandle::hide(self);
+        self.after_hidden(move |surface, _| {
+            surface.leave(&gone.0);
+            drop(gone);
+        });
+    }
+
+    fn redraw(&self) {
+        self.update(|_, _| {});
+    }
+
+    fn close(&self) {
+        OverlayHandle::close(self);
     }
 }
 
@@ -386,14 +259,8 @@ fn surface() -> OverlaySpec<Surface> {
             true
         })
         .on_availability(|surface: &mut Surface, availability, _| {
-            if availability != Availability::Unavailable {
-                return;
-            }
-            if let Some(Pane { live, screen }) = &surface.pane {
-                let why = live.surfaces[*screen]
-                    .failure()
-                    .unwrap_or_else(|| "the compositor closed it".into());
-                live.finish(Choice::Failed(format!("could not show the picker: {why}")));
+            if availability == Availability::Unavailable {
+                surface.failed();
             }
         })
 }

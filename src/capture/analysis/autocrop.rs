@@ -172,13 +172,16 @@ impl Kind {
     }
 }
 
+/// `(x, y, t)`.
+type PointAt = (f32, f32, u64);
+
 #[derive(Clone, Debug)]
 struct Item {
     kind: Kind,
     t0: u64,
     t1: u64,
-    /// Where the item's weight goes: `(x, y, t)`.
-    pts: Vec<(f32, f32, u64)>,
+    /// Where the item's weight goes.
+    pts: Vec<PointAt>,
     /// What a crop showing the item has to hold.
     bounds: Rect,
     /// Seconds the cursor rested here.
@@ -205,8 +208,6 @@ pub(super) struct Input {
     keyframes: Vec<u64>,
     items: Vec<Item>,
     snapshots: Vec<(u64, Vec<Win>)>,
-    /// Where each keyframe's screen has something on it, for snapping edges.
-    content: Vec<Content>,
 }
 
 /// Which `CONTENT_CELL` cells of a frame have edges in them (text, borders, icons), as an
@@ -259,7 +260,7 @@ fn subsample<T: Clone>(v: &[T], max: usize) -> Vec<T> {
 
 /// The points a stroke's weight is spread over. An arrow is about what it points at, and a
 /// rectangle about what is inside it, not whatever its corners touch.
-fn weight_points(stroke: &Stroke) -> Vec<(f32, f32, u64)> {
+fn weight_points(stroke: &Stroke) -> Vec<PointAt> {
     let pts: Vec<_> = stroke.points.iter().map(|p| (p.x, p.y, p.t)).collect();
     let (Some(&a), Some(&z)) = (pts.first(), pts.last()) else {
         return pts;
@@ -276,7 +277,7 @@ fn weight_points(stroke: &Stroke) -> Vec<(f32, f32, u64)> {
     }
 }
 
-fn corners(b: Rect, t: u64) -> Vec<(f32, f32, u64)> {
+fn corners(b: Rect, t: u64) -> Vec<PointAt> {
     vec![
         (b[0], b[1], t),
         (b[2], b[1], t),
@@ -284,6 +285,24 @@ fn corners(b: Rect, t: u64) -> Vec<(f32, f32, u64)> {
         (b[2], b[3], t),
         ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0, t),
     ]
+}
+
+/// What an event weighs on a crop: its kind, when it ended and where it was.
+fn activity(event: &Event) -> Option<(Kind, u64, Vec<PointAt>)> {
+    match *event {
+        Event::Click { t, x, y, .. } => Some((Kind::Click, t, vec![(x, y, t)])),
+        Event::Drag {
+            t,
+            t1,
+            x0,
+            y0,
+            x1,
+            y1,
+            ..
+        } => Some((Kind::Drag, t1, vec![(x0, y0, t), (x1, y1, t1)])),
+        Event::Scroll { t, x, y, .. } => Some((Kind::Scroll, t, vec![(x, y, t)])),
+        Event::Keys { .. } | Event::AppChange { .. } => None,
+    }
 }
 
 impl Input {
@@ -312,21 +331,9 @@ impl Input {
             });
         }
         for event in events {
-            let (kind, t1, pts) = match event {
-                Event::Click { t, x, y, .. } => (Kind::Click, *t, vec![(*x, *y, *t)]),
-                Event::Drag {
-                    t,
-                    t1,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    ..
-                } => (Kind::Drag, *t1, vec![(*x0, *y0, *t), (*x1, *y1, *t1)]),
-                Event::Scroll { t, x, y, .. } => (Kind::Scroll, *t, vec![(*x, *y, *t)]),
-                Event::Keys { .. } | Event::AppChange { .. } => continue,
-            };
-            input.push(kind, event.time(), t1, pts, 0.0, None);
+            if let Some((kind, t1, pts)) = activity(event) {
+                input.push(kind, event.time(), t1, pts, 0.0, None);
+            }
         }
         input.push_cursor(&session.cursor);
         input
@@ -337,7 +344,7 @@ impl Input {
         kind: Kind,
         t0: u64,
         t1: u64,
-        pts: Vec<(f32, f32, u64)>,
+        pts: Vec<PointAt>,
         dwell: f32,
         keyframe: Option<usize>,
     ) {
@@ -376,6 +383,19 @@ impl Input {
         for (k, shown) in on.iter().enumerate() {
             for &stroke in shown.iter().flat_map(|&m| &marks[m].strokes) {
                 self.items[stroke].keyframe = Some(k);
+            }
+        }
+    }
+
+    /// Gives the click or drag that called for keyframe `k` to its crop alone: the keyframe comes
+    /// a moment after it, so by time it may be nearer to the one before.
+    fn pin_action(&mut self, k: usize, action: &Event) {
+        let Some((kind, _, pts)) = activity(action) else {
+            return;
+        };
+        for item in &mut self.items {
+            if item.kind == kind && item.pts == pts {
+                item.keyframe = Some(k);
             }
         }
     }
@@ -436,7 +456,8 @@ pub struct Crop {
     pub reason: String,
     /// The apps the crop is about.
     pub apps: Vec<String>,
-    /// The activity itself: deliberate input, where the cursor rested, what a click changed.
+    /// The activity itself: deliberate input, where the cursor rested, what a click changed, and
+    /// the dialog it was in.
     need: Option<Rect>,
     /// The window a Focus crop sits in: its edges may grow up to here to finish lines of text.
     within: Option<Rect>,
@@ -490,7 +511,12 @@ struct Ctx<'a> {
     sh: f32,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    fn new(input: &'a Input, s: &'a Settings) -> Self {
+        let [sw, sh] = input.screen;
+        Self { input, s, sw, sh }
+    }
+
     fn slice(&self, k: usize) -> [u64; 2] {
         let kfs = &self.input.keyframes;
         let t = kfs[k];
@@ -930,9 +956,9 @@ impl Ctx<'_> {
                 reason.push_str(why);
             }
         }
-        if let Some(own) = own {
-            // A Focus crop may not shrink back into its window past the panel.
-            within = union(within, own);
+        // A Focus crop may not shrink back into its window past any of these.
+        for part in [input, dialogs, own].into_iter().flatten() {
+            within = union(within, clip01(part));
         }
         rect = self.finish_in(rect, within);
         if rect == FULL {
@@ -943,7 +969,10 @@ impl Ctx<'_> {
             kind,
             reason,
             apps: crop_apps,
-            need: activity,
+            need: match (activity, dialogs) {
+                (Some(a), Some(b)) => Some(union(a, b)),
+                (a, b) => a.or(b),
+            },
             within: (kind == CropKind::Focus).then_some(within),
         })
     }
@@ -1087,7 +1116,7 @@ impl Ctx<'_> {
     }
 
     /// Moves a crop's edges off the text and controls they cut through.
-    fn refine(&self, crop: &Crop, content: &Content) -> Rect {
+    fn refine(&self, crop: &mut Crop, content: &Content) {
         let r = crop.rect;
         let mid = [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
         let keep = crop
@@ -1097,18 +1126,16 @@ impl Ctx<'_> {
         if let Some(grown) = self.reach_content(refined, content, keep) {
             refined = self.snap(grown, content, keep);
         }
-        self.full_or(self.finish_lines(refined, content, crop.within.unwrap_or(FULL)))
+        crop.rect = self.full_or(self.finish_lines(refined, content, crop.within.unwrap_or(FULL)));
+        if crop.rect == FULL {
+            crop.kind = CropKind::Full;
+        }
     }
 }
 
-/// The crop for every keyframe of `input`.
-fn compute(input: &Input, settings: &Settings) -> Vec<Crop> {
-    let ctx = Ctx {
-        input,
-        s: settings,
-        sw: input.screen[0],
-        sh: input.screen[1],
-    };
+/// The crop for every keyframe of `ctx.input`, before its edges are refined.
+fn compute(ctx: &Ctx) -> Vec<Crop> {
+    let (input, settings) = (ctx.input, ctx.s);
     let n = input.keyframes.len();
     let raw: Vec<Option<Crop>> = (0..n).map(|k| ctx.crop(k)).collect();
     let mut out: Vec<Crop> = (0..n)
@@ -1140,13 +1167,7 @@ fn compute(input: &Input, settings: &Settings) -> Vec<Crop> {
         }
         start = end;
     }
-    for (k, crop) in out.iter_mut().enumerate() {
-        if matches!(crop.kind, CropKind::Focus | CropKind::Activity)
-            && crop.rect != FULL
-            && let Some(content) = input.content.get(k)
-        {
-            crop.rect = ctx.refine(crop, content);
-        }
+    for crop in &mut out {
         if crop.rect == FULL {
             crop.kind = CropKind::Full;
         }
@@ -1177,11 +1198,13 @@ fn label(crops: &[Crop]) -> Option<String> {
     })
 }
 
-/// One keyframe to crop: when it is, the sample nearest to it, and the marks it shows.
+/// One keyframe to crop: when it is, the sample nearest to it, the marks it shows, and the
+/// click or drag that called for it.
 pub(super) struct View {
     pub t: u64,
     pub screen: usize,
     pub marks: Vec<usize>,
+    pub action: Option<Event>,
 }
 
 /// A crop per keyframe and the summary's label for them, or `None` when no keyframe is worth
@@ -1209,17 +1232,29 @@ pub(super) fn crops_for(
     input.push_changes(&changes);
     let on: Vec<Vec<usize>> = views.iter().map(|view| view.marks.clone()).collect();
     input.pin_ink(marks, &on);
-    input.content = views
-        .iter()
-        .map(|view| Content::new(candidates, &candidates.screens[view.screen], overlay))
-        .collect();
-    let crops = compute(&input, &settings);
+    for (k, view) in views.iter().enumerate() {
+        if let Some(action) = &view.action {
+            input.pin_action(k, action);
+        }
+    }
+    let ctx = Ctx::new(&input, &settings);
+    let mut crops = compute(&ctx);
+    for (crop, view) in crops.iter_mut().zip(views) {
+        if matches!(crop.kind, CropKind::Focus | CropKind::Activity) {
+            // Megabytes each on a big monitor, so only one exists at a time.
+            let content = Content::new(candidates, &candidates.screens[view.screen], overlay);
+            ctx.refine(crop, &content);
+        }
+    }
     let label = label(&crops)?;
     Some((crops, label))
 }
 
 /// The pixel rect `[x, y, w, h]` of `r` in a `width`×`height` frame.
 pub fn pixel_rect(r: Rect, width: u32, height: u32) -> [u32; 4] {
+    if width == 0 || height == 0 {
+        return [0; 4];
+    }
     let (w, h) = (width as f32, height as f32);
     // A hair of tolerance so 0.6 × 100 = 60.000004 doesn't take an extra column.
     const E: f32 = 1e-3;
@@ -1307,7 +1342,7 @@ mod tests {
             on[nearest.unwrap()].push(m);
         }
         input.pin_ink(&marks, &on);
-        compute(&input, &Settings::default())
+        compute(&Ctx::new(&input, &Settings::default()))
     }
 
     /// In logical units, rounded.
@@ -1429,6 +1464,50 @@ mod tests {
         assert_eq!(units(crop.rect), [0, 0, 900, 1_117]);
     }
 
+    /// The only keyframe's crop, before and after its edges are refined against a blank screen.
+    fn blank_crops(session: &Session) -> [Crop; 2] {
+        let mut input = input(session, &[1_100]);
+        input.pin_ink(
+            &marks_of(&session.strokes, SCREEN),
+            &[(0..session.strokes.len()).collect()],
+        );
+        let settings = Settings::default();
+        let ctx = Ctx::new(&input, &settings);
+        let raw = compute(&ctx).remove(0);
+        let mut refined = raw.clone();
+        ctx.refine(&mut refined, &content(&solid(0, 1728, 1117, 30)));
+        [raw, refined]
+    }
+
+    #[test]
+    fn a_crop_inside_a_big_window_keeps_ink_that_starts_outside_it() {
+        let editor = window(1, "Editor", [432.0, 0.0, 1296.0, 1117.0], true);
+        let mut session = session(&[], &at(0, vec![editor]));
+        session.strokes = vec![stroke(Tool::Arrow, 900, 1_000, &[[0.15, 0.5], [0.5, 0.5]])];
+        for crop in blank_crops(&session) {
+            assert_eq!(crop.kind, CropKind::Focus);
+            assert!(contains(crop.rect, [0.15, 0.5, 0.5, 0.5]), "{crop:?}");
+        }
+    }
+
+    #[test]
+    fn a_crop_inside_a_big_window_keeps_a_dialog_that_hangs_off_it() {
+        let dialog = WindowEntry {
+            floating: true,
+            ..window(2, "Editor", [1_000.0, 300.0, 600.0, 400.0], true)
+        };
+        let editor = window(1, "Editor", [0.0, 0.0, 1_200.0, 1117.0], false);
+        let session = session(&[click(1_000, 0.6, 0.35)], &at(0, vec![dialog, editor]));
+        for crop in blank_crops(&session) {
+            assert_eq!(crop.kind, CropKind::Focus);
+            let [x0, y0, x1, y1] = units(crop.rect);
+            assert!(
+                x0 <= 1_000 && y0 <= 300 && x1 >= 1_600 && y1 >= 700,
+                "{crop:?}"
+            );
+        }
+    }
+
     /// Crops for a click and resting cursor at (0.1, 0.8) in keyframe 0 and keyframe 1's
     /// `change`, with one window at `bounds`.
     fn crops_with_change(bounds: [f64; 4], change: Rect) -> Vec<Crop> {
@@ -1518,7 +1597,7 @@ mod tests {
         let region = settings(TargetMode::Region, 2400.0, 1300.0).unwrap();
         let mut session = session(&[click(1_000, 0.5, 0.5)], &[]);
         session.target = target(TargetMode::Region, 2400.0, 1300.0);
-        let crop = compute(&input(&session, &[1_000]), &region).remove(0);
+        let crop = compute(&Ctx::new(&input(&session, &[1_000]), &region)).remove(0);
         let r = crop.rect;
         let (w, h) = ((r[2] - r[0]) * 2400.0, (r[3] - r[1]) * 1300.0);
         assert!(w >= 959.0 && h >= 599.0, "{w} × {h}");
@@ -1623,5 +1702,14 @@ mod tests {
         let out = crop_frame(&short, FULL);
         assert_eq!(out.rgba.len(), 100 * 50 * 4);
         assert_eq!(out.rgba[100 * 40 * 4], 0);
+    }
+
+    #[test]
+    fn a_frame_without_pixels_crops_to_nothing() {
+        for (width, height) in [(0, 0), (0, 50), (100, 0)] {
+            assert_eq!(pixel_rect([0.1, 0.1, 0.9, 0.9], width, height), [0; 4]);
+            let out = crop_frame(&solid(0, width, height, 0), FULL);
+            assert_eq!((out.width, out.height, out.rgba.len()), (0, 0, 0));
+        }
     }
 }

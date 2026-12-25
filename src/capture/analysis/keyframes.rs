@@ -98,6 +98,8 @@ fn region_diff(a: &Grid, b: &Grid, rect: [f32; 4], overlay: Option<&Mask>) -> f3
 pub(super) struct Selected {
     pub keyframe: Keyframe,
     pub screen: usize,
+    /// The click or drag that called for it.
+    pub action: Option<Event>,
 }
 
 struct Candidate {
@@ -109,6 +111,7 @@ struct Candidate {
     reason: KeyframeReason,
     marks: Vec<usize>,
     event: String,
+    action: Option<Event>,
     /// A spoken cue that found the change it points at.
     snapped: bool,
 }
@@ -125,7 +128,7 @@ const CLAUSE_GAP_MS: u64 = 1_500;
 const CUE_NOVELTY: f32 = 0.03;
 /// A difference this big between two samples is a transition.
 const TRANSITION: f32 = 0.08;
-/// Less than this between two samples is video noise.
+/// Two samples closer than this show the same view, apart from video noise.
 const NOISE: f32 = 0.004;
 /// Marks share a keyframe while the screen around their ink (`INK_CONTEXT` beyond it, as a
 /// fraction of the frame) differs from the latest one's by less than this.
@@ -575,6 +578,7 @@ pub(super) fn select_keyframes(
             reason,
             marks: Vec::new(),
             event,
+            action: None,
             snapped: false,
         }
     };
@@ -612,6 +616,7 @@ pub(super) fn select_keyframes(
                     .collect::<Vec<_>>()
                     .join("; "),
                 marks: group,
+                action: None,
                 snapped: false,
             }
         })
@@ -632,13 +637,14 @@ pub(super) fn select_keyframes(
             .nearest(end.saturating_add(250))
             .max(first_after.min(screens.len() - 1));
         let score = 60.0 + 30.0 * differ(before, after);
-        candidates.push(sample(
-            after,
-            (t, end),
-            score,
-            KeyframeReason::Click,
-            describe_event(event),
-        ));
+        let reason = KeyframeReason::Click;
+        let mut candidate = sample(after, (t, end), score, reason, describe_event(event));
+        candidate.action = Some(event.clone());
+        if first_after == screens.len() {
+            // The last sample is from before the action, but the video goes on.
+            candidate.t = end.saturating_add(250).min(recording.end());
+        }
+        candidates.push(candidate);
     }
     let transitions = transitions(recording, &deltas);
     // A mark group's keyframe already shows the screen its marks were drawn on.
@@ -787,9 +793,14 @@ pub(super) fn select_keyframes(
     });
     selected.sort_by_key(|candidate| candidate.t);
     // Output that grows a line at a time never registers as a transition, yet it can end far from
-    // every chosen frame. With a slot to spare, keep the view where the screen last settled.
+    // every chosen frame. With a slot to spare, keep the view where the screen last settled:
+    // since when it has looked as it does at the end, however small the steps towards that were.
+    let last = screens.len() - 1;
     if selected.len() < base
-        && let Some(settled) = deltas.iter().rposition(|&d| d > NOISE).map(|i| i + 1)
+        && let Some(settled) = (0..last)
+            .rev()
+            .find(|&i| differ(i, last) > NOISE)
+            .map(|i| i + 1)
         && selected
             .last()
             .is_some_and(|last| last.t < screens[settled].t)
@@ -815,6 +826,7 @@ pub(super) fn select_keyframes(
             }
             Selected {
                 screen: candidate.screen,
+                action: candidate.action,
                 keyframe: Keyframe {
                     index,
                     t: candidate.t,
@@ -898,12 +910,7 @@ fn cover_long_stretches(
             Some(*sum)
         }))
         .collect();
-    let screens = &recording.candidates.screens;
-    let end = screens
-        .last()
-        .map_or(0, |screen| screen.t)
-        .max(words.last().map_or(0, |w| w.0))
-        + 1;
+    let end = recording.end().max(words.last().map_or(0, |w| w.0)) + 1;
     let size = |(a, b): (u64, u64)| {
         let said = counted[words.partition_point(|w| w.0 < b)]
             - counted[words.partition_point(|w| w.0 < a)];
@@ -1016,6 +1023,18 @@ mod tests {
         transcript: &Transcript,
         budget: usize,
     ) -> (Vec<Keyframe>, Vec<Mark>) {
+        let end = frames.last().map_or(0, |f| f.t);
+        select_until(end, frames, strokes, events, transcript, budget)
+    }
+
+    fn select_until(
+        duration_ms: u64,
+        frames: &[Frame],
+        strokes: &[Stroke],
+        events: &[Event],
+        transcript: &Transcript,
+        budget: usize,
+    ) -> (Vec<Keyframe>, Vec<Mark>) {
         let mut candidates = Candidates::new(&target(TargetMode::Display, 640.0, 360.0));
         candidates.extend(frames);
         let look = OverlayLook::default();
@@ -1028,7 +1047,7 @@ mod tests {
                 size: SIZE,
             },
             transcript,
-            duration_ms: frames.last().map_or(0, |f| f.t),
+            duration_ms,
         };
         let mut marks = marks_of(strokes, SIZE);
         let selected = select_keyframes(&recording, &mut marks, events, budget);
@@ -1536,6 +1555,67 @@ mod tests {
             marks[0].description
         );
         assert_eq!(selected[0].event, marks[0].description);
+    }
+
+    #[test]
+    fn a_mark_made_after_the_last_sample_keeps_its_keyframe() {
+        let frames: Vec<_> = (0..=10).map(|i| frame(i * 200, 128)).collect();
+        let strokes = [pin(500), pin(2_050)];
+        let (selected, _) = select_until(2_190, &frames, &strokes, &[], &silent(), 6);
+        assert_eq!(times(&selected), [620, 2_170]);
+    }
+
+    #[test]
+    fn a_click_after_the_last_sample_is_kept_from_after_it_happened() {
+        let frames: Vec<_> = (0..=5).map(|i| frame(i * 200, 128)).collect();
+        let drag = Event::Drag {
+            t: 900,
+            t1: 1_050,
+            x0: 0.2,
+            y0: 0.2,
+            x1: 0.5,
+            y1: 0.5,
+            button: crate::capture::model::Button::Left,
+        };
+        for event in [click(1_050, 0.5, 0.5), drag] {
+            let at = |duration| {
+                let events = [event.clone()];
+                times(&select_until(duration, &frames, &[], &events, &silent(), 6).0)
+            };
+            assert_eq!(at(1_190), [1_190]);
+            assert_eq!(at(5_000), [1_300]);
+        }
+    }
+
+    /// Output that grows a few cells at a time, then video noise until the end.
+    #[test]
+    fn slow_output_keeps_its_final_view_from_when_it_settled() {
+        let painted = |i: u64| {
+            let mut frame = frame(i * 200, 40);
+            let rgba = std::sync::Arc::make_mut(&mut frame.rgba);
+            for (n, pixel) in rgba.chunks_mut(4).enumerate() {
+                if n < 4 * i.min(200) as usize {
+                    pixel[..3].fill(220);
+                }
+                if i > 200 && (n as u64 + i).is_multiple_of(5) {
+                    pixel[..3].iter_mut().for_each(|c| *c += 1);
+                }
+            }
+            frame
+        };
+        let frames: Vec<_> = (0..=260).map(painted).collect();
+        let transcript = spoken(&[(300, "Running."), (43_000, "It"), (43_300, "failed.")]);
+        let selected = select(&frames, &[click(100, 0.9, 0.9)], &transcript, 6);
+        assert_eq!(selected.len(), 2, "{:?}", times(&selected));
+        assert!(
+            (39_000..=40_200).contains(&selected[1].t),
+            "{:?}",
+            times(&selected)
+        );
+        assert_eq!(selected[1].said.as_deref(), Some("It failed."));
+        // Noise alone is nothing new.
+        let still = select(&frames[201..], &[click(40_300, 0.9, 0.9)], &silent(), 6);
+        assert_eq!(still.len(), 1);
     }
 
     #[test]
