@@ -43,8 +43,12 @@ impl Click {
     }
 
     fn over(&self, now: f64) -> bool {
+        let last_ring = match self.button {
+            Button::Right => SECOND,
+            Button::Left | Button::Middle => 0.0,
+        };
         self.released()
-            .is_some_and(|at| now >= at + RIPPLE + SECOND)
+            .is_some_and(|at| now >= at + RIPPLE + last_ring)
     }
 
     fn moving(&self, now: f64) -> bool {

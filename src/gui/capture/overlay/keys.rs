@@ -10,7 +10,7 @@ use std::fmt;
 use rune::{Color, El, Shadow, Spring, TextStyle, el, row, text};
 
 use super::super::super::controls::Paint;
-use super::spring::Track;
+use super::spring::{OPACITY, Track};
 
 /// How many labels show at once.
 const MOST: usize = 3;
@@ -156,15 +156,15 @@ impl Keys {
             plate.width.target = width;
             return;
         }
-        let mut presence = Track::at(0.0);
+        let mut presence = Track::new(0.0, OPACITY);
         presence.target = 1.0;
         self.plates.push(Plate {
             label,
             shown,
             until,
             presence,
-            row: Track::at(0.0),
-            width: Track::at(width),
+            row: Track::new(0.0, (PLATE_H + GAP) * fit.scale),
+            width: Track::new(width, 1.0),
         });
         self.stack();
     }

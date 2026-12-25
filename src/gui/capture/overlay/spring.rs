@@ -10,20 +10,33 @@ pub(super) struct Track {
     pub(super) x: f32,
     v: f32,
     pub(super) target: f32,
+    /// How many points on screen the value moves something by, from 0 to 1.
+    reach: f32,
 }
 
+/// Closer to its target than this many points, and slower than this many a
+/// second, a value has arrived: what is left would only draw the same again.
+const ARRIVED: f32 = 0.2;
+const ARRIVED_SPEED: f32 = 4.0;
+/// What an opacity counts as: a step of one in 255 is about a fifth of a point.
+pub(super) const OPACITY: f32 = 50.0;
+
 impl Track {
-    pub(super) const fn at(x: f32) -> Self {
+    /// Rests at `x`. `reach` is how many points something moves on screen when
+    /// the value goes from 0 to 1.
+    pub(super) const fn new(x: f32, reach: f32) -> Self {
         Self {
             x,
             v: 0.0,
             target: x,
+            reach,
         }
     }
 
     /// Moves on and says whether it still moves.
     pub(super) fn step(&mut self, spring: Spring, dt: f32) -> bool {
-        if (self.x - self.target).abs() < 1e-3 && self.v.abs() < 1e-2 {
+        let left = (self.x - self.target).abs() * self.reach;
+        if left < ARRIVED && self.v.abs() * self.reach < ARRIVED_SPEED {
             self.x = self.target;
             self.v = 0.0;
             return false;
@@ -33,6 +46,6 @@ impl Track {
     }
 
     pub(super) fn settle(&mut self) {
-        *self = Self::at(self.target);
+        *self = Self::new(self.target, self.reach);
     }
 }
