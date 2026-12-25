@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -149,7 +149,63 @@ impl Outbox {
     }
 }
 
-pub(super) type SharedClock = Arc<Mutex<Option<CaptureClock>>>;
+/// The recording's clock, which callers pause and resume while the engine is
+/// busy. It keeps every pause for the engine to handle, however late that is.
+#[derive(Clone, Default)]
+pub(super) struct SharedClock(Arc<Mutex<Timeline>>);
+
+#[derive(Default)]
+struct Timeline {
+    clock: Option<CaptureClock>,
+    /// The capture time of each pause so far.
+    pauses_ns: Vec<u64>,
+}
+
+impl SharedClock {
+    fn lock(&self) -> MutexGuard<'_, Timeline> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `None` before the first picture.
+    pub fn get(&self) -> Option<CaptureClock> {
+        self.lock().clock.clone()
+    }
+
+    fn start(&self, start_ns: u64) {
+        self.lock().clock = Some(CaptureClock::new(start_ns));
+    }
+
+    /// Returns the clock, and whether this changed it.
+    pub fn pause(&self, at_ns: u64) -> Result<(CaptureClock, bool)> {
+        let mut timeline = self.lock();
+        let clock = timeline.clock.as_mut().context(NOT_STARTED)?;
+        let changes = !clock.is_paused();
+        clock.pause(at_ns);
+        let clock = clock.clone();
+        if changes {
+            // Capture time stands still from here on.
+            timeline.pauses_ns.push(clock.elapsed_ns(u64::MAX));
+        }
+        Ok((clock, changes))
+    }
+
+    /// The same for the end of a pause.
+    pub fn resume(&self, at_ns: u64) -> Result<(CaptureClock, bool)> {
+        let mut timeline = self.lock();
+        let clock = timeline.clock.as_mut().context(NOT_STARTED)?;
+        let changes = clock.is_paused();
+        clock.resume(at_ns);
+        Ok((clock.clone(), changes))
+    }
+
+    /// The clock, and the pauses after the first `known`.
+    fn since(&self, known: usize) -> (Option<CaptureClock>, Vec<u64>) {
+        let timeline = self.lock();
+        (timeline.clock.clone(), timeline.pauses_ns[known..].to_vec())
+    }
+}
+
+const NOT_STARTED: &str = "the recording has not started";
 
 struct Track {
     source: Source,
@@ -179,9 +235,13 @@ pub(super) struct Engine {
     held: Option<Vec<Picture>>,
     /// Every input from before this moment has been handled.
     seen_ns: u64,
-    /// When a pause was first seen, until everything before it is in the file.
-    pausing_ns: Option<u64>,
-    was_paused: bool,
+    /// How many pauses were handled.
+    pauses: usize,
+    /// Whether what came before the last one still has to be put in the file,
+    /// and since when that can be.
+    pausing: Option<Option<u64>>,
+    /// When the picture was gone; the movie then ends there.
+    gone_ns: Option<u64>,
     /// Kept to repeat, and when it was last shown.
     shown: Option<(Frame, u64)>,
     /// How much sound the movie has, in samples of capture time.
@@ -206,7 +266,7 @@ pub(super) struct Parts {
     pub hold: bool,
 }
 
-enum End {
+pub(super) enum End {
     Stop { at_ns: u64 },
     Cancel,
 }
@@ -240,8 +300,9 @@ impl Engine {
                 .collect(),
             held: parts.hold.then(Vec::new),
             seen_ns: 0,
-            pausing_ns: None,
-            was_paused: false,
+            pauses: 0,
+            pausing: None,
+            gone_ns: None,
             shown: None,
             heard: 0,
             ended_early: None,
@@ -250,7 +311,7 @@ impl Engine {
 
     /// Runs until told to stop. `None` after a cancel.
     pub fn run(mut self) -> Result<Option<Recording>> {
-        let (end, mut failure) = match self.record() {
+        let (end, failure) = match self.record() {
             Ok(end) => {
                 self.control.stop();
                 (end, None)
@@ -269,9 +330,20 @@ impl Engine {
         if failure.is_none() {
             self.await_last_sound(at_ns);
             self.close();
+        }
+        self.end(at_ns, failure).map(Some)
+    }
+
+    /// Ends the files at `at_ns`, whatever they already have.
+    pub(super) fn end(
+        mut self,
+        at_ns: u64,
+        mut failure: Option<anyhow::Error>,
+    ) -> Result<Recording> {
+        if failure.is_none() {
             failure = self.take_the_rest(at_ns).err();
         }
-        let clock = self.clock();
+        let clock = self.handle_pauses();
         // What is stamped with the end itself is not in the recording.
         let end_ns = clock.as_ref().map_or(0, |clock| clock.elapsed_ns(at_ns));
         self.movie.take_back(end_ns);
@@ -281,40 +353,29 @@ impl Engine {
             let why = why.unwrap_or_else(|| "there was no picture to keep".to_owned());
             bail!("nothing was recorded: {why}");
         };
-        // The movie's clock is coarser than ours by some microseconds.
-        let is_past =
-            self.movie.written_ns() > end_ns + 12_000 || self.heard > ns_to_samples(end_ns);
+        let is_past = self.movie.is_past(end_ns) || self.heard > ns_to_samples(end_ns);
         if failure.is_none() {
-            failure = self.write_up_to(end_ns).err();
+            failure = self.write_up_to(&clock, end_ns).err();
         }
         if failure.is_none() && !is_past {
             match self.movie.finish(end_ns) {
-                Ok(()) => return self.report(clock, end_ns).map(Some),
+                Ok(()) => return self.report(clock, end_ns),
                 Err(err) => failure = Some(err),
             }
         }
-        self.cut(clock, end_ns, failure).map(Some)
+        self.cut(clock, end_ns, failure)
     }
 
     /// Gives the movie everything there is from before `end_ns`.
-    fn write_up_to(&mut self, end_ns: u64) -> Result<()> {
-        if let Some(clock) = self.clock() {
-            for track in &mut self.tracks {
-                track.aligned.settle_all(&clock);
-                track.aligned.pad_to(ns_to_samples(end_ns));
-            }
+    fn write_up_to(&mut self, clock: &CaptureClock, end_ns: u64) -> Result<()> {
+        for track in &mut self.tracks {
+            track.aligned.settle_all(clock);
+            track.aligned.pad_to(ns_to_samples(end_ns));
         }
         self.write_audio(ns_to_samples(end_ns))?;
-        // After a pause, the last picture may have been written as ending
-        // there, with none since.
-        let shown_until = self.movie.written_ns();
-        if !self.movie.is_open_ended()
-            && shown_until < end_ns
-            && let Some((frame, _)) = &self.shown
-        {
-            self.movie.show(frame, shown_until)?;
-        }
-        Ok(())
+        // After a pause the last picture is written as ending there, and none
+        // may have come since.
+        self.movie.hold_last(end_ns)
     }
 
     /// The narration ends with the movie whatever became of that.
@@ -342,16 +403,36 @@ impl Engine {
         let Self { movie, shown, .. } = self;
         let encoder = movie.encoder();
         // The pictures' memory goes after the encoder that used it.
-        let marks = movie.finish_in_fragments(end_ns);
+        let (marks, written) = movie.finish_in_fragments(end_ns);
+        if let Err(err) = written {
+            warn!(
+                err = format!("{err:#}"),
+                "a part of the movie was not written"
+            );
+            self.ended_early.get_or_insert(format!("{err:#}"));
+        }
         drop(shown);
-        let recover::Cut { info, pictures } = recover::cut(&self.movie_path, &marks, end_ns)
-            .with_context(|| {
-                let why = self.ended_early.as_deref().unwrap_or("it was stopped late");
-                format!(
-                    "nothing playable was saved to {}: {why}",
-                    self.movie_path.display()
-                )
-            })?;
+        let recover::Cut {
+            info,
+            pictures,
+            sounds,
+            failure,
+        } = recover::cut(&self.movie_path, &marks, end_ns).with_context(|| {
+            let why = self.ended_early.as_deref().unwrap_or("it was stopped late");
+            format!(
+                "nothing playable was saved to {}: {why}",
+                self.movie_path.display()
+            )
+        })?;
+        if let Some(err) = failure {
+            self.ended_early.get_or_insert(format!("{err:#}"));
+        }
+        // Of a very short recording there can be no sound.
+        let mut tracks = self.layout;
+        tracks.retain(|track| sounds.get(track.index).is_some_and(|there| *there));
+        for (index, track) in tracks.iter_mut().enumerate() {
+            track.index = index;
+        }
         info!(
             duration_ms = info.duration_ms,
             pictures,
@@ -366,7 +447,7 @@ impl Engine {
             width: info.width,
             height: info.height,
             encoder,
-            audio_tracks: self.layout,
+            audio_tracks: tracks,
             pictures,
             dropped: self.control.dropped.load(Ordering::Relaxed),
             clock,
@@ -427,8 +508,6 @@ impl Engine {
     fn record(&mut self) -> Result<End> {
         let opened_ns = monotonic_ns();
         let mut capturing = false;
-        // Set when the picture is gone; the movie then ends there.
-        let mut last_ns = None;
         loop {
             if !capturing
                 && (self.tracks.iter().all(|track| track.begun || track.lost)
@@ -437,8 +516,9 @@ impl Engine {
                 capturing = true;
                 self.control.capture();
             }
+            // Everything from before this has been queued by now.
+            let now_ns = monotonic_ns();
             let mut caught_up = false;
-            let before_ns = monotonic_ns();
             for turn in 0..MOST_INPUTS {
                 let input = if turn == 0 {
                     self.inputs.recv_timeout(TICK)
@@ -446,49 +526,80 @@ impl Engine {
                     self.inputs.try_recv()
                 };
                 match input {
-                    Ok(Input::Stop { at_ns }) => {
-                        return Ok(End::Stop {
-                            at_ns: last_ns.unwrap_or(u64::MAX).min(at_ns),
-                        });
+                    Ok(input) => {
+                        if let Some(end) = self.take(input)? {
+                            return Ok(end);
+                        }
                     }
-                    Ok(Input::Cancel) => return Ok(End::Cancel),
-                    Ok(Input::Picture(picture)) => self.show(picture)?,
-                    Ok(Input::ScreenEnded(result)) => {
-                        let error = match result {
-                            Ok(()) => "the screen capture stopped".to_owned(),
-                            Err(err) => format!("{err:#}"),
-                        };
-                        last_ns = Some(monotonic_ns());
-                        self.fail(error);
-                        // Nobody will hear the sound after the last picture.
-                        self.listeners.clear();
-                    }
-                    Ok(Input::Heard(source, heard)) => self.hear(source, heard),
-                    Ok(Input::Begin) => self.begin()?,
                     Err(RecvTimeoutError::Timeout) => {
                         caught_up = true;
-                        self.seen_ns = self.seen_ns.max(before_ns);
                         break;
                     }
                     Err(RecvTimeoutError::Disconnected) => bail!("the recorder was abandoned"),
                 }
             }
-            if last_ns.is_none() {
-                // A repeat is stamped with the present, so one made while
-                // pictures wait would jump ahead of them.
-                if caught_up && self.inputs.stop_ns() == u64::MAX {
-                    self.repeat()?;
-                }
-                self.tick()?;
-            }
+            self.advance(now_ns, caught_up)?;
         }
     }
 
-    fn clock(&self) -> Option<CaptureClock> {
-        self.clock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    pub(super) fn take(&mut self, input: Input) -> Result<Option<End>> {
+        match input {
+            Input::Stop { at_ns } => {
+                return Ok(Some(End::Stop {
+                    at_ns: self.gone_ns.unwrap_or(u64::MAX).min(at_ns),
+                }));
+            }
+            Input::Cancel => return Ok(Some(End::Cancel)),
+            Input::Picture(picture) => self.show(picture)?,
+            Input::ScreenEnded(result) => {
+                let error = match result {
+                    Ok(()) => "the screen capture stopped".to_owned(),
+                    Err(err) => format!("{err:#}"),
+                };
+                self.gone_ns = Some(monotonic_ns());
+                self.fail(error);
+                // Nobody will hear the sound after the last picture.
+                self.listeners.clear();
+            }
+            Input::Heard(source, heard) => self.hear(source, heard),
+            Input::Begin => self.begin()?,
+        }
+        Ok(None)
+    }
+
+    /// Brings the files up to `now_ns`. `caught_up` tells that every input from
+    /// before then was taken.
+    pub(super) fn advance(&mut self, now_ns: u64, caught_up: bool) -> Result<()> {
+        if caught_up {
+            self.seen_ns = self.seen_ns.max(now_ns);
+        }
+        if self.gone_ns.is_some() {
+            return Ok(());
+        }
+        // A repeat is stamped with the present, so one made while pictures wait
+        // would jump ahead of them.
+        if caught_up && self.inputs.stop_ns() == u64::MAX {
+            self.repeat(now_ns)?;
+        }
+        self.tick(now_ns)
+    }
+
+    /// Handles the pauses since the last time, in order, and returns the clock
+    /// with them in it. This comes before anything that puts pictures or sound
+    /// on capture time or in the file.
+    fn handle_pauses(&mut self) -> Option<CaptureClock> {
+        let (clock, pauses_ns) = self.clock.since(self.pauses);
+        for end_ns in pauses_ns {
+            self.pauses += 1;
+            self.pausing = Some(None);
+            // What came after the pause but before word of it.
+            self.movie.take_back(end_ns);
+            self.shown.take_if(|(_, at)| *at >= end_ns);
+            for track in &mut self.tracks {
+                track.aligned.take_back(ns_to_samples(end_ns));
+            }
+        }
+        clock
     }
 
     /// Records what was held back, except for what a pause has taken out since.
@@ -500,18 +611,12 @@ impl Engine {
     }
 
     fn show(&mut self, picture: Picture) -> Result<()> {
-        let clock = {
-            let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
-            match &*clock {
-                Some(clock) => clock.clone(),
-                None => {
-                    let start_ns = picture.at_ns;
-                    info!(start_ns, "recording started");
-                    let _ = self.events.send(Event::Started { start_ns });
-                    clock.insert(CaptureClock::new(start_ns)).clone()
-                }
-            }
-        };
+        if self.clock.get().is_none() {
+            let start_ns = picture.at_ns;
+            info!(start_ns, "recording started");
+            self.clock.start(start_ns);
+            let _ = self.events.send(Event::Started { start_ns });
+        }
         if picture.at_ns >= self.inputs.stop_ns() {
             return Ok(());
         }
@@ -519,7 +624,10 @@ impl Engine {
             held.push(picture);
             return Ok(());
         }
-        let Some(at) = clock.at_ns(picture.at_ns) else {
+        let Some(at) = self
+            .handle_pauses()
+            .and_then(|clock| clock.at_ns(picture.at_ns))
+        else {
             return Ok(());
         };
         // After a pause from the very start, the first picture comes a moment
@@ -559,9 +667,9 @@ impl Engine {
     }
 
     /// Shows the last picture again if it has been up for long.
-    fn repeat(&mut self) -> Result<()> {
-        if let (Some(clock), Some((frame, at))) = (self.clock(), &mut self.shown) {
-            let due = clock.elapsed_ns(monotonic_ns().saturating_sub(REPEAT_BEHIND_NS));
+    fn repeat(&mut self, now_ns: u64) -> Result<()> {
+        if let (Some(clock), Some((frame, at))) = (self.handle_pauses(), &mut self.shown) {
+            let due = clock.elapsed_ns(now_ns.saturating_sub(REPEAT_BEHIND_NS));
             if due >= *at + REPEAT_EVERY_NS {
                 self.movie.show(frame, due)?;
                 *at = due;
@@ -570,8 +678,8 @@ impl Engine {
         Ok(())
     }
 
-    fn tick(&mut self) -> Result<()> {
-        let Some(clock) = self.clock() else {
+    fn tick(&mut self, now_ns: u64) -> Result<()> {
+        let Some(clock) = self.handle_pauses() else {
             let from = self.seen_ns.saturating_sub(AUDIO_BEFORE_START_NS);
             for track in &mut self.tracks {
                 track.aligned.forget_before(from);
@@ -582,8 +690,7 @@ impl Engine {
             return Ok(());
         }
         let stop_ns = self.inputs.stop_ns();
-        let over_ns = monotonic_ns().saturating_sub(TAKE_BACK_NS).min(stop_ns);
-        self.note_pause(&clock);
+        let over_ns = now_ns.saturating_sub(TAKE_BACK_NS).min(stop_ns);
         self.movie.release(clock.elapsed_ns(over_ns))?;
         // Not the present: after a stall, sound that came in time may still be
         // queued, and silence must not take its place.
@@ -605,37 +712,31 @@ impl Engine {
             return self.write_audio(ready.unwrap_or(0).min(end));
         }
         self.write_audio(ready.unwrap_or(0))?;
-        self.flush_before_pause(&clock)
-    }
-
-    /// Takes back what a pause from a moment ago should have kept out.
-    fn note_pause(&mut self, clock: &CaptureClock) {
-        let paused = clock.is_paused();
-        if paused == std::mem::replace(&mut self.was_paused, paused) {
-            return;
-        }
-        self.pausing_ns = paused.then_some(self.seen_ns);
-        if paused {
-            let end_ns = clock.elapsed_ns(monotonic_ns());
-            self.movie.take_back(end_ns);
-            self.shown.take_if(|(_, at)| *at >= end_ns);
-        }
+        self.flush_before_pause(&clock, now_ns)
     }
 
     /// A pause can last, so what came before it does not wait for what comes
     /// after.
-    fn flush_before_pause(&mut self, clock: &CaptureClock) -> Result<()> {
-        let settled = |since| self.seen_ns >= since + PAUSE_SETTLED_NS;
-        if !self.pausing_ns.is_some_and(settled) || self.movie.pictures == 0 {
+    fn flush_before_pause(&mut self, clock: &CaptureClock, now_ns: u64) -> Result<()> {
+        let (Some(since), true) = (self.pausing, clock.is_paused()) else {
+            return Ok(());
+        };
+        // From now on, not from when it was asked for: after a stall, pictures
+        // from before the pause may still be on their way.
+        let since = *self.pausing.insert(since.or(Some(now_ns)));
+        if since.is_none_or(|since| self.seen_ns < since + PAUSE_SETTLED_NS)
+            || self.movie.pictures == 0
+        {
             return Ok(());
         }
-        self.pausing_ns = None;
-        let end_ns = clock.elapsed_ns(monotonic_ns());
+        self.pausing = None;
+        let end_ns = clock.elapsed_ns(now_ns);
         for track in &mut self.tracks {
             track.aligned.pad_to(ns_to_samples(end_ns));
         }
         self.write_audio(ns_to_samples(end_ns))?;
-        self.movie.flush(end_ns)
+        let last = self.shown.as_ref().map(|(frame, _)| frame);
+        self.movie.flush(end_ns, last)
     }
 
     /// Moves the sound up to sample `end` into the movie.

@@ -21,12 +21,14 @@ mod screen;
 mod video;
 
 #[cfg(test)]
+mod random_tests;
+#[cfg(test)]
 mod tests;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, PoisonError};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, ensure};
@@ -138,6 +140,7 @@ pub struct Recording {
     pub width: u32,
     pub height: u32,
     pub encoder: Encoder,
+    /// What sound the movie has; a recording of some milliseconds can have none.
     pub audio_tracks: Vec<AudioTrack>,
     /// Pictures in the movie, repeats of a still screen included.
     pub pictures: u64,
@@ -253,7 +256,7 @@ impl Recorder {
             size,
             layout,
             sources,
-            clock: Arc::clone(&clock),
+            clock: clock.clone(),
             control: Arc::clone(&control),
             listeners,
             screen,
@@ -286,10 +289,7 @@ impl Recorder {
 
     /// The recording's clock so far, or `None` before the first picture.
     pub fn clock(&self) -> Option<CaptureClock> {
-        self.clock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.clock.get()
     }
 
     /// Records what [`Options::hold`] kept back, without what pauses have taken
@@ -304,10 +304,10 @@ impl Recorder {
     /// Pictures from after `at_ns` are taken back as long as they are not in
     /// the file, which they are about 200 ms after they were shown. When this is
     /// called later than that, what was recorded between `at_ns` and
-    /// about 200 ms before the call stays in the movie, squeezed into a moment. Only
+    /// about 200 ms before the call stays in the movie, squeezed together. Only
     /// [`stop`](Self::stop) takes out more. Sound has about 300 ms.
     pub fn pause(&self, at_ns: u64) -> Result<CaptureClock> {
-        let (clock, changed) = self.change(|clock| clock.pause(at_ns))?;
+        let (clock, changed) = self.clock.pause(at_ns)?;
         if changed {
             self.control.pause();
         }
@@ -317,20 +317,11 @@ impl Recorder {
     /// Resumes at this time and returns the clock with the whole pause in it.
     /// Without a pause it changes nothing.
     pub fn resume(&self, at_ns: u64) -> Result<CaptureClock> {
-        let (clock, changed) = self.change(|clock| clock.resume(at_ns))?;
+        let (clock, changed) = self.clock.resume(at_ns)?;
         if changed {
             self.control.capture();
         }
         Ok(clock)
-    }
-
-    /// Returns the clock, and whether `change` did anything.
-    fn change(&self, change: impl FnOnce(&mut CaptureClock)) -> Result<(CaptureClock, bool)> {
-        let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
-        let clock = clock.as_mut().context("the recording has not started")?;
-        let was_paused = clock.is_paused();
-        change(clock);
-        Ok((clock.clone(), clock.is_paused() != was_paused))
     }
 
     /// Ends the recording at this `CLOCK_MONOTONIC` time and finishes its files,

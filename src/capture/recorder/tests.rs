@@ -28,7 +28,7 @@ const GREEN: [u8; 3] = [20, 200, 40];
 const BLUE: [u8; 3] = [30, 40, 220];
 const WHITE: [u8; 3] = [240, 240, 240];
 
-fn painted((width, height): (u32, u32), colour: impl Fn(u32, u32) -> [u8; 3]) -> Frame {
+pub(super) fn painted((width, height): (u32, u32), colour: impl Fn(u32, u32) -> [u8; 3]) -> Frame {
     let mut frame = Frame::video(width, height, ff::AVPixelFormat::AV_PIX_FMT_BGR0).unwrap();
     // SAFETY: the frame was just allocated with this size and format.
     unsafe {
@@ -438,7 +438,7 @@ impl Driven {
             size: (WIDTH, HEIGHT),
             layout,
             sources: sources.to_vec(),
-            clock: Arc::clone(&clock),
+            clock: clock.clone(),
             control: Arc::clone(&control),
             listeners: Vec::new(),
             screen: std::thread::spawn(|| {}),
@@ -567,10 +567,6 @@ fn an_export_is_private_and_touches_no_other_file() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
-fn change_clock(driven: &Driven, change: impl FnOnce(&mut CaptureClock)) {
-    change(driven.clock.lock().unwrap().as_mut().unwrap());
-}
-
 #[test]
 fn a_recording_paused_from_its_start_holds_nothing_from_before_the_resume() {
     let directory = tempfile::tempdir().unwrap();
@@ -583,10 +579,8 @@ fn a_recording_paused_from_its_start_holds_nothing_from_before_the_resume() {
     // looked at what it held back.
     std::thread::sleep(Duration::from_millis(150));
     let resumed = monotonic_ns();
-    change_clock(&driven, |clock| {
-        clock.pause(start);
-        clock.resume(resumed);
-    });
+    driven.clock.pause(start).unwrap();
+    driven.clock.resume(resumed).unwrap();
     driven.inputs.send(Input::Begin);
     driven.inputs.send(picture(BLUE, resumed + 5 * MS));
     let done = driven.stop(resumed + 300 * MS).unwrap().unwrap();
@@ -603,7 +597,7 @@ fn a_recording_that_never_resumed_leaves_no_files() {
     let queued = vec![picture(RED, start)];
     let driven = Driven::new(directory.path(), &[Source::Microphone], true, queued);
     driven.events.recv().unwrap();
-    change_clock(&driven, |clock| clock.pause(start));
+    driven.clock.pause(start).unwrap();
     driven.inputs.send(Input::Begin);
     assert!(driven.stop(monotonic_ns()).is_err());
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
@@ -706,46 +700,6 @@ fn a_torn_movie_plays_even_without_room_to_finish_it() {
     let finished = recover(&path).unwrap();
     assert!(!finished.unfinished);
     assert_eq!(finished.duration_ms, cut.duration_ms);
-}
-
-#[test]
-fn a_kill_costs_little_of_a_recording() {
-    for (lasted_ms, paused) in [(700, false), (1_500, false), (2_500, false), (1_500, true)] {
-        // In memory: a busy disk is not what this measures.
-        let directory = tempfile::tempdir_in("/dev/shm").unwrap();
-        let begin = monotonic_ns();
-        let queued = vec![picture(RED, begin)];
-        let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
-        // A still screen, so all but the first picture are the engine's own.
-        while monotonic_ns() < begin + lasted_ms * MS {
-            std::thread::sleep(Duration::from_millis(10));
-            driven.inputs.send(sound(monotonic_ns()));
-        }
-        if paused {
-            change_clock(&driven, |clock| clock.pause(monotonic_ns()));
-            for _ in 0..60 {
-                std::thread::sleep(Duration::from_millis(10));
-                driven.inputs.send(sound(monotonic_ns()));
-            }
-        }
-        // What the file holds at this moment is what a kill would leave.
-        let path = directory.path().join("left.mp4");
-        std::fs::copy(directory.path().join("driven.mp4"), &path).unwrap();
-        let info = recover(&path).unwrap_or_else(|err| panic!("{lasted_ms} ms: {err:#}"));
-        let most = if paused { 60 } else { 700 };
-        for (track, kept) in [
-            ("picture", info.duration_ms),
-            ("sound", info.audio[0].duration_ms),
-        ] {
-            let lost = lasted_ms.saturating_sub(kept);
-            assert!(
-                lost <= most,
-                "{lasted_ms} ms, paused {paused}: lost {lost} ms of {track}"
-            );
-        }
-        driven.inputs.send(Input::Cancel);
-        driven.engine.join().unwrap().unwrap();
-    }
 }
 
 #[test]
@@ -872,7 +826,7 @@ fn a_cut_without_room_keeps_whole_fragments_from_before_it() {
         let colour = if tenth < 20 { RED } else { BLUE };
         movie.show(&solid(colour), tenth * 100 * MS).unwrap();
     }
-    let marks = movie.finish_in_fragments(4_000 * MS);
+    let marks = movie.finish_in_fragments(4_000 * MS).0;
     let info = cut_without_room(&path, &marks, 2_000 * MS).unwrap().info;
     assert!(
         info.unfinished && (1_500..=2_000).contains(&info.duration_ms),
@@ -928,10 +882,10 @@ fn a_pause_that_comes_a_little_late_leaves_no_trace_of_it() {
     move_for(&driven, RED, Duration::from_millis(500));
     let asked = monotonic_ns();
     move_for(&driven, BLUE, Duration::from_millis(100));
-    change_clock(&driven, |clock| clock.pause(asked));
+    driven.clock.pause(asked).unwrap();
     move_for(&driven, BLUE, Duration::from_millis(150));
     let resumed = monotonic_ns();
-    change_clock(&driven, |clock| clock.resume(resumed));
+    driven.clock.resume(resumed).unwrap();
     move_for(&driven, WHITE, Duration::from_millis(400));
     let done = driven.stop(monotonic_ns()).unwrap().unwrap();
     let paused_at = done.clock.at_ms(asked - 1).unwrap();
@@ -957,6 +911,30 @@ fn numbered(number: u64, start: u64) -> Input {
 fn number_of(frame: &crate::capture::model::Frame) -> u64 {
     let centre = (frame.height / 2 * frame.width + frame.width / 2) as usize * 4;
     (u64::from(frame.rgba[centre]) + 4) / 8
+}
+
+/// Waits until the engine has nothing more to write.
+pub(super) fn await_quiet(file: &Path) {
+    let mut before = (0, std::time::Instant::now());
+    while before.1.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(20));
+        let length = file.metadata().unwrap().len();
+        if length != before.0 {
+            before = (length, std::time::Instant::now());
+        }
+    }
+}
+
+/// Waits until the file of a running recording has its first `ms`.
+fn await_written(file: &Path, ms: u64) {
+    let begun = std::time::Instant::now();
+    while probe(file).map_or(0, |info| info.duration_ms) < ms {
+        assert!(
+            begun.elapsed() < Duration::from_secs(20),
+            "it never got there"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 struct Ending {
@@ -1004,12 +982,25 @@ impl Ending {
         if let Some((from, to)) = self.pause_us {
             clock.pause(start + from * 1_000);
             clock.resume(start + to * 1_000);
-            change_clock(&driven, |shared| *shared = clock.clone());
+            driven.clock.pause(start + from * 1_000).unwrap();
+            driven.clock.resume(start + to * 1_000).unwrap();
         }
         for input in queued {
             driven.inputs.send(input);
         }
-        std::thread::sleep(Duration::from_millis(1_200));
+        if self.movie_room < 100 || self.narration_room < 100 {
+            // Then it is the failure to wait for.
+            let limit = Duration::from_secs(20);
+            loop {
+                match driven.events.recv_timeout(limit) {
+                    Ok(Event::Failed(_)) => break,
+                    Ok(_) => {}
+                    Err(_) => panic!("{name}: the disk was large enough"),
+                }
+            }
+        } else {
+            await_written(&directory.path().join("driven.mp4"), 3_000);
+        }
         let stop = start + self.stop_us * 1_000;
         let done = driven.stop(stop).unwrap().unwrap();
 
@@ -1105,7 +1096,7 @@ fn every_file_ends_where_the_recording_was_stopped() {
             ..ending("before the narration's disk was full", 1_010_000)
         },
         Ending {
-            movie_room: 70,
+            movie_room: 55,
             ..paused("inside a pause before the disk was full", 1_700_000)
         },
     ];
@@ -1119,7 +1110,7 @@ fn every_file_ends_where_the_recording_was_stopped() {
             queued.extend((1..=10).map(|n| sound(at + n * 10 * MS)));
         }
         let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
-        std::thread::sleep(Duration::from_millis(1_200));
+        await_written(&directory.path().join("driven.mp4"), 3_000);
         let size = |name| directory.path().join(name).metadata().unwrap().len();
         let sizes = (size("driven.mp4"), size("driven.wav"));
         driven.inputs.send(Input::Cancel);
@@ -1141,7 +1132,9 @@ fn fragments(path: &Path, tenths: u64) -> Vec<Mark> {
         let shade = (tenth * 8) as u8;
         movie.show(&solid([shade; 3]), tenth * 100 * MS).unwrap();
     }
-    movie.finish_in_fragments(tenths * 100 * MS)
+    let (marks, written) = movie.finish_in_fragments(tenths * 100 * MS);
+    written.unwrap();
+    marks
 }
 
 #[test]
@@ -1150,7 +1143,7 @@ fn a_fragment_that_ends_with_the_stop_is_kept_without_room_for_a_copy() {
     let path = directory.path().join("movie.mp4");
     let marks = fragments(&path, 10);
     let first = marks[0];
-    assert_eq!((first.none_after_ns, first.pictures), (200 * MS, 2));
+    assert_eq!(first.picture_end, 18_000);
     let cut = cut_without_room(&path, &marks, 200 * MS).unwrap();
     assert_eq!((cut.info.duration_ms, cut.pictures), (200, 2));
     assert!(cut.info.unfinished);
@@ -1169,14 +1162,19 @@ fn a_copy_that_came_out_short_does_not_replace_the_movie() {
     bytes[damaged..damaged + 4].fill(0xff);
     std::fs::write(&path, &bytes).unwrap();
     let before = path.metadata().unwrap().ino();
-    let _ = cut(&path, &marks, 2_500 * MS);
-    let after = path.metadata().unwrap();
-    assert_eq!(after.ino(), before, "a short copy replaced the movie");
-    assert!(
-        after.len() > marks[10].length,
-        "{} bytes are left",
-        after.len()
-    );
+    for stop_ms in [2_500, 1_300] {
+        let left = cut(&path, &marks, stop_ms * MS).unwrap();
+        let after = path.metadata().unwrap();
+        assert_eq!(after.ino(), before, "a short copy replaced the movie");
+        // What is reported is what a reader gets to see, and that it is less.
+        assert!(left.failure.is_some());
+        let mut reader = super::decode::VideoReader::open(&path).unwrap();
+        let mut seen = 0;
+        while reader.next_frame().unwrap().is_some() {
+            seen += 1;
+        }
+        assert_eq!((left.pictures, left.info.duration_ms), (seen, seen * 100));
+    }
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
 }
 
@@ -1213,7 +1211,7 @@ fn the_last_picture_lasts_to_the_end_of_a_cut() {
     movie.show(&solid(BLUE), 100 * MS).unwrap();
     // Only the sound has gone past the stop.
     movie.hear(0, &vec![0.1; SAMPLE_RATE as usize]).unwrap();
-    let marks = movie.finish_in_fragments(500 * MS);
+    let marks = movie.finish_in_fragments(500 * MS).0;
     let info = cut(&path, &marks, 500 * MS).unwrap().info;
     assert_eq!(info.duration_ms, 500);
     assert!(info.audio[0].duration_ms <= 500, "{info:?}");
@@ -1236,5 +1234,60 @@ fn a_narration_is_cut_even_when_its_disk_is_full() {
         let told = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
         assert_eq!(told + 44, wav.len(), "room for {room}");
         assert_eq!(told / 32, kept_ms, "room for {room}");
+    }
+}
+
+#[test]
+fn a_picture_at_the_stop_is_cut_even_if_it_was_shown_for_a_moment() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("movie.mp4");
+    let file = File::create(&path).unwrap();
+    let mut movie = Movie::create(file, format(), &[Encoder::X264], None, &[]).unwrap();
+    movie.show(&solid(RED), 0).unwrap();
+    movie.show(&solid(BLUE), 1_000 * MS).unwrap();
+    // A pause one tick of the movie's clock later wrote it.
+    movie.flush(1_000 * MS + 11_200, None).unwrap();
+    assert!(movie.is_past(1_000 * MS));
+    let (marks, _) = movie.finish_in_fragments(1_000 * MS);
+    let left = cut(&path, &marks, 1_000 * MS).unwrap();
+    assert_eq!((left.info.duration_ms, left.pictures), (1_000, 1));
+    assert_colour(&frames_at(&path, &[5_000], 0).unwrap()[0], RED);
+}
+
+#[test]
+fn a_failed_encoder_does_not_cost_the_pictures_it_made() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("movie.mp4");
+    let file = File::create(&path).unwrap();
+    let mut movie = Movie::create(file, format(), &[Encoder::X264], None, &[]).unwrap();
+    movie.show(&solid(RED), 0).unwrap();
+    movie.show(&solid(BLUE), 50 * MS).unwrap();
+    // It refuses to be finished a second time.
+    movie.finish_encoder();
+    let (marks, written) = movie.finish_in_fragments(100 * MS);
+    assert!(written.is_err());
+    let left = cut(&path, &marks, 100 * MS).unwrap();
+    assert_eq!((left.info.duration_ms, left.pictures), (100, 2));
+}
+
+#[test]
+fn the_last_picture_before_a_pause_lasts_until_the_next() {
+    let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let start = monotonic_ns() - 100 * MS;
+    let queued = (0..=1).map(|number| numbered(number, start)).collect();
+    let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
+    driven.events.recv().unwrap();
+    // Late, so that picture 1 is taken back and 0 written as ending there.
+    driven.clock.pause(start + 90 * MS).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let resumed = monotonic_ns();
+    driven.clock.resume(resumed).unwrap();
+    // The compositor gives no picture before the stop.
+    std::thread::sleep(Duration::from_millis(100));
+    let done = driven.stop(resumed + 60 * MS).unwrap().unwrap();
+    assert_eq!((done.duration_ms, done.pictures), (150, 2));
+    assert!(probe(&done.movie).unwrap().duration_ms.abs_diff(150) <= 1);
+    for frame in frames_at(&done.movie, &[0, 89, 91, 149], 0).unwrap() {
+        assert_eq!(number_of(&frame), 0, "at {} ms", frame.t);
     }
 }
