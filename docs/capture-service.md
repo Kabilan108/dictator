@@ -1,0 +1,151 @@
+# The capture service
+
+`dictator-capture serve` is the process behind screen capture. This page is
+about running it and about how its parts fit together. `docs/capture.md` is the
+contract for the socket, the bundle and the settings.
+
+## Running it
+
+With Home Manager, on a machine with or without the dictation daemon:
+
+```nix
+services.dictator = {
+  # Written to config.json for whichever of the two is enabled.
+  settings.api = { /* providers, as for dictation */ };
+  capture = {
+    enable = true;
+    environmentFile = "/run/agenix/secrets/dictator-env"; # provider keys
+    settings = {
+      directory = "~/media/recordings";
+      meeting_command = [
+        "meeting-minutes" "enqueue"
+        "--recording" "{recording}"
+        "--started-at" "{started_at}"
+        "--duration-seconds" "{duration_seconds}"
+        "--audio-tracks" "{audio_tracks}"
+      ];
+    };
+  };
+};
+```
+
+`capture.configFile` names a separate `config.json` when capture should not
+share dictation's; put `capture` and `api` in it. With no usable provider,
+annotations are built without a transcript and the result says why.
+
+The draw key, clicks and shown keys come from `/dev/input`, so the user has to
+be in the `input` group. Without it recordings still work, and
+`dictator-capture draw` turns the pen on.
+
+## Keys in niri
+
+```kdl
+binds {
+    // Choose a region, a window or the whole monitor to annotate.
+    Mod+Shift+A { spawn "dictator-capture" "start"; }
+    Mod+Shift+W { spawn "dictator-capture" "start" "--target" "window"; }
+    Mod+Shift+F { spawn "dictator-capture" "start" "--target" "monitor"; }
+    // A plain movie, and a meeting.
+    Mod+Shift+R { spawn "dictator-capture" "start" "--preset" "record"; }
+    Mod+Shift+M { spawn "dictator-capture" "start" "--preset" "meeting" "--target" "monitor"; }
+
+    Mod+Shift+S { spawn "dictator-capture" "stop"; }
+    Mod+Shift+P { spawn "dictator-capture" "toggle-pause"; }
+    Mod+Shift+D { spawn "dictator-capture" "draw"; }
+    Mod+Shift+X { spawn "dictator-capture" "cancel"; }
+}
+```
+
+`start` starts the user service when it is installed and not running. The other
+commands fail when it is not running. `dictator capture …` runs the same
+program.
+
+`cancel` deletes a recording that is still running. Once it has been stopped,
+`cancel` only gives up on the bundle and keeps the movie.
+
+## The meeting and publish commands
+
+Both are argument lists, run without a shell. Change them in the app's Settings
+(stored in `runtime.json`) or in `config.json`; the next job uses the new one,
+with no restart or rebuild. These are replaced inside each argument:
+
+| Placeholder | Value |
+|---|---|
+| `{recording}` | the movie's path |
+| `{title}` | its title |
+| `{bundle}` | the bundle's path, or nothing |
+| `{started_at}` | when it started, in seconds since 1970, with milliseconds |
+| `{duration_seconds}` | its length, rounded |
+| `{audio_tracks}` | JSON: `[{"index":0,"role":"mixed","sources":["desktop","microphone"]},…]` |
+
+A program is looked up in `PATH`; a leading `~/` in its name is replaced. It has
+5 minutes for a meeting and 30 for publishing. If it fails, the last line of its
+error output is shown and the recording stays where it was. Anything it leaves
+running in its own process group is ended with it, so a tool that works in the
+background should hand over to a service.
+
+A meeting command may print `{"recording":"/new/path.mp4","job_id":"…"}` when it
+moved the file. A publish command prints the link, as `{"url":"…"}` or on a line
+of its own, and the link is copied.
+
+## Locking and sleep
+
+Locking the session or suspending pauses a recording, meetings included. It
+stays paused after unlocking until you resume it, and while the session is
+locked neither `start` nor `resume` is accepted. The result says that it
+happened.
+
+The service follows `LockedHint` on the user's graphical session, which niri
+sets for any locker, and logind's `Lock` and `PrepareForSleep` signals. If logind
+cannot be followed, recordings that read keys carry a warning.
+
+## After a crash or a restart
+
+Every recording has a folder in `$XDG_STATE_HOME/dictator/capture/` until its
+result is safe. It holds what the movie does not: the narration, the ink and the
+events, saved every 15 seconds.
+
+- SIGTERM finishes the movie. A bundle that is not ready is built after the next
+  start, and a meeting that was not handed over is handed over then.
+- After a crash, the movie is repaired and the rest continues from what was
+  saved. If the meeting command had already been started, it is not run again.
+- Recovery that fails, or crashes twice, is given up. The movie stays, and the
+  folder keeps an `abandoned.json`.
+
+## Fitting the parts together
+
+`capture::service::ports` has one trait per part. `Service::start` runs on its
+own threads, so the main thread is free for Rune:
+
+```rust
+let (port, inbox) = ui_channel();
+let ui = Arc::new(port.clone());
+let parts = Parts {
+    picker: ui.clone(),
+    overlay: ui,
+    input: Arc::new(SessionInput),
+    recorder, pipeline, exporter,
+    desktop: Arc::new(SessionDesktop),
+};
+let service = Service::start(parts, Options::default(), move || port.quit())?;
+service.stop_on_signals()?;
+run_the_rune_app(inbox); // returns after UiRequest::Quit
+service.wait()
+```
+
+The Rune app must:
+
+1. Call `inbox.set_waker(waker)` from `AppSpec::setup`.
+2. In `poll`, handle `inbox.next()` until it returns `None`.
+3. Answer every request that has a `reply`: `Pick` when the user chose or backed
+   out, `Show` when the overlay is up (within 5 seconds), `Finish` at once with
+   every stroke (within 2 seconds). Dropping a reply counts as a failure.
+4. Close the picker on `StopPicking` and leave the main loop on `Quit`.
+5. Between `Show` and `Finish`, use the `ServiceHandle` it was given:
+   `send(command)` for the capsule's buttons, `set_drawing(on)` when the pen
+   changes, and `strokes(all)` whenever a stroke is finished, undone or cleared.
+   `Draw` repeats a change the app reported itself; applying it twice must be
+   harmless.
+6. Read `setup.feed` for the pointer, buttons, shown keys and the draw key, and
+   give it the waker. The overlay decides when a held draw key means drawing and
+   says so with `set_drawing`; the service passes that on to the collector.
