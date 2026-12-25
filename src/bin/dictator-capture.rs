@@ -3,23 +3,37 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
-use dictator::capture::service::cli;
+use clap::Parser;
+use dictator::capture::agent::cli::{self as reader, AgentCommand};
+use dictator::capture::parts::MovieFiles;
+use dictator::capture::service::{Options, cli};
+use dictator::gui::capture::host;
 
 fn main() -> ExitCode {
-    cli::run(std::env::args_os().collect(), serve, read_captures)
+    cli::run(
+        std::env::args_os().collect(),
+        || host::serve(Options::default()),
+        read_captures,
+    )
 }
 
-/// Builds the parts from the recorder, input, overlay, picker and bundle
-/// slices, starts `capture::service::Service` and runs the overlay's main
-/// loop. `docs/capture-service.md` has the steps.
-fn serve() -> Result<()> {
-    bail!("this build has no screen recorder yet")
+#[derive(Parser)]
+#[command(name = "dictator-capture")]
+struct Reader {
+    #[command(subcommand)]
+    command: AgentCommand,
 }
 
-/// Hands `list`, `show`, `inspect`, `zoom`, `frames`, `skill` and `mcp` to
-/// `capture::agent::cli`.
-fn read_captures(_arguments: &[OsString]) -> ExitCode {
-    eprintln!("this build cannot read captures yet");
-    ExitCode::FAILURE
+/// `list`, `show`, `inspect`, `zoom`, `frames`, `skill` and `mcp`, which work
+/// with no service running.
+fn read_captures(arguments: &[OsString]) -> ExitCode {
+    let name = OsString::from("dictator-capture");
+    let cli = Reader::parse_from(std::iter::once(&name).chain(arguments));
+    match reader::run(&cli.command, &MovieFiles) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error:#}");
+            ExitCode::FAILURE
+        }
+    }
 }

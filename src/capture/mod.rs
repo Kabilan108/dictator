@@ -8,6 +8,7 @@ pub mod clock;
 pub mod config;
 pub mod input;
 pub mod model;
+pub mod parts;
 pub mod protocol;
 pub mod recorder;
 pub mod service;
