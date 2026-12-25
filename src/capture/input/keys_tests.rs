@@ -1,4 +1,3 @@
-use super::super::settings::Xkb;
 use super::*;
 use Motion::{Press, Release, Repeat};
 
@@ -19,6 +18,7 @@ const TAB: u16 = 15;
 const BACKSPACE: u16 = 14;
 const SPACE: u16 = 57;
 const KP1: u16 = 79;
+const KP_PLUS: u16 = 78;
 
 /// Every key of a full keyboard that types something on some layout.
 fn typing_keys() -> impl Iterator<Item = u16> {
@@ -30,51 +30,59 @@ fn typing_keys() -> impl Iterator<Item = u16> {
         .chain([86, 98])
 }
 
-fn names(layout: &str, variant: &str, options: &str) -> Xkb {
-    Xkb {
-        rules: "evdev".into(),
-        model: "pc105".into(),
-        layout: layout.into(),
-        variant: variant.into(),
-        options: Some(options.into()),
-        keymap: None,
-    }
+/// What niri announces for a layout.
+pub(crate) fn announced(layout: &str, variant: &str, options: &str) -> String {
+    let context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
+    let map = xkb::Keymap::new_from_names(
+        &context,
+        "evdev",
+        "pc105",
+        layout,
+        variant,
+        Some(options.into()),
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    );
+    let map = map.expect("xkeyboard-config has this layout");
+    map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
 }
 
-pub(crate) fn keymap(layout: &str, variant: &str, options: &str) -> Keymap {
-    let xkb = names(layout, variant, options);
-    Keymap::compile(&xkb).expect("xkeyboard-config has this layout")
+/// What wtype brings: only the keys it needs, and no names.
+pub(crate) fn a_programs_own() -> String {
+    r#"xkb_keymap {
+        xkb_keycodes "(unnamed)" { minimum = 8; maximum = 39; <K1> = 38; <K2> = 37; };
+        xkb_types "(unnamed)" { include "complete" };
+        xkb_compatibility "(unnamed)" { include "complete" };
+        xkb_symbols "(unnamed)" { key <K1> { [ s ] }; key <K2> { [ e ] }; };
+    };"#
+    .to_owned()
+}
+
+fn keymap(layout: &str, variant: &str, options: &str) -> Keymap {
+    Keymap::read(announced(layout, variant, options)).expect("niri's own text")
 }
 
 /// A US keymap with some keys replaced.
 fn changed(changes: &[(&str, &str)]) -> Keymap {
-    let mut text = keymap("us", "", "")
-        .map
-        .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    let mut text = announced("us", "", "");
     for (key, symbols) in changes {
         let start = text.find(&format!("key <{key}>")).expect("the key");
         let end = start + text[start..].find("};").expect("its end") + 2;
         text.replace_range(start..end, symbols);
     }
-    let xkb = Xkb {
-        keymap: Some(text),
-        ..Xkb::default()
-    };
-    Keymap::compile(&xkb).expect("still a keymap")
+    Keymap::read(text).expect("still a keymap")
 }
 
-pub(crate) fn shortcuts(layout: &str) -> Keys {
+fn shortcuts(layout: &str) -> Keys {
     Keys::Shortcuts(Shortcuts::new(keymap(layout, "", "")))
 }
 
-pub(crate) fn typing() -> Keys {
-    Keys::All(Box::new(plain(names("us", "", ""))))
+fn typing() -> Keys {
+    Keys::All(Box::new(plain(keymap("us", "", ""))))
 }
 
 /// Without the machine's own compose table.
-fn plain(xkb: Xkb) -> Typing {
-    let keymap = Keymap::compile(&xkb).expect("a known layout");
-    let mut typing = Typing::new(keymap, RepeatRate::default());
+fn plain(keymap: Keymap) -> Typing {
+    let mut typing = Typing::new(keymap);
     typing.compose = None;
     typing
 }
@@ -388,6 +396,13 @@ fn a_modifier_some_key_has_only_at_times_is_given_up() {
         ("LCTL", left("LatchMods(mods=Control)")),
         ("LCTL", left("LockMods(mods=Control)")),
         ("LCTL", left("SetMods(mods=Control+Shift)")),
+        // Ctrl, but not while another Ctrl is held.
+        (
+            "LCTL",
+            "key <LCTL> { type=\"PC_CONTROL_LEVEL2\", symbols[1] = [ Control_L, Control_L ], \
+             actions[1] = [ SetMods(mods=Control), NoAction() ] };"
+                .to_owned(),
+        ),
     ];
     for (key, symbols) in changes {
         let mut board = board(changed(&[(key, &symbols)]));
@@ -401,6 +416,40 @@ fn a_modifier_some_key_has_only_at_times_is_given_up() {
         board.send(A, Release);
         assert_eq!(board.with_held(&[SUPER], C), ["Super+C"], "{symbols}");
     }
+}
+
+/// Newer stock layouts have Meta beside Alt on the same key, doing the same.
+#[test]
+fn a_second_level_that_does_the_same_is_no_reason_for_doubt() {
+    let two = "key <LALT> { [ Alt_L, Meta_L ] };";
+    let mut board = board(changed(&[("LALT", two)]));
+    assert_eq!(board.with_held(&[LEFT_ALT], C), ["Alt+C"]);
+    assert_eq!(board.with_held(&[SHIFT, LEFT_ALT], C), ["Alt+Shift+C"]);
+}
+
+#[test]
+fn a_number_pad_is_never_part_of_a_chord() {
+    let mut board = Board::new(shortcuts("us"));
+    for code in [55, 74, KP_PLUS, KP1, 98] {
+        assert_eq!(board.with_held(&[CTRL], code), [""; 0], "{code}");
+    }
+}
+
+/// A keyboard that only niri hears can end any modifier, so none counts, and
+/// one held since then does not count afterwards either.
+#[test]
+fn an_unseen_keyboard_leaves_only_named_keys() {
+    let mut board = Board::new(shortcuts("us"));
+    board.at(1, CTRL, Press, 10_000);
+    board.at(1, C, Press, 100_000);
+    board.keys.set_unseen(true, 110 * MS);
+    assert_eq!(board.shown(), [""; 0]);
+    assert_eq!(board.with_held(&[SUPER], C), [""; 0]);
+    assert_eq!(board.with_held(&[SUPER], ENTER), ["Enter"]);
+    board.send(CTRL, Press);
+    board.keys.set_unseen(false, board.now_ms * MS);
+    assert_eq!(board.tap(C), [""; 0]);
+    assert_eq!(board.with_held(&[SUPER], C), ["Super+C"]);
 }
 
 #[test]
@@ -473,7 +522,7 @@ fn all_shows_typed_text() {
 
 #[test]
 fn all_follows_the_active_layout() {
-    let mut board = Board::new(Keys::All(Box::new(plain(names("us,de", "", "")))));
+    let mut board = Board::new(Keys::All(Box::new(plain(keymap("us,de", "", "")))));
     assert_eq!(board.tap(Y), ["text:y"]);
     board.keys.set_layout(2, 1);
     assert_eq!(board.tap(Y), ["text:z"]);
@@ -482,7 +531,7 @@ fn all_follows_the_active_layout() {
 
 #[test]
 fn dead_keys_compose() {
-    let mut keys = plain(names("us", "intl", ""));
+    let mut keys = plain(keymap("us", "intl", ""));
     let table = xkb::compose::Table::new_from_buffer(
         &keys.keymap.context,
         "<dead_acute> <e> : \"é\" eacute\n",
@@ -500,7 +549,7 @@ fn dead_keys_compose() {
 
 #[test]
 fn typed_repeats_follow_niris_rate_not_the_kernels() {
-    let mut keys = plain(names("us", "", ""));
+    let mut keys = plain(keymap("us", "", ""));
     keys.repeat = RepeatRate {
         delay_ms: 600,
         per_second: 10,

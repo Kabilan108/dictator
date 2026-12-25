@@ -17,7 +17,6 @@ mod pointers;
 mod settings;
 mod socket;
 mod space;
-mod trust;
 
 pub use collector::{Collected, Collector, Options};
 pub use display::{KeyItem, KeyItemKind};

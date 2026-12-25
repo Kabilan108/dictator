@@ -107,27 +107,6 @@ pub(super) fn read_line(
     }
 }
 
-/// The process at the other end.
-pub(super) fn peer_pid(stream: &UnixStream) -> Option<i32> {
-    let mut peer = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `peer` has the size passed and outlives the call.
-    let answered = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut peer).cast(),
-            &mut length,
-        )
-    };
-    (answered == 0 && peer.pid > 0).then_some(peer.pid)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,14 +156,5 @@ mod tests {
         assert!(read_line(&mut ours, 1_000, soon()).is_err());
         assert!(started.elapsed() < Duration::from_millis(390));
         drip.join().unwrap();
-    }
-
-    #[test]
-    fn the_peer_is_known() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("socket");
-        let _listener = UnixListener::bind(&path).unwrap();
-        let stream = connect(&path, Deadline::after(Duration::from_secs(1))).unwrap();
-        assert_eq!(peer_pid(&stream), Some(std::process::id() as i32));
     }
 }

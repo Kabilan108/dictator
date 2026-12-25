@@ -9,25 +9,22 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tokio::sync::Notify;
-
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::model::{CursorSample, Event, Target, WindowEntry, WindowSnapshot};
 use crate::capture::protocol::KeyDisplay;
 
-use super::cursor::{self, OnMoved, Signal};
+use super::cursor::{self, News, OnNews, Signal};
 use super::devices::{self, Batch, Devices, Input};
 use super::display::{KeyItem, KeyLog};
 use super::keymap::Keymap;
-use super::keys::{Decided, DrawKey, KeyInput, Keys, Motion, Shortcuts, Typing};
+use super::keys::{Decided, DrawKey, KeyInput, Keys, Motion, RepeatRate, Shortcuts, Typing};
 use super::live::{Cutoff, Live, LiveFeed, MARGIN_NS, PointerPosition};
 use super::log::Log;
 use super::niri::{self, Change, Desktop, Follower};
 use super::pointer::PointerLog;
-use super::settings::{InputSettings, RepeatRate, Xkb};
+use super::settings::{self, InputSettings};
 use super::socket::Deadline;
 use super::space::{TargetSpace, overlap_fraction};
-use super::trust::{self, ConfigWatch, NiriProcess};
 
 /// How long starting may take altogether, whatever does not answer.
 const START_TIMEOUT: Duration = Duration::from_secs(4);
@@ -81,15 +78,6 @@ enum Waiting {
     Pointer(Option<PointerPosition>),
 }
 
-/// Whether the layout keys are read with is provably the one niri uses.
-enum Trust {
-    /// Nobody has looked at the layout yet.
-    Undecided,
-    Holds,
-    /// Gone for good, and why.
-    Gone(String),
-}
-
 /// Everything recorded and published passes through here, under one lock and
 /// behind the gates.
 struct Core {
@@ -98,9 +86,19 @@ struct Core {
     /// Wakes the thread that hands out what waits.
     wake: Arc<Signal>,
     waiting: Vec<(u64, Waiting)>,
-    trust: Trust,
+    /// niri's newest keymap, or why it is not known, until the thread that
+    /// reads devices has judged it.
+    announced: Option<Result<String, String>>,
+    /// Open since niri has the keymap it has. A key from before that meant
+    /// something else.
+    keymap: Gate,
+    /// What the keymap makes impossible, ready to show. That can pass: a
+    /// program that types brings its own keymap for as long as it does.
+    keys_off: Option<String>,
+    /// niri may hear a keyboard that is not read here.
+    unseen: bool,
     display: KeyDisplay,
-    /// `None` while it cannot be used.
+    /// `None` unless the keymap is known and it types nothing there.
     draw_key: Option<DrawKey>,
     /// Whether touchpads rest while someone types.
     dwt: bool,
@@ -137,7 +135,10 @@ impl Core {
             space: None,
             wake,
             waiting: Vec::new(),
-            trust: Trust::Undecided,
+            announced: Some(Err("niri's keyboard layout is not known".into())),
+            keymap: Gate::default(),
+            keys_off: None,
+            unseen: false,
             display,
             draw_key: None,
             dwt: false,
@@ -169,40 +170,25 @@ impl Core {
     }
 
     fn warn(&mut self, warning: String) {
-        tracing::warn!("{warning}");
         self.warnings.push(warning);
     }
 
-    /// Ends the trust in the layout for good. Whoever publishes keys looks at
-    /// it under the same lock.
-    fn distrust(&mut self, reason: &str) {
-        let trust = std::mem::replace(&mut self.trust, Trust::Gone(reason.to_owned()));
-        match trust {
-            Trust::Holds => {}
-            Trust::Undecided => return,
-            Trust::Gone(first) => {
-                self.trust = Trust::Gone(first);
-                return;
-            }
-        }
-        self.epoch += 1;
-        let drew = self.draw_key.is_some();
-        if self.draw_key.is_some_and(|key| !key.never_types()) {
-            self.forget_draw_key(monotonic_ns());
-            self.draw_key = None;
-        }
-        self.warn_of_keys(reason, drew && self.draw_key.is_none());
-        self.wake.send();
+    /// Everything the recording goes without as things are now.
+    fn warnings(&self) -> Vec<String> {
+        let unseen = "A keyboard cannot be read, so shortcuts stay hidden except for named keys.";
+        let unseen = (self.unseen && self.display == KeyDisplay::Shortcuts).then(|| unseen.into());
+        let now = self.keys_off.iter().cloned().chain(unseen);
+        self.warnings.iter().cloned().chain(now).collect()
     }
 
-    fn warn_of_keys(&mut self, reason: &str, no_draw_key: bool) {
-        let shortcuts = (self.display == KeyDisplay::Shortcuts).then_some("shortcuts stay hidden");
-        let draw_key = no_draw_key
-            .then_some("the draw key (`capture.draw_key`) is off; F13 to F24 would work");
-        let lost: Vec<&str> = shortcuts.into_iter().chain(draw_key).collect();
-        if !lost.is_empty() {
-            self.warn(format!("{reason}, so {}.", lost.join(" and ")));
-        }
+    /// From here on niri reads keys with another keymap. What is held, or
+    /// still waits to be shown, belongs to the old one.
+    fn keymap_changed(&mut self, keymap: Result<String, String>, at_ns: u64) {
+        self.announced = Some(keymap);
+        self.keymap = Gate(Some(at_ns));
+        self.draw_key = None;
+        self.forget_draw_key(at_ns);
+        self.wake.send();
     }
 
     /// Lets go of everything that is under way, and takes back what came
@@ -244,8 +230,7 @@ impl Core {
             self.listening = self.recording;
         }
         self.epoch += 1;
-        self.sample_pointer(at_ns + MARGIN_NS);
-        self.feed.push(at_ns, Live::Pointer(self.here));
+        self.place_pointer(at_ns + MARGIN_NS);
         // Even if it is what was last seen: that may have been taken back.
         self.windows.push((at_ns + MARGIN_NS, self.current.clone()));
         true
@@ -284,9 +269,11 @@ impl Core {
                 .is_some_and(|since| (since..since + MARGIN_NS).contains(&at_ns))
     }
 
-    fn sample_pointer(&mut self, at_ns: u64) {
+    /// Starts a span with the pointer where it is, as of `at_ns`.
+    fn place_pointer(&mut self, at_ns: u64) {
         let here = self.here.map(|here| PointerPosition { at_ns, ..here });
         self.pointer.begin(here);
+        self.wait(at_ns, Waiting::Pointer(here));
     }
 
     fn pointer_moved(&mut self, pixels: Option<(i32, i32)>, at_ns: u64) {
@@ -298,7 +285,7 @@ impl Core {
             if self.just_resumed(at_ns)
                 && let Some(since) = self.recording.0
             {
-                self.sample_pointer(since + MARGIN_NS);
+                self.place_pointer(since + MARGIN_NS);
             }
             return;
         }
@@ -390,7 +377,10 @@ impl Core {
             } if self.listens(at_ns) && !self.rests(touchpad, at_ns) => {
                 self.pointer.scrolled(dx, dy, at_ns);
             }
-            Input::Key(key) if self.draw_key.is_some_and(|draw| draw.0 == key.code) => {
+            Input::Key(key)
+                if self.draw_key.is_some_and(|draw| draw.0 == key.code)
+                    && self.keymap.admits(key.at_ns) =>
+            {
                 self.draw_key_input(key);
             }
             Input::Key(KeyInput {
@@ -647,7 +637,8 @@ fn settle(
 struct DeviceNews {
     /// How many layouts niri has, and which is active.
     layout: Option<(usize, u32)>,
-    touchpads_on: Option<bool>,
+    repeat: RepeatRate,
+    touchpads_off: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -665,99 +656,84 @@ fn update(core: &Mutex<Core>, change: impl FnOnce(&mut Core)) {
     feed.wake();
 }
 
-/// What the thread that reads devices starts with.
-struct ReaderSetup {
-    seat: String,
-    settings: InputSettings,
-    config: Option<ConfigWatch>,
-    draw_key: DrawKey,
-    /// The layout niri provably uses, or why there is none.
-    layout: Result<Xkb, String>,
-    /// libinput and udev find devices by themselves, so tests leave them out.
-    devices: bool,
-}
-
 /// Feeds devices into the core, on the thread that reads them.
 struct KeyReader {
+    /// `None` when nothing is shown, or the keymap is not known.
     keys: Option<Keys>,
+    draw_key: DrawKey,
     epoch: u64,
-    touchpads_on: bool,
     news: Arc<Mutex<DeviceNews>>,
     core: Arc<Mutex<Core>>,
 }
 
 impl KeyReader {
-    /// Decides, once and for all, what the keyboard can be used for.
-    fn new(
-        layout: Result<Xkb, String>,
-        draw_key: DrawKey,
-        repeat: RepeatRate,
-        news: Arc<Mutex<DeviceNews>>,
-        core: Arc<Mutex<Core>>,
-    ) -> Self {
-        let unusable = || "The keyboard layout could not be understood".to_owned();
-        let keymap = layout.and_then(|xkb| Keymap::compile(&xkb).ok_or_else(unusable));
-        let mut guard = lock(&core);
-        let display = guard.display;
-        let keymap = match &guard.trust {
-            Trust::Gone(reason) => Err(reason.clone()),
-            Trust::Undecided | Trust::Holds => keymap,
+    fn new(draw_key: DrawKey, news: Arc<Mutex<DeviceNews>>, core: Arc<Mutex<Core>>) -> Self {
+        let mut reader = Self {
+            keys: None,
+            draw_key,
+            epoch: 0,
+            news,
+            core,
         };
-        let (keymap, reason) = match keymap {
-            Ok(keymap) => (Some(keymap), None),
-            Err(reason) => (None, Some(reason)),
+        reader.judge_keymap();
+        reader
+    }
+
+    /// Takes up the newest keymap, with nothing held and nothing waiting.
+    fn judge_keymap(&mut self) {
+        let Some(announced) = lock(&self.core).announced.take() else {
+            return;
         };
-        let usable = match &keymap {
-            Some(keymap) => !keymap.types(draw_key.0),
-            None => draw_key.never_types(),
+        let locks = match self.keys.take() {
+            Some(Keys::All(typing)) => typing.locks(),
+            _ => (false, false),
         };
-        guard.trust = match &reason {
-            Some(reason) => Trust::Gone(reason.clone()),
-            None => Trust::Holds,
-        };
-        guard.draw_key = usable.then_some(draw_key);
-        match reason {
-            Some(reason) => guard.warn_of_keys(&reason, !usable),
-            None if !usable => guard.warn(
+        let unusable = || "niri's keyboard layout could not be understood".to_owned();
+        let keymap = announced.and_then(|text| Keymap::read(text).ok_or_else(unusable));
+        let mut core = lock(&self.core);
+        let draws = keymap.as_ref().is_ok_and(|map| !map.types(self.draw_key.0));
+        // A newer one may have come meanwhile, and will be judged next.
+        core.draw_key = (draws && core.announced.is_none()).then_some(self.draw_key);
+        core.keys_off = match (&keymap, core.display) {
+            (Ok(_), _) if draws => None,
+            (Ok(_), _) => Some(
                 "The draw key set in `capture.draw_key` types something in one of the \
                  keyboard layouts, so it is off."
                     .into(),
             ),
-            None => {}
-        }
-        drop(guard);
-        let keys = match display {
-            KeyDisplay::Off => None,
-            KeyDisplay::Shortcuts => keymap.map(|keymap| Keys::Shortcuts(Shortcuts::new(keymap))),
-            KeyDisplay::All => keymap
-                .or_else(|| Keymap::compile(&Xkb::default()))
-                .map(|keymap| Keys::All(Box::new(Typing::new(keymap, repeat)))),
+            (Err(reason), KeyDisplay::Off) => Some(format!("{reason}, so the draw key is off.")),
+            (Err(reason), _) => Some(format!(
+                "{reason}, so keys stay hidden and the draw key is off."
+            )),
         };
-        Self {
-            keys,
-            epoch: 0,
-            touchpads_on: true,
-            news,
-            core,
-        }
+        self.keys = match (keymap, core.display) {
+            (Err(_), _) | (_, KeyDisplay::Off) => None,
+            (Ok(keymap), KeyDisplay::Shortcuts) => Some(Keys::Shortcuts(Shortcuts::new(keymap))),
+            (Ok(keymap), KeyDisplay::All) => {
+                let mut typing = Typing::new(keymap);
+                typing.set_locks(locks.0, locks.1);
+                Some(Keys::All(Box::new(typing)))
+            }
+        };
     }
 
     /// Hands a batch in and publishes what can be, now that nothing up to
     /// `looked_ns` is missing.
     fn take(&mut self, batch: &mut Batch, looked_ns: u64) {
-        let news = std::mem::take(&mut *lock(&self.news));
-        self.touchpads_on = news.touchpads_on.unwrap_or(self.touchpads_on);
+        self.judge_keymap();
+        let (layout, repeat) = {
+            let news = lock(&self.news);
+            (news.layout, news.repeat)
+        };
         let (keys, epoch) = (&mut self.keys, &mut self.epoch);
         update(&self.core, |core| {
-            if std::mem::take(&mut batch.config_changed) {
-                core.distrust("niri's config was changed");
-            }
-            if !matches!(core.trust, Trust::Holds) && matches!(keys, Some(Keys::Shortcuts(_))) {
-                *keys = None;
-            }
-            let mut keys = keys.as_mut();
+            core.unseen = batch.unseen;
+            // One that came just now makes what the keys say worthless.
+            let mut keys = keys.as_mut().filter(|_| core.announced.is_none());
             if let Some(keys) = &mut keys {
-                if let Some((count, active)) = news.layout {
+                keys.set_unseen(batch.unseen, looked_ns);
+                keys.set_repeat(repeat);
+                if let Some((count, active)) = layout {
                     keys.set_layout(count, active);
                 }
                 if *epoch != core.epoch {
@@ -785,7 +761,9 @@ impl KeyReader {
             for (at_ns, waiting) in core.due(looked_ns) {
                 core.apply(at_ns, waiting);
                 match (waiting, &mut keys) {
-                    (Waiting::Input(Input::Key(key)), Some(keys)) if core.listens(key.at_ns) => {
+                    (Waiting::Input(Input::Key(key)), Some(keys))
+                        if core.listens(key.at_ns) && core.keymap.admits(key.at_ns) =>
+                    {
                         keys.input(key);
                     }
                     _ => {}
@@ -833,7 +811,7 @@ impl KeyReader {
             };
             wake.clear();
             self.take(&mut batch, looked_ns);
-            devices.set_touchpads(self.touchpads_on);
+            devices.set_touchpads(!lock(&self.news).touchpads_off);
         }
     }
 }
@@ -842,10 +820,9 @@ impl KeyReader {
 struct Places {
     niri: Option<PathBuf>,
     wayland: Option<PathBuf>,
-    /// niri's config, for a niri that is not a process of its own.
-    config: Option<PathBuf>,
-    /// How old niri's config has to be.
-    fresh: Duration,
+    /// niri's config.
+    config: PathBuf,
+    /// libinput and udev find devices by themselves, so tests leave them out.
     devices: bool,
 }
 
@@ -854,8 +831,7 @@ impl Places {
         Self {
             niri: niri::socket_path().ok(),
             wayland: cursor::display_path(),
-            config: None,
-            fresh: trust::FRESH,
+            config: settings::config_path(),
             devices: true,
         }
     }
@@ -870,7 +846,6 @@ pub struct Collector {
 
 struct Threads {
     stop: Arc<Signal>,
-    layout: Option<Arc<Notify>>,
     /// Shut down to end a thread that waits for the other side.
     sockets: Vec<UnixStream>,
     running: Vec<JoinHandle<()>>,
@@ -880,7 +855,6 @@ impl Default for Threads {
     fn default() -> Self {
         Self {
             stop: Arc::new(Signal::new()),
-            layout: None,
             sockets: Vec::new(),
             running: Vec::new(),
         }
@@ -901,9 +875,6 @@ impl Threads {
 impl Drop for Threads {
     fn drop(&mut self) {
         self.stop.send();
-        if let Some(layout) = &self.layout {
-            layout.notify_one();
-        }
         for socket in &self.sockets {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -943,40 +914,6 @@ impl Collector {
                 ));
             })
             .ok();
-        let niri = follower.as_ref().and_then(Follower::pid);
-        let niri = niri.and_then(|pid| NiriProcess::of(pid).ok());
-        let niri = niri.unwrap_or_default();
-        let mut watch = ConfigWatch::new(places.fresh).ok();
-        // After connecting: from here on niri tells when it reads its config.
-        let settings = places
-            .config
-            .map_or_else(|| niri.config(), Ok)
-            .and_then(|path| {
-                let mut follow = |file: &std::path::Path| {
-                    if let Some(watch) = &mut watch {
-                        watch.follow(file);
-                    }
-                };
-                InputSettings::load(&path, &mut follow)
-                    .map_err(|_| "niri's config could not be read".to_owned())
-            });
-        let current = follower.as_ref().is_some_and(Follower::config_is_current);
-        let layout = settings
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|settings| {
-                if !current {
-                    return Err("niri is not using its config file as it is".into());
-                }
-                match &watch {
-                    None => return Err("niri's config cannot be watched for changes".into()),
-                    Some(watch) => watch
-                        .doubt()
-                        .map_or(Ok(()), |doubt| Err(doubt.to_owned()))?,
-                }
-                trust::layout(settings, &niri, || collector.follow_system_layout(deadline))
-            });
-
         let output = lock(&collector.core).target.output.clone();
         if let Some(follower) = &follower
             && let Some(output) = follower.desktop().output(&output)
@@ -985,18 +922,16 @@ impl Collector {
             let space = TargetSpace::new(&core.target, (output.frame.x, output.frame.y));
             core.space = Some(space);
         }
-        let setup = ReaderSetup {
-            seat: niri.seat(),
-            settings: settings.unwrap_or_else(|_| InputSettings::of_niri()),
-            config: watch,
+        let seat = collector.follow_wayland(places.wayland, output, &news, deadline);
+        let settings = InputSettings::load(&places.config);
+        let setup = devices::Setup {
+            seat,
+            keys: options.keys,
             draw_key: options.draw_key,
-            layout,
-            devices: places.devices,
+            settings: settings.unwrap_or_else(|_| InputSettings::of_niri()),
         };
         let started = [
-            collector.follow_pointer(places.wayland, output, deadline),
-            collector.follow_devices(setup, Arc::clone(&news), deadline),
-            // Last, so that it can take the trust in the layout back.
+            collector.follow_devices(setup, places.devices, Arc::clone(&news), deadline),
             follower.map_or(Ok(()), |follower| collector.follow_niri(follower, &news)),
         ];
         warnings.extend(started.into_iter().filter_map(Result::err));
@@ -1008,23 +943,10 @@ impl Collector {
                 core.resume(monotonic_ns());
             }
         });
+        for warning in collector.warnings() {
+            tracing::warn!("{warning}");
+        }
         collector
-    }
-
-    fn follow_system_layout(&mut self, deadline: Deadline) -> Result<Xkb, String> {
-        let stop = Arc::new(Notify::new());
-        self.threads.layout = Some(Arc::clone(&stop));
-        let core = Arc::clone(&self.core);
-        let (layout, is_known) = mpsc::channel();
-        self.threads.spawn("layout", move || {
-            trust::follow_system_layout(&stop, &layout, || {
-                update(&core, |core| {
-                    core.distrust("The system's keyboard layout may have changed");
-                });
-            });
-        })?;
-        let unknown = || "The system's keyboard layout could not be asked for".to_owned();
-        trust::receive(&is_known, deadline).ok_or_else(unknown)
     }
 
     fn follow_niri(
@@ -1053,22 +975,15 @@ impl Collector {
                             lock(&core).wake.send();
                         }
                         Change::Touchpad(on) => {
-                            lock(&news).touchpads_on = Some(on);
+                            lock(&news).touchpads_off = !on;
                             lock(&core).wake.send();
                         }
-                        Change::Config => update(&core, |core| {
-                            core.distrust("niri read its config again");
-                        }),
                         Change::Nothing => {}
                     }
                 }
-                update(&core, |core| core.distrust("niri stopped answering"));
             })
         });
-        followed.map_err(|error| {
-            update(&self.core, |core| core.distrust("niri cannot be followed"));
-            format!("Could not follow niri's windows: {error}")
-        })
+        followed.map_err(|error| format!("Could not follow niri's windows: {error}"))
     }
 
     /// Without it a thread could never be told to end.
@@ -1083,7 +998,8 @@ impl Collector {
 
     fn follow_devices(
         &mut self,
-        setup: ReaderSetup,
+        setup: devices::Setup,
+        open: bool,
         news: Arc<Mutex<DeviceNews>>,
         deadline: Deadline,
     ) -> Result<(), String> {
@@ -1092,35 +1008,44 @@ impl Collector {
         lock(&core).dwt = setup.settings.touchpad.dwt;
         let (ready, is_ready) = mpsc::channel();
         self.threads.spawn("keys", move || {
-            let repeat = setup.settings.repeat;
-            let reader = KeyReader::new(setup.layout, setup.draw_key, repeat, news, core);
-            let (keys, draw_key) = {
-                let core = lock(&reader.core);
-                (core.display, core.draw_key)
-            };
-            if !setup.devices {
+            let reader = KeyReader::new(setup.draw_key, news, core);
+            if open {
+                reader.run(setup, &stop, &ready);
+            } else {
                 let _ = ready.send(());
-                return;
             }
-            let setup = devices::Setup {
-                seat: setup.seat,
-                keys,
-                draw_key,
-                settings: setup.settings,
-                config: setup.config,
-            };
-            reader.run(setup, &stop, &ready);
         })?;
-        trust::receive(&is_ready, deadline)
-            .ok_or_else(|| "Reading keyboards and mice took too long to start.".into())
+        is_ready
+            .recv_timeout(deadline.left())
+            .map_err(|_| "Reading keyboards and mice took too long to start.".into())
     }
 
-    fn follow_pointer(
+    /// Follows the pointer and the keymap. Returns the seat's name.
+    fn follow_wayland(
         &mut self,
         display: Option<PathBuf>,
         output: String,
+        news: &Arc<Mutex<DeviceNews>>,
         deadline: Deadline,
-    ) -> Result<(), String> {
+    ) -> String {
+        let opened = self.open_wayland(display, output, Arc::clone(news), deadline);
+        let opened = opened.unwrap_or_else(|problem| cursor::Opened {
+            seat: None,
+            problem: Some(problem),
+        });
+        if let Some(problem) = opened.problem {
+            lock(&self.core).warn(problem);
+        }
+        opened.seat.unwrap_or_else(|| "seat0".into())
+    }
+
+    fn open_wayland(
+        &mut self,
+        display: Option<PathBuf>,
+        output: String,
+        news: Arc<Mutex<DeviceNews>>,
+        deadline: Deadline,
+    ) -> Result<cursor::Opened, String> {
         let stop = self.stop_signal()?;
         let missing = "Could not connect to the Wayland compositor, \
                        so this recording has no clicks or pointer.";
@@ -1128,18 +1053,24 @@ impl Collector {
             .and_then(|path| cursor::connect(&path, deadline).ok())
             .ok_or(missing)?;
         let core = Arc::clone(&self.core);
-        let on_moved: OnMoved = Box::new(move |pixels| {
-            update(&core, |core| core.pointer_moved(pixels, monotonic_ns()));
+        let on_news: OnNews = Box::new(move |heard| match heard {
+            News::Moved(pixels) => {
+                update(&core, |core| core.pointer_moved(pixels, monotonic_ns()));
+            }
+            News::Keymap(keymap) => {
+                update(&core, |core| core.keymap_changed(keymap, monotonic_ns()));
+            }
+            News::Repeat(repeat) => lock(&news).repeat = repeat,
         });
         let (ready, is_ready) = mpsc::channel();
         self.threads.spawn("pointer", move || {
-            cursor::run(&connection, output, &stop, &ready, on_moved);
+            cursor::run(&connection, output, &stop, &ready, on_news);
         })?;
-        trust::receive(&is_ready, deadline).unwrap_or_else(|| {
+        is_ready.recv_timeout(deadline.left()).map_err(|_| {
             let _ = interrupt.shutdown(Shutdown::Both);
-            Err("The Wayland compositor took too long to answer, \
-                 so this recording has no clicks or pointer."
-                .into())
+            "The Wayland compositor took too long to answer, \
+             so this recording has no clicks or pointer."
+                .into()
         })
     }
 
@@ -1148,10 +1079,10 @@ impl Collector {
         self.feed.clone()
     }
 
-    /// What this recording goes without, ready to show. More can come up
-    /// while it runs.
+    /// What this recording goes without as things are now, ready to show.
+    /// While it runs more can come up, and what is about keys can pass.
     pub fn warnings(&self) -> Vec<String> {
-        lock(&self.core).warnings.clone()
+        lock(&self.core).warnings()
     }
 
     /// Call before pausing the clock. Nothing that happens until `resume` is

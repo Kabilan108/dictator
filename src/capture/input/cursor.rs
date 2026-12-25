@@ -1,17 +1,20 @@
-//! The pointer's position, over Wayland.
+//! The pointer's position and niri's keymap, over Wayland.
 //!
 //! A cursor capture session reports where the pointer is without a surface,
-//! a grab or a captured frame.
+//! a grab or a captured frame. The keymap comes to every `wl_keyboard` when it
+//! is made and again on every change, focused or not; without a surface there
+//! never is any focus, so no key ever comes this way.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_output, wl_pointer, wl_registry, wl_seat};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
@@ -22,17 +25,40 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
 };
 
+use super::keys::RepeatRate;
 use super::socket::{self, Deadline};
 
-/// Hears pixels of the output as displayed, or `None` when the pointer left
-/// it or was hidden.
-pub(super) type OnMoved = Box<dyn FnMut(Option<(i32, i32)>) + Send>;
+/// Far above any real keymap.
+const KEYMAP_LIMIT: u32 = 4 << 20;
+
+pub(super) enum News {
+    /// Pixels of the output as displayed, or `None` when the pointer left it
+    /// or was hidden.
+    Moved(Option<(i32, i32)>),
+    /// The keymap niri reads keys with from now on, or why it is not known.
+    Keymap(Result<String, String>),
+    Repeat(RepeatRate),
+}
+
+pub(super) type OnNews = Box<dyn FnMut(News) + Send>;
+
+/// What there was at the start.
+pub(super) struct Opened {
+    /// The seat's name, which is also udev's.
+    pub(super) seat: Option<String>,
+    /// Why the pointer cannot be followed.
+    pub(super) problem: Option<String>,
+}
 
 struct Session {
     output_name: String,
     output: Option<wl_output::WlOutput>,
     pointer: Option<wl_pointer::WlPointer>,
-    on_moved: OnMoved,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// With more than one it is not known which one a key belongs to.
+    seats: usize,
+    seat: Option<String>,
+    on_news: OnNews,
 }
 
 /// The session's compositor.
@@ -54,35 +80,41 @@ pub(super) fn connect(path: &Path, deadline: Deadline) -> io::Result<(Connection
 }
 
 /// Runs until `stop` is sent or the compositor goes away. `ready` hears
-/// once whether the pointer can be followed.
+/// once, after the first keymap.
 pub(super) fn run(
     connection: &Connection,
     output_name: String,
     stop: &Signal,
-    ready: &Sender<Result<(), String>>,
-    on_moved: OnMoved,
+    ready: &Sender<Opened>,
+    on_news: OnNews,
 ) {
-    let session = Session {
+    let mut session = Session {
         output_name,
         output: None,
         pointer: None,
-        on_moved,
+        keyboard: None,
+        seats: 0,
+        seat: None,
+        on_news,
     };
-    let (mut queue, mut session, problem) = match open(connection, session) {
-        Ok(opened) => opened,
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
+    let (queue, problem) = match open(connection, &mut session) {
+        Ok((queue, followed)) => (Some(queue), followed.err()),
+        Err(error) => (None, Some(error)),
     };
-    let _ = ready.send(problem.map_or(Ok(()), Err));
-    while turn(&mut queue, &mut session, stop) {}
-    (session.on_moved)(None);
+    let seat = session.seat.take();
+    let _ = ready.send(Opened { seat, problem });
+    if let Some(mut queue) = queue {
+        while turn(&mut queue, &mut session, stop) {}
+    }
+    (session.on_news)(News::Moved(None));
+    let gone = "The connection to the compositor ended".to_owned();
+    (session.on_news)(News::Keymap(Err(gone)));
 }
 
-type Opened = (EventQueue<Session>, Session, Option<String>);
+/// The result inside is whether the pointer can be followed.
+type Follows = (EventQueue<Session>, Result<(), String>);
 
-fn open(connection: &Connection, mut session: Session) -> Result<Opened, String> {
+fn open(connection: &Connection, session: &mut Session) -> Result<Follows, String> {
     let gone = |_| "The Wayland connection closed while starting.".to_owned();
     let (globals, mut queue) = registry_queue_init::<Session>(connection)
         .map_err(|_| "Could not talk to the Wayland compositor.".to_owned())?;
@@ -92,21 +124,17 @@ fn open(connection: &Connection, mut session: Session) -> Result<Opened, String>
             if global.interface == wl_output::WlOutput::interface().name && global.version >= 4 {
                 let _: wl_output::WlOutput = globals.registry().bind(global.name, 4, &handle, ());
             }
+            session.seats += usize::from(global.interface == wl_seat::WlSeat::interface().name);
         }
     });
     let _: Option<wl_seat::WlSeat> = globals.bind(&handle, 4..=7, ()).ok();
+    session.check_seats();
     // Names and capabilities come with the first answers.
-    queue
-        .roundtrip(&mut session)
-        .map_err(|e| gone(e.to_string()))?;
-    queue
-        .roundtrip(&mut session)
-        .map_err(|e| gone(e.to_string()))?;
-    let problem = follow(&globals, &handle, &session).err();
-    queue
-        .roundtrip(&mut session)
-        .map_err(|e| gone(e.to_string()))?;
-    Ok((queue, session, problem))
+    queue.roundtrip(session).map_err(|e| gone(e.to_string()))?;
+    queue.roundtrip(session).map_err(|e| gone(e.to_string()))?;
+    let followed = follow(&globals, &handle, session);
+    queue.roundtrip(session).map_err(|e| gone(e.to_string()))?;
+    Ok((queue, followed))
 }
 
 fn follow(
@@ -170,8 +198,8 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for Session {
     ) {
         use ext_image_copy_capture_cursor_session_v1::Event;
         match event {
-            Event::Position { x, y } => (session.on_moved)(Some((x, y))),
-            Event::Leave => (session.on_moved)(None),
+            Event::Position { x, y } => (session.on_news)(News::Moved(Some((x, y)))),
+            Event::Leave => (session.on_news)(News::Moved(None)),
             _ => {}
         }
     }
@@ -203,27 +231,91 @@ impl Dispatch<wl_seat::WlSeat, ()> for Session {
         _: &Connection,
         handle: &QueueHandle<Self>,
     ) {
-        let wl_seat::Event::Capabilities {
-            capabilities: WEnum::Value(capabilities),
-        } = event
-        else {
-            return;
+        let capabilities = match event {
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(capabilities),
+            } => capabilities,
+            wl_seat::Event::Name { name } => {
+                session.seat = Some(name);
+                return;
+            }
+            _ => return,
         };
         if capabilities.contains(wl_seat::Capability::Pointer) && session.pointer.is_none() {
             session.pointer = Some(seat.get_pointer(handle, ()));
+        }
+        if capabilities.contains(wl_seat::Capability::Keyboard) && session.keyboard.is_none() {
+            session.keyboard = Some(seat.get_keyboard(handle, ()));
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for Session {
+    fn event(
+        session: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wl_keyboard::{Event, KeymapFormat};
+        match event {
+            Event::Keymap { format, fd, size } if session.seats == 1 => {
+                let known = format == WEnum::Value(KeymapFormat::XkbV1);
+                let keymap = known.then(|| read_keymap(&File::from(fd), size).ok());
+                let unknown = || "niri's keyboard layout could not be read".to_owned();
+                let keymap = keymap.flatten().ok_or_else(unknown);
+                (session.on_news)(News::Keymap(keymap));
+            }
+            Event::RepeatInfo { rate, delay } => {
+                let [per_second, delay_ms] = [rate, delay].map(|n| n.max(0) as u32);
+                (session.on_news)(News::Repeat(RepeatRate {
+                    delay_ms,
+                    per_second,
+                }));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `size` counts the zero at the end.
+fn read_keymap(file: &File, size: u32) -> io::Result<String> {
+    if size > KEYMAP_LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut text = vec![0; size as usize];
+    file.read_exact_at(&mut text, 0)?;
+    let end = text.iter().position(|&byte| byte == 0);
+    text.truncate(end.unwrap_or(text.len()));
+    String::from_utf8(text).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+impl Session {
+    fn check_seats(&mut self) {
+        if self.seats > 1 {
+            let several = "The session has more than one seat".to_owned();
+            (self.on_news)(News::Keymap(Err(several)));
         }
     }
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Session {
     fn event(
-        _: &mut Self,
+        session: &mut Self,
         _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
+        event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::Global { interface, .. } = event
+            && interface == wl_seat::WlSeat::interface().name
+        {
+            session.seats += 1;
+            session.check_seats();
+        }
     }
 }
 
@@ -267,3 +359,7 @@ impl Signal {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "cursor_tests.rs"]
+mod tests;

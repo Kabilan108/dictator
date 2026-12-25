@@ -120,8 +120,6 @@ pub(super) struct Layouts {
 pub(super) enum Change {
     Windows,
     Layouts,
-    /// niri read its config again.
-    Config,
     /// The touchpad was switched on or off.
     Touchpad(bool),
     Nothing,
@@ -385,7 +383,6 @@ impl Desktop {
                 self.layouts.current_idx = take(&mut body, "idx")?;
                 return Some(Change::Layouts);
             }
-            "ConfigLoaded" => return Some(Change::Config),
             "TouchpadToggled" => return Some(Change::Touchpad(take(&mut body, "on")?)),
             _ => return None,
         }
@@ -473,7 +470,6 @@ fn unexpected(request: &str) -> io::Error {
 pub(super) struct Follower {
     stream: BufReader<UnixStream>,
     desktop: Desktop,
-    config_is_current: bool,
 }
 
 impl Follower {
@@ -488,40 +484,19 @@ impl Follower {
                 outputs,
                 ..Desktop::default()
             },
-            config_is_current: false,
         };
         let mut wanted = vec![
             "WorkspacesChanged",
             "WindowsChanged",
             "KeyboardLayoutsChanged",
-            "ConfigLoaded",
         ];
         while !wanted.is_empty() {
-            let event = match follower.read(Some(deadline)) {
-                Ok(event) => event,
-                // A niri that does not tell about its config is not to be
-                // trusted about it, and everything else is here.
-                Err(_) if wanted == ["ConfigLoaded"] => break,
-                Err(error) => return Err(error),
-            };
-            if let Some(loaded) = event.get("ConfigLoaded") {
-                follower.config_is_current = loaded["failed"] == false;
-            }
+            let event = follower.read(Some(deadline))?;
             wanted.retain(|name| event.get(name).is_none());
             follower.desktop.apply(event);
         }
         follower.stream.get_ref().set_read_timeout(None)?;
         Ok(follower)
-    }
-
-    /// Whether niri runs with the config file as it was at `connect`. A later
-    /// change of it is a `Change::Config`.
-    pub(super) fn config_is_current(&self) -> bool {
-        self.config_is_current
-    }
-
-    pub(super) fn pid(&self) -> Option<i32> {
-        socket::peer_pid(self.stream.get_ref())
     }
 
     pub(super) fn desktop(&self) -> &Desktop {
