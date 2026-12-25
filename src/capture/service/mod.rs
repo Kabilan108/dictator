@@ -102,9 +102,12 @@ impl ServiceHandle {
         let _ = self.engine.send(Msg::Command(command, answer));
     }
 
-    /// The overlay turned the pen on or off, by itself or for the draw key.
-    pub fn set_drawing(&self, on: bool) {
-        let _ = self.engine.send(Msg::Drawing(self.run, on));
+    /// The overlay started or stopped drawing. `active` is whether it has the
+    /// pointer and the keyboard, so that they are not recorded as the app's;
+    /// `pen` is whether the pen is on, which a held draw key does not change.
+    /// Neither comes back through `Overlay::draw`.
+    pub fn set_drawing(&self, active: bool, pen: bool) {
+        let _ = self.engine.send(Msg::Drawing(self.run, active, pen));
     }
 
     /// Every stroke of the recording so far, sent whenever one is finished,

@@ -122,22 +122,26 @@ impl Picker for Fakes {
         &self,
         _request: &PickRequest,
         cancel: &CancellationToken,
-    ) -> Result<Option<Target>, String> {
+    ) -> Result<Option<Picked>, String> {
         let (how, nothing) = {
             let script = self.script();
             (script.pick, script.pick_nothing)
         };
         act(how, "picker", Some(cancel))?;
-        Ok((!nothing).then(|| Target {
-            mode: TargetMode::Region,
-            output: "DP-1".into(),
-            frame: Rect {
-                width: 1280.0,
-                height: 720.0,
-                ..Rect::default()
+        let frame = Rect {
+            width: 1280.0,
+            height: 720.0,
+            ..Rect::default()
+        };
+        Ok((!nothing).then(|| Picked {
+            target: Target {
+                mode: TargetMode::Region,
+                output: "DP-1".into(),
+                frame,
+                scale: 1.0,
+                ..Target::default()
             },
-            scale: 1.0,
-            ..Target::default()
+            output: frame,
         }))
     }
 }
@@ -247,7 +251,9 @@ impl Collecting for Fakes {
         self.call("input resume");
     }
 
-    fn set_drawing(&self, _on: bool) {}
+    fn set_drawing(&self, on: bool) {
+        self.call(format!("input drawing {on}"));
+    }
 
     fn so_far(&self, _clock: &CaptureClock) -> Option<Collected> {
         Some(collected())
@@ -275,9 +281,15 @@ impl Overlay for Fakes {
         self.call(format!("draw {on}"));
     }
 
-    fn pause(&self, _at_ns: u64) {}
+    fn pause(&self, _at_ns: u64) {
+        let shown = self.script().phases.last().copied();
+        self.call(format!("overlay pause, showing {shown:?}"));
+    }
 
-    fn resume(&self, _at_ns: u64) {}
+    fn resume(&self, _at_ns: u64) {
+        let shown = self.script().phases.last().copied();
+        self.call(format!("overlay resume, showing {shown:?}"));
+    }
 
     fn finish(&self) -> Option<Vec<Stroke>> {
         self.call("finish");
@@ -289,7 +301,7 @@ impl Pipeline for Fakes {
     fn run(
         &self,
         input: PipelineInput,
-        progress: &dyn Fn(Progress),
+        progress: &(dyn Fn(Progress) + Sync),
         cancel: &CancellationToken,
     ) -> Result<PipelineOutput, String> {
         progress(Progress {
