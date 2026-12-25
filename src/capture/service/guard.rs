@@ -43,6 +43,7 @@ pub enum Guard {
 /// Reports until `closing` fires, connecting again whenever the bus is lost.
 pub(super) async fn watch(guard: Guard, engine: Sender<Msg>, closing: CancellationToken) {
     if guard == Guard::Off {
+        let _ = engine.send(Msg::Guarded(Ok(())));
         return;
     }
     let follow = async {

@@ -99,6 +99,8 @@ pub enum Command {
         format: ExportFormat,
     },
     Publish,
+    /// Hand the finished recording to the meeting command.
+    Meeting,
     Copy,
     Open,
     OpenFolder,
@@ -126,6 +128,7 @@ pub enum Action {
     Rename,
     Export,
     Publish,
+    Meeting,
     Copy,
     Open,
     OpenFolder,

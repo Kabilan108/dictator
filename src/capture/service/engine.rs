@@ -14,7 +14,7 @@ use chrono::Local;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::jobs;
+use super::jobs::{self, Failure};
 use super::journal::{Entry, Journals, Reached};
 use super::machine::{
     After, Effect, Info, JobContext, JobId, JobOutput, Machine, Now, Recovered, Run, sentences,
@@ -58,6 +58,8 @@ pub(super) enum Msg {
     Locked(bool),
     Asleep(bool),
     LockRequested,
+    /// Everything that happened while the overlay opened has been handled.
+    Settled(Run),
     /// Whether locking is noticed at all, or why not.
     Guarded(Result<(), String>),
     Stopped(Run, Result<Stopped, String>),
@@ -67,7 +69,7 @@ pub(super) enum Msg {
         JobId,
         Option<Box<Entry>>,
         PathBuf,
-        Result<JobOutput, String>,
+        Result<JobOutput, Failure>,
     ),
     Discarded,
     Recovered(Result<Option<Box<Recovery>>, String>),
@@ -79,11 +81,21 @@ pub(super) struct Recovery {
     recovered: Recovered,
     /// Still needed when the meeting command has yet to run.
     entry: Option<Entry>,
+    finished: Finished,
+}
+
+/// What a journal for handing over a finished recording is made from.
+#[derive(Clone)]
+struct Finished {
+    spec: RecordingSpec,
+    movie: Movie,
 }
 
 struct Active {
     recording: Box<dyn Recording>,
     input: Option<Box<dyn Collecting>>,
+    /// The overlay is up and every lock before that was heard of.
+    settled: bool,
     strokes: Vec<Stroke>,
     checkpoint: Instant,
 }
@@ -98,6 +110,8 @@ pub(super) struct Engine {
     last: Option<State>,
     active: Option<Active>,
     entry: Option<Entry>,
+    /// The recording on show, while it is done.
+    finished: Option<Finished>,
     /// Journals of starts cancelled before their recorder answered.
     cancelled: Vec<(Run, Entry)>,
     /// Cancelled with the picking, starting or analysing under way.
@@ -108,6 +122,8 @@ pub(super) struct Engine {
     settings_stamp: Stamp,
     /// Why a locked session would go unnoticed.
     unguarded: Option<String>,
+    /// Whether it is known if the session is locked, or that it cannot be.
+    guard_answered: bool,
     workers: usize,
 }
 
@@ -134,12 +150,14 @@ impl Engine {
             last: None,
             active: None,
             entry: None,
+            finished: None,
             cancelled: Vec::new(),
             interrupt: CancellationToken::new(),
             closing: CancellationToken::new(),
             early_death: None,
             settings_stamp,
             unguarded: None,
+            guard_answered: false,
             workers: 0,
         }
     }
@@ -224,7 +242,7 @@ impl Engine {
         if let (Some(input), Some(clock)) = (&active.input, self.machine.clock())
             && let Some(collected) = input.so_far(clock)
         {
-            entry.journal.collected = collected;
+            entry.journal.collected = Some(collected);
         }
         entry.save_or_warn();
     }
@@ -278,8 +296,19 @@ impl Engine {
             Msg::Locked(locked) => self.machine.set_locked(locked, monotonic_ns()),
             Msg::Asleep(asleep) => self.machine.set_asleep(asleep, monotonic_ns()),
             Msg::LockRequested => self.machine.hold(monotonic_ns()),
+            Msg::Settled(run) => {
+                if run == self.machine.run()
+                    && let Some(active) = &mut self.active
+                {
+                    active.settled = true;
+                    self.read_input();
+                }
+                Vec::new()
+            }
             Msg::Guarded(guarded) => {
                 self.unguarded = guarded.err();
+                self.guard_answered = true;
+                self.read_input();
                 if self
                     .active
                     .as_ref()
@@ -311,14 +340,12 @@ impl Engine {
                 Vec::new()
             }
             Msg::Recovered(Ok(Some(recovery))) => {
-                self.entry = match self.machine.phase() {
-                    // A recording under way owns `entry`.
-                    Phase::Idle => recovery.entry,
-                    _ => {
-                        self.recovered_behind(*recovery);
-                        return;
-                    }
-                };
+                if self.machine.phase() != Phase::Idle {
+                    self.recovered_behind(*recovery);
+                    return;
+                }
+                self.entry = recovery.entry;
+                self.finished = Some(recovery.finished);
                 self.machine.recovered(recovery.recovered)
             }
             Msg::Recovered(Ok(None)) => Vec::new(),
@@ -337,12 +364,28 @@ impl Engine {
     /// A recovered meeting still goes to its command while something else is
     /// on screen.
     fn recovered_behind(&mut self, recovery: Recovery) {
+        // What is on screen owns both.
         let own = std::mem::replace(&mut self.entry, recovery.entry);
+        let finished = self.finished.replace(recovery.finished);
         let effects = self.machine.recovered(recovery.recovered);
         if let Err(error) = self.perform(effects) {
             warn!("{error}");
         }
         self.entry = own;
+        self.finished = finished;
+    }
+
+    /// Lets the collector read, if the recording runs in a session that is
+    /// known to be unlocked. It is paused until then.
+    fn read_input(&self) {
+        if self.machine.phase() == Phase::Recording
+            && self.guard_answered
+            && let Some(active) = &self.active
+            && active.settled
+            && let Some(input) = &active.input
+        {
+            input.resume();
+        }
     }
 
     /// Returns the first failure, for the command that asked.
@@ -373,9 +416,11 @@ impl Engine {
             Effect::Interrupt => {
                 self.interrupt.cancel();
                 if self.machine.phase() == Phase::Idle
-                    && let Some(entry) = self.entry.take()
+                    && let Some(mut entry) = self.entry.take()
                 {
+                    let marked = entry.mark_discarded();
                     self.cancelled.push((run, entry));
+                    marked.map_err(not_deleted)?;
                 }
             }
             Effect::Record(picked) => return Ok(self.record(run, picked)),
@@ -394,11 +439,7 @@ impl Engine {
                     active.recording.resume(at_ns);
                 }
                 self.parts.overlay.resume(at_ns);
-                if let Some(active) = &self.active
-                    && let Some(input) = &active.input
-                {
-                    input.resume();
-                }
+                self.read_input();
             }
             // The overlay reports what it makes of this, and only then does
             // the collector hear of it.
@@ -408,7 +449,7 @@ impl Engine {
                 at_ns,
                 clock,
             } => self.finish(run, after, at_ns, clock),
-            Effect::Discard => self.discard(),
+            Effect::Discard => self.discard()?,
             Effect::Analyse => self.analyse(run),
             Effect::Settle => {
                 if let Some(entry) = self.entry.take() {
@@ -431,6 +472,13 @@ impl Engine {
             Effect::Rename { from, title } => {
                 let renamed = naming::rename_unique(&from, &title)
                     .map_err(|error| format!("The recording could not be renamed: {error}"))?;
+                if let Some(finished) = &mut self.finished {
+                    finished.spec.movie.clone_from(&renamed);
+                }
+                if let Some(entry) = &mut self.entry {
+                    entry.journal.spec.movie.clone_from(&renamed);
+                    entry.save_or_warn();
+                }
                 self.machine.renamed(renamed);
             }
             Effect::Open(path) => {
@@ -564,6 +612,7 @@ impl Engine {
             self.active = Some(Active {
                 recording,
                 input: None,
+                settled: false,
                 strokes: Vec::new(),
                 checkpoint: Instant::now(),
             });
@@ -586,7 +635,14 @@ impl Engine {
             .position(|(cancelled, _)| *cancelled == run)
             .map(|index| self.cancelled.swap_remove(index).1);
         match (started, entry) {
-            (Ok(recording), entry) => self.discard_recording(recording, None, entry),
+            (Ok(recording), Some(mut entry)) => {
+                // Marked again, now that there is a movie to name.
+                if let Err(error) = entry.mark_discarded() {
+                    warn!("{}", not_deleted(error));
+                }
+                self.discard_recording(recording, None, Some(entry));
+            }
+            (Ok(recording), None) => self.discard_recording(recording, None, None),
             (Err(_), Some(entry)) => entry.remove(),
             (Err(_), None) => {}
         }
@@ -611,9 +667,7 @@ impl Engine {
         });
         let input = match input {
             Some(Ok(input)) => {
-                if clock.is_paused() {
-                    input.pause();
-                }
+                input.pause();
                 for warning in input.warnings() {
                     self.machine.warn(warning);
                 }
@@ -642,6 +696,9 @@ impl Engine {
         if let Some(active) = &mut self.active {
             active.input = input;
         }
+        // Goes behind everything that arrived while the overlay opened, such
+        // as the session locking.
+        let _ = self.tx.send(Msg::Settled(run));
         if let Err(error) = shown {
             if spec.preset == Preset::Annotate {
                 return self
@@ -714,22 +771,30 @@ impl Engine {
         if let (Some(entry), Ok((movie, ..))) = (&mut self.entry, &movie) {
             entry.journal.reached = Reached::Finished;
             entry.journal.movie = Some(movie.clone());
-            entry.journal.collected = collected;
+            entry.journal.collected = Some(collected);
             entry.save_or_warn();
+            self.finished = Some(Finished {
+                spec: entry.journal.spec.clone(),
+                movie: movie.clone(),
+            });
         }
         movie
     }
 
-    fn discard(&mut self) {
+    /// Marks the recording as gone and leaves deleting it to a worker. Fails
+    /// when a crash before that could bring it back.
+    fn discard(&mut self) -> Result<(), String> {
         // Closed here rather than on the worker, so a new recording's overlay
         // cannot be the one that gets closed.
         self.parts.overlay.finish();
-        let entry = self.entry.take();
+        let mut entry = self.entry.take();
+        let marked = entry.as_mut().map_or(Ok(()), Entry::mark_discarded);
         if let Some(active) = self.active.take() {
             self.discard_recording(active.recording, active.input, entry);
         } else if let Some(entry) = entry {
             entry.remove();
         }
+        marked.map_err(not_deleted)
     }
 
     fn discard_recording(
@@ -780,10 +845,18 @@ impl Engine {
         let settings = self.sources.load().settings;
         let mut entry = None;
         if kind == JobKind::Meeting {
-            entry = self.entry.take();
-            if let Some(entry) = &mut entry {
-                entry.journal.reached = Reached::HandingOff;
-                entry.save_or_warn();
+            // A crash from here on must not hand it over a second time, so
+            // without a record of the hand-off there is none.
+            match self.record_hand_off(&context) {
+                Ok(recorded) => entry = Some(recorded),
+                Err(error) => {
+                    self.work(
+                        "capture-job",
+                        || Ok(()),
+                        move |_| Msg::JobFinished(id, None, context.recording, Err(error.into())),
+                    );
+                    return;
+                }
             }
         }
         let exporter = Arc::clone(&self.parts.exporter);
@@ -791,22 +864,58 @@ impl Engine {
         let recording = context.recording.clone();
         self.work(
             "capture-job",
-            move || match kind {
-                JobKind::Export => jobs::export(
-                    exporter.as_ref(),
-                    &context,
-                    format.unwrap_or(ExportFormat::Webm),
-                    &cancel,
-                ),
-                JobKind::Publish => {
-                    jobs::publish(&settings.publish_command, &context, jobs::PUBLISH_LIMIT)
-                }
-                JobKind::Meeting => {
-                    jobs::meeting(&settings.meeting_command, &context, jobs::MEETING_LIMIT)
-                }
+            move || {
+                Ok(match kind {
+                    JobKind::Export => jobs::export(
+                        exporter.as_ref(),
+                        &context,
+                        format.unwrap_or(ExportFormat::Webm),
+                        &cancel,
+                    ),
+                    JobKind::Publish => {
+                        jobs::publish(&settings.publish_command, &context, jobs::PUBLISH_LIMIT)
+                    }
+                    JobKind::Meeting => {
+                        jobs::meeting(&settings.meeting_command, &context, jobs::MEETING_LIMIT)
+                    }
+                })
             },
-            move |finished| Msg::JobFinished(id, entry.map(Box::new), recording, finished),
+            move |finished: Result<Result<JobOutput, Failure>, String>| {
+                let finished = finished.unwrap_or_else(|error| Err(Failure::uncertain(error)));
+                Msg::JobFinished(id, entry.map(Box::new), recording, finished)
+            },
         );
+    }
+
+    /// On an error the journal stays where it was, for another try.
+    fn record_hand_off(&mut self, context: &JobContext) -> Result<Entry, String> {
+        let not_recorded = |error| {
+            format!("The recording was not handed over, because that could not be noted: {error:#}")
+        };
+        let mut entry = match self.entry.take() {
+            Some(entry) => entry,
+            None => {
+                let finished = self
+                    .finished
+                    .clone()
+                    .ok_or_else(|| "There is no finished recording".to_string())?;
+                let mut entry = self
+                    .journals
+                    .create(finished.spec, After::Keep)
+                    .map_err(not_recorded)?;
+                entry.journal.movie = Some(finished.movie);
+                entry
+            }
+        };
+        let before = entry.journal.reached;
+        entry.journal.spec.movie.clone_from(&context.recording);
+        entry.journal.reached = Reached::HandingOff;
+        if let Err(error) = entry.save() {
+            entry.journal.reached = before;
+            self.entry = Some(entry);
+            return Err(not_recorded(error));
+        }
+        Ok(entry)
     }
 
     fn job_finished(
@@ -814,13 +923,13 @@ impl Engine {
         id: JobId,
         entry: Option<Box<Entry>>,
         recording: PathBuf,
-        finished: Result<JobOutput, String>,
+        finished: Result<JobOutput, Failure>,
     ) -> Vec<Effect> {
         if let Some(entry) = entry {
             entry.remove();
         }
-        if let Err(error) = &finished {
-            warn!(recording = %recording.display(), "a capture job failed: {error}");
+        if let Err(Failure { message, .. }) = &finished {
+            warn!(recording = %recording.display(), "a capture job failed: {message}");
         }
         let now_at = finished
             .as_ref()
@@ -832,7 +941,14 @@ impl Engine {
 
     /// Works through what earlier processes left, beside new recordings.
     fn recover(&mut self) {
-        let unfinished = self.journals.unfinished();
+        // Before anything can start, so a new recording cannot take the name
+        // of one that is about to be deleted.
+        let (discarded, unfinished): (Vec<_>, Vec<_>) = self
+            .journals
+            .unfinished()
+            .into_iter()
+            .partition(|entry| entry.journal.reached == Reached::Discarded);
+        discarded.into_iter().for_each(Entry::finish_discard);
         if unfinished.is_empty() {
             return;
         }
@@ -919,6 +1035,7 @@ impl Engine {
                 | Msg::Locked(_)
                 | Msg::Asleep(_)
                 | Msg::LockRequested
+                | Msg::Settled(_)
                 | Msg::Guarded(_)
                 | Msg::Progress(..)
                 | Msg::ShutDown => {}
@@ -941,6 +1058,10 @@ impl Engine {
     }
 }
 
+fn not_deleted(error: anyhow::Error) -> String {
+    format!("The recording is being deleted, but would come back after a crash: {error:#}")
+}
+
 fn has_content(spec: &RecordingSpec) -> bool {
     std::fs::metadata(&spec.movie).is_ok_and(|file| file.len() > 0)
 }
@@ -956,6 +1077,7 @@ fn pipeline_input(entry: &Entry, provider: Result<crate::utils::Config, String>)
     let journal = &entry.journal;
     let spec = &journal.spec;
     let movie = journal.movie.clone();
+    let collected = journal.collected.clone().unwrap_or_default();
     PipelineInput {
         session: Session {
             created_at_ms: spec.created_at_ms,
@@ -963,9 +1085,9 @@ fn pipeline_input(entry: &Entry, provider: Result<crate::utils::Config, String>)
             title: spec.title.clone(),
             target: spec.target.clone(),
             strokes: journal.strokes.clone(),
-            events: journal.collected.events.clone(),
-            cursor: journal.collected.cursor.clone(),
-            windows: journal.collected.windows.clone(),
+            events: collected.events,
+            cursor: collected.cursor,
+            windows: collected.windows,
         },
         movie: spec.movie.clone(),
         narration: spec
@@ -1010,6 +1132,7 @@ fn recover(
     entry.journal.attempts += 1;
     entry.save_or_warn();
 
+    let cut_short = entry.journal.reached == Reached::Recording;
     if entry.journal.movie.is_none() {
         match catch_unwind(AssertUnwindSafe(|| parts.recorder.recover(&spec))) {
             Ok(Ok(movie)) => {
@@ -1033,6 +1156,16 @@ fn recover(
         "Recovered after the capture service stopped unexpectedly".to_string()
     }];
     warnings.extend(movie.warning.clone());
+    if cut_short && entry.journal.after == After::Bundle {
+        warnings.push(
+            if entry.journal.collected.is_some() {
+                "Clicks, keys, the pointer and windows from its last seconds may be missing"
+            } else {
+                "Clicks, keys, the pointer and windows were lost"
+            }
+            .to_string(),
+        );
+    }
     let mut bundle = None;
     let mut clipboard = None;
     if entry.journal.after == After::Bundle {
@@ -1094,8 +1227,10 @@ fn recover(
         },
         clipboard,
         meeting,
+        maybe_handed_off: entry.journal.reached == Reached::HandingOff,
     };
     info!(recording = %spec.movie.display(), "recovered a recording");
+    let finished = Finished { spec, movie };
     if meeting {
         // Recovering it worked; only handing it over is left.
         entry.journal.attempts = 0;
@@ -1103,11 +1238,13 @@ fn recover(
         return Ok(Some(Recovery {
             recovered,
             entry: Some(entry),
+            finished,
         }));
     }
     entry.remove();
     Ok(Some(Recovery {
         recovered,
         entry: None,
+        finished,
     }))
 }

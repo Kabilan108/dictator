@@ -22,6 +22,8 @@ pub enum Act {
     /// Go on until cancelled.
     Hang,
     Panic,
+    /// Never return, whatever is cancelled.
+    Stall,
 }
 
 #[derive(Default)]
@@ -32,7 +34,13 @@ pub struct Script {
     pub dies_at_once: bool,
     pub stop: Act,
     pub recover: Act,
+    pub discard: Act,
     pub overlay: Act,
+    /// How long the overlay takes to open.
+    pub overlay_opens_in: Duration,
+    /// Whether the collector can say what it has so far. The real one cannot
+    /// yet.
+    pub saves_input: bool,
     pub input: Act,
     pub pipeline: Act,
     pub export: Act,
@@ -82,6 +90,9 @@ fn act(act: Act, what: &str, cancel: Option<&CancellationToken>) -> Result<(), S
         Act::Succeed => Ok(()),
         Act::Fail => Err(format!("The {what} failed")),
         Act::Panic => panic!("the {what} panicked on purpose"),
+        Act::Stall => loop {
+            std::thread::park();
+        },
         Act::Hang => {
             while cancel.is_some_and(|cancel| !cancel.is_cancelled()) {
                 std::thread::sleep(Duration::from_millis(2));
@@ -220,8 +231,10 @@ impl Recording for FakeRecording {
     }
 
     fn discard(self: Box<Self>) {
-        let _ = std::fs::remove_file(&self.spec.movie);
         self.fakes.call("discard");
+        let how = self.fakes.script().discard;
+        let _ = act(how, "discard", None);
+        let _ = std::fs::remove_file(&self.spec.movie);
     }
 }
 
@@ -256,7 +269,7 @@ impl Collecting for Fakes {
     }
 
     fn so_far(&self, _clock: &CaptureClock) -> Option<Collected> {
-        Some(collected())
+        self.script().saves_input.then(collected)
     }
 
     fn stop(self: Box<Self>, _clock: &CaptureClock) -> Collected {
@@ -268,6 +281,9 @@ impl Overlay for Fakes {
     fn show(&self, _setup: OverlaySetup, service: ServiceHandle) -> Result<(), String> {
         let how = self.script().overlay;
         act(how, "overlay", None)?;
+        self.call("opening");
+        let opens_in = self.script().overlay_opens_in;
+        std::thread::sleep(opens_in);
         self.script().overlay_handle = Some(service);
         self.call("show");
         Ok(())

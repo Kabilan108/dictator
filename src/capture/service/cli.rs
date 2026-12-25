@@ -73,6 +73,8 @@ enum Commands {
     Export { format: Format },
     /// run the publish command on the finished recording
     Publish,
+    /// hand the finished recording to the meeting command, or try again
+    Meeting,
     /// copy the finished recording's text, link or path
     Copy,
     /// open the finished recording
@@ -302,6 +304,7 @@ fn control(service: &Remote, command: Commands, out: &mut dyn Write) -> Result<(
             },
         },
         Commands::Publish => Command::Publish,
+        Commands::Meeting => Command::Meeting,
         Commands::Copy => Command::Copy,
         Commands::Open => Command::Open,
         Commands::OpenFolder => Command::OpenFolder,

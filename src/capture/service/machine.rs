@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Local};
 
+use super::jobs::Failure;
 use super::naming::{self, AudioTrack};
 use super::ports::{Movie, PickRequest, Picked, PipelineOutput};
 use crate::capture::clock::CaptureClock;
@@ -17,7 +18,7 @@ use crate::capture::protocol::{
     KeyDisplay, Phase, Preset, Progress, StartRequest, State,
 };
 
-pub const ALL_ACTIONS: [Action; 13] = [
+pub const ALL_ACTIONS: [Action; 14] = [
     Action::Start,
     Action::Pause,
     Action::Resume,
@@ -28,6 +29,7 @@ pub const ALL_ACTIONS: [Action; 13] = [
     Action::Rename,
     Action::Export,
     Action::Publish,
+    Action::Meeting,
     Action::Copy,
     Action::Open,
     Action::OpenFolder,
@@ -153,6 +155,22 @@ pub struct Recovered {
     pub clipboard: Option<String>,
     /// Hand it to the meeting command, which had not been run.
     pub meeting: bool,
+    /// The meeting command had been started and nobody knows how it ended.
+    pub maybe_handed_off: bool,
+}
+
+/// Whether the meeting command has the recording. Kept apart from the last
+/// job, which a later export would replace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HandOff {
+    /// Never tried, or it said that it failed.
+    #[default]
+    Open,
+    /// The recording's name is no longer ours to change.
+    Taken,
+    /// It was cut off and may have the recording. Trying again could process
+    /// one meeting twice.
+    Unknown,
 }
 
 #[derive(Debug, Default)]
@@ -160,8 +178,7 @@ struct Outcome {
     result: CaptureResult,
     clipboard: Option<String>,
     movie_present: bool,
-    /// The meeting command took it, so its name is no longer ours to change.
-    handed_off: bool,
+    hand_off: HandOff,
     job: Option<(JobId, Job)>,
 }
 
@@ -325,7 +342,7 @@ impl Machine {
                     "Meeting recordings have no drawing"
                 },
             ),
-            Action::Rename | Action::Export | Action::Publish => match outcome {
+            Action::Rename | Action::Export | Action::Publish | Action::Meeting => match outcome {
                 None => (false, "There is no finished recording"),
                 Some(outcome) if !outcome.movie_present => {
                     (false, "The recording is no longer where it was saved")
@@ -334,9 +351,20 @@ impl Machine {
                     (false, "Another job is still using the recording")
                 }
                 Some(outcome) if action == Action::Rename => (
-                    !outcome.handed_off,
+                    outcome.hand_off != HandOff::Taken,
                     "The meeting command has taken the recording",
                 ),
+                Some(outcome) if action == Action::Meeting => match outcome.hand_off {
+                    HandOff::Open => (
+                        !self.settings.meeting_command.is_empty(),
+                        "No meeting command is set in Settings",
+                    ),
+                    HandOff::Taken => (false, "The meeting command has taken the recording"),
+                    HandOff::Unknown => (
+                        false,
+                        "The meeting command may already have taken the recording",
+                    ),
+                },
                 Some(_) if action == Action::Publish => (
                     !self.settings.publish_command.is_empty(),
                     "No publish command is set in Settings",
@@ -370,6 +398,7 @@ impl Machine {
             Command::Rename { .. } => Action::Rename,
             Command::Export { .. } => Action::Export,
             Command::Publish => Action::Publish,
+            Command::Meeting => Action::Meeting,
             Command::Copy => Action::Copy,
             Command::Open => Action::Open,
             Command::OpenFolder => Action::OpenFolder,
@@ -396,7 +425,7 @@ impl Machine {
             Command::Cancel => self.cancel(),
             Command::Dismiss => {
                 self.reset();
-                Vec::new()
+                vec![Effect::Settle]
             }
             Command::Draw { on } => {
                 let on = on.unwrap_or(!self.drawing());
@@ -413,6 +442,7 @@ impl Machine {
             }
             Command::Export { format } => self.start_job(JobKind::Export, Some(format)),
             Command::Publish => self.start_job(JobKind::Publish, None),
+            Command::Meeting => self.start_job(JobKind::Meeting, None),
             Command::Copy => self.outcome().map_or_else(Vec::new, |outcome| {
                 let text = outcome
                     .result
@@ -442,6 +472,8 @@ impl Machine {
     }
 
     fn start(&mut self, request: StartRequest, now: Now) -> Vec<Effect> {
+        // A hand-off that never came about keeps its journal until then.
+        let settle = matches!(self.stage, Stage::Done(_)).then_some(Effect::Settle);
         self.reset();
         self.hold_at_start = false;
         self.run += 1;
@@ -466,10 +498,11 @@ impl Machine {
             tracks: naming::audio_tracks(microphone, desktop_audio),
         };
         self.stage = Stage::Selecting;
-        vec![Effect::Pick(PickRequest {
+        let pick = Effect::Pick(PickRequest {
             kind: request.target,
             output: request.output,
-        })]
+        });
+        settle.into_iter().chain([pick]).collect()
     }
 
     fn toggle_pause(&mut self, at_ns: u64) -> Vec<Effect> {
@@ -807,7 +840,7 @@ impl Machine {
             result,
             clipboard,
             movie_present: true,
-            handed_off: false,
+            hand_off: HandOff::Open,
             job: None,
         }));
     }
@@ -842,7 +875,7 @@ impl Machine {
     pub fn job_finished(
         &mut self,
         id: JobId,
-        finished: Result<JobOutput, String>,
+        finished: Result<JobOutput, Failure>,
         movie_present: bool,
     ) -> Vec<Effect> {
         let current = match &mut self.stage {
@@ -860,7 +893,9 @@ impl Machine {
                     Ok(output) => {
                         job.phase = JobPhase::Done;
                         job.output = output.output;
-                        outcome.handed_off |= job.kind == JobKind::Meeting;
+                        if job.kind == JobKind::Meeting {
+                            outcome.hand_off = HandOff::Taken;
+                        }
                         if let Some(recording) = output.recording {
                             outcome.result.recording = recording;
                         }
@@ -869,9 +904,14 @@ impl Machine {
                             outcome.result.copied = false;
                         }
                     }
-                    Err(error) => {
+                    Err(Failure { message, uncertain }) => {
                         job.phase = JobPhase::Error;
-                        job.error = Some(error);
+                        job.error = Some(if uncertain && job.kind == JobKind::Meeting {
+                            outcome.hand_off = HandOff::Unknown;
+                            sentences(&[&*message, "It may have taken the recording already"])
+                        } else {
+                            message
+                        });
                     }
                 }
             }
@@ -917,6 +957,11 @@ impl Machine {
             self.info = recovered.info;
             self.warnings.extend(recovered.result.warning.clone());
             self.done(recovered.result, recovered.clipboard);
+            if let Stage::Done(outcome) = &mut self.stage
+                && recovered.maybe_handed_off
+            {
+                outcome.hand_off = HandOff::Unknown;
+            }
             if recovered.meeting {
                 return self.start_job(JobKind::Meeting, None);
             }
