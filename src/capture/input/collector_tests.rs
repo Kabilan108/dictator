@@ -1328,6 +1328,16 @@ fn start_options(
     (Collector::start_in(options, places), directory)
 }
 
+/// The real collector over a simulated niri with one window, and no devices,
+/// for tests of what is built on it. The folder has to outlive it.
+pub(crate) fn simulated(options: Options) -> (Collector, tempfile::TempDir) {
+    let options = Options {
+        target: target(),
+        ..options
+    };
+    start_options(options, US, Duration::ZERO, hello())
+}
+
 const US: &str = r#"input { keyboard { xkb { layout "us"; }; }; }"#;
 
 #[test]

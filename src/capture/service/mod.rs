@@ -120,12 +120,6 @@ impl ServiceHandle {
         self.door.send(Msg::Drawing(self.run, active, pen));
     }
 
-    /// Whether keys may be shown now. False from the moment the session locks
-    /// or a stop arrives, which can be before the collector has heard of it.
-    pub fn input_is_open(&self) -> bool {
-        self.door.input_is_open()
-    }
-
     /// Every stroke of the recording so far, sent whenever one is finished,
     /// undone or cleared. Only read if the overlay does not live to answer
     /// `finish`, and saved in case the process does not either.

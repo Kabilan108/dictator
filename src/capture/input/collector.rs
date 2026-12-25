@@ -1209,4 +1209,4 @@ impl Collector {
 
 #[cfg(test)]
 #[path = "collector_tests.rs"]
-mod tests;
+pub(super) mod tests;

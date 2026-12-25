@@ -304,9 +304,6 @@ impl Bridge {
             return;
         };
         for live in shown.feed.drain() {
-            if matches!(live, Live::Keys(_)) && !shown.service.input_is_open() {
-                continue;
-            }
             if let Some(input) = overlay_input(live) {
                 self.overlay.send(input);
             }

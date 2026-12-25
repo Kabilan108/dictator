@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::ServiceHandle;
 use super::naming::AudioTrack;
 use crate::capture::clock::CaptureClock;
-use crate::capture::input::LiveFeed;
+use crate::capture::input::{Cutoff, LiveFeed};
 use crate::capture::model::{CursorSample, Event, Rect, Session, Stroke, Target, WindowSnapshot};
 use crate::capture::protocol::{ExportFormat, KeyDisplay, Preset, Progress, State, TargetKind};
 use crate::utils::Config;
@@ -157,24 +157,29 @@ pub struct Collected {
 }
 
 pub trait Input: Send + Sync {
+    /// Starts paused: nothing is kept or shown before the first `resume`.
     fn start(&self, setup: InputSetup) -> Result<Box<dyn Collecting>, String>;
 }
 
-/// Paused before everything else and resumed after it, so no key falls into
-/// a pause.
+/// The collector's calls come from one thread, in order. Only its [`Cutoff`]
+/// is used from others.
 pub trait Collecting: Send {
     /// What the overlay shows as it happens.
     fn feed(&self) -> LiveFeed;
     /// What this recording goes without.
     fn warnings(&self) -> Vec<String>;
-    fn pause(&self);
-    fn resume(&self);
+    /// Closes the input at once, from any thread and without waiting. Every
+    /// close is followed by [`Collecting::pause_at`] with its time.
+    fn cutoff(&self) -> Cutoff;
+    /// As of `at_ns`, a moment ago; what came after it is taken back.
+    fn pause_at(&self, at_ns: u64);
+    /// False when a later close has yet to be followed by its pause, so
+    /// nothing is read still.
+    fn resume(&self) -> bool;
     fn set_drawing(&self, on: bool);
-    /// Everything so far, saved now and then so a crash does not lose it.
-    /// `None` when the collector only knows at the end.
-    fn so_far(&self, _clock: &CaptureClock) -> Option<Collected> {
-        None
-    }
+    /// Everything so far but the last moments, saved now and then so a crash
+    /// does not lose it.
+    fn so_far(&self, clock: &CaptureClock) -> Collected;
     fn stop(self: Box<Self>, clock: &CaptureClock) -> Collected;
 }
 

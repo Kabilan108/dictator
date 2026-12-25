@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::ServiceHandle;
 use super::ports::*;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
-use crate::capture::input::LiveFeed;
+use crate::capture::input::{Cutoff, LiveFeed};
 use crate::capture::model::{Event, Rect, Session, Stroke, StrokePoint, Target, TargetMode};
 use crate::capture::protocol::{ExportFormat, Phase, Progress, State};
 
@@ -56,9 +56,7 @@ pub struct Script {
     pub overlay: Act,
     /// How long the overlay takes to open.
     pub overlay_opens_in: Duration,
-    /// Whether the collector can say what it has so far. The real one cannot
-    /// yet.
-    pub saves_input: bool,
+    pub cutoff: Cutoff,
     pub input: Act,
     pub pipeline: Act,
     /// Whether an earlier process had published the bundle.
@@ -314,20 +312,25 @@ impl Collecting for Fakes {
         Vec::new()
     }
 
-    fn pause(&self) {
+    fn cutoff(&self) -> Cutoff {
+        self.script().cutoff.clone()
+    }
+
+    fn pause_at(&self, _at_ns: u64) {
         self.call("input pause");
     }
 
-    fn resume(&self) {
+    fn resume(&self) -> bool {
         self.call("input resume");
+        true
     }
 
     fn set_drawing(&self, on: bool) {
         self.call(format!("input drawing {on}"));
     }
 
-    fn so_far(&self, _clock: &CaptureClock) -> Option<Collected> {
-        self.script().saves_input.then(collected)
+    fn so_far(&self, _clock: &CaptureClock) -> Collected {
+        collected()
     }
 
     fn stop(self: Box<Self>, _clock: &CaptureClock) -> Collected {

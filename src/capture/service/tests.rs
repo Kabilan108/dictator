@@ -71,6 +71,16 @@ impl Rig {
         std::fs::read_to_string(self.path("rec/demo.mp4")).ok()
     }
 
+    /// The one recording's journal, or nothing.
+    fn journal(&self) -> String {
+        let folder = std::fs::read_dir(self.path("journals"))
+            .ok()
+            .and_then(|mut folders| folders.next()?.ok());
+        folder
+            .and_then(|folder| std::fs::read_to_string(folder.path().join("journal.json")).ok())
+            .unwrap_or_default()
+    }
+
     fn journals(&self) -> usize {
         std::fs::read_dir(self.path("journals")).map_or(0, Iterator::count)
     }
@@ -554,7 +564,6 @@ fn service_child() {
             Ok("pipeline") => script.pipeline = Act::Hang,
             Ok("pipeline-stall") => script.pipeline = Act::Stall,
             Ok("discard") => script.discard = Act::Stall,
-            Ok("saves-input") => script.saves_input = true,
             Ok("overlay") => script.overlay_shows = Act::Stall,
             _ => {}
         },
@@ -564,7 +573,11 @@ fn service_child() {
             std::process::exit(1);
         }
     };
-    let service = Service::start(fakes.parts(), options, on_exit).unwrap();
+    let mut parts = fakes.parts();
+    if std::env::var("CAPTURE_TEST_STUCK").as_deref() == Ok("real-input") {
+        parts.input = Arc::new(SimulatedInput::default());
+    }
+    let service = Service::start(parts, options, on_exit).unwrap();
     service.stop_on_signals().unwrap();
     service.wait().unwrap();
 }
@@ -647,35 +660,100 @@ fn sigterm_interrupts_a_bundle_and_leaves_it_for_the_next_start() {
 }
 
 #[test]
-fn a_crash_is_recovered_with_the_ink_that_was_saved() {
+fn a_crash_is_recovered_with_what_was_saved_by_then() {
+    for (saved, events, warned) in [
+        (false, 0, "Clicks, keys, the pointer and windows were lost"),
+        (true, 1, "from its last seconds may be missing"),
+    ] {
+        let rig = Rig::new();
+        let (process, _client) = recording_process(&rig, Preset::Annotate, "");
+        if saved {
+            eventually("a checkpoint", || rig.journal().contains("Ctrl+K"));
+        }
+        assert!(!process.end(libc::SIGKILL).success());
+        assert!(
+            rig.path("capture.sock").exists(),
+            "a crash cleans nothing up"
+        );
+        assert_eq!(rig.movie().unwrap(), "frames");
+
+        let fakes = Fakes::default();
+        let _service = rig.serve(&fakes);
+        let state = wait_phase(&mut rig.client(), Phase::Done);
+        assert_eq!(rig.movie().unwrap(), "frames repaired");
+        assert_eq!(
+            (state.title.as_str(), state.label.as_str()),
+            ("demo", "DP-1 1280×720")
+        );
+        let warning = state.result.unwrap().warning.unwrap();
+        assert!(warning.starts_with("Recovered after"), "{warning}");
+        assert!(warning.contains(warned), "{warning}");
+        let script = fakes.script();
+        assert_eq!(script.session.as_ref().unwrap().events.len(), events);
+        assert_eq!(rig.journals(), 0);
+    }
+}
+
+/// The real collector, with a simulated niri and without devices.
+#[derive(Default)]
+struct SimulatedInput(std::sync::Mutex<Vec<tempfile::TempDir>>);
+
+impl super::ports::Input for SimulatedInput {
+    fn start(
+        &self,
+        setup: super::ports::InputSetup,
+    ) -> Result<Box<dyn super::ports::Collecting>, String> {
+        let options = super::input::options(setup);
+        assert!(options.paused, "it must not read before the gate opens");
+        let (collector, folder) = crate::capture::input::simulated(options);
+        self.0.lock().unwrap().push(folder);
+        Ok(Box::new(collector))
+    }
+}
+
+#[test]
+fn the_real_collector_is_recovered_after_a_crash() {
     let rig = Rig::new();
-    let (process, mut client) = recording_process(&rig, Preset::Annotate, "");
-    // A checkpoint is due with the first full second.
-    wait_for(&mut client, "two seconds", |state| state.elapsed_ms >= 2000);
-    assert!(!process.end(libc::SIGKILL).success());
-    assert!(
-        rig.path("capture.sock").exists(),
-        "a crash cleans nothing up"
-    );
-    assert_eq!(rig.movie().unwrap(), "frames");
+    let (process, _client) = recording_process(&rig, Preset::Annotate, "real-input");
+    eventually("a checkpoint with the window", || {
+        rig.journal().contains("app1")
+    });
+    process.end(libc::SIGKILL);
 
     let fakes = Fakes::default();
     let _service = rig.serve(&fakes);
-    let state = wait_phase(&mut rig.client(), Phase::Done);
-    assert_eq!(rig.movie().unwrap(), "frames repaired");
-    assert_eq!(
-        (state.title.as_str(), state.label.as_str()),
-        ("demo", "DP-1 1280×720")
-    );
-    let result = state.result.unwrap();
-    let warning = result.warning.unwrap();
-    assert!(warning.starts_with("Recovered after"), "{warning}");
-    assert!(
-        warning.contains("Clicks, keys, the pointer and windows were lost"),
-        "{warning}"
-    );
-    assert_eq!(fakes.script().session.as_ref().unwrap().events.len(), 0);
-    assert_eq!(rig.journals(), 0);
+    wait_phase(&mut rig.client(), Phase::Done);
+    let script = fakes.script();
+    let session = script.session.as_ref().unwrap();
+    assert_eq!(session.windows.len(), 1);
+    assert!(session.events.iter().any(|event| matches!(
+        event,
+        crate::capture::model::Event::AppChange { app, .. } if app == "app1"
+    )));
+}
+
+#[test]
+fn the_real_collector_goes_on_after_a_pause_and_a_refused_request() {
+    let fakes = Fakes::default();
+    let rig = Rig::new();
+    let mut parts = fakes.parts();
+    parts.input = Arc::new(SimulatedInput::default());
+    let _service = Service::start(parts, rig.options(), |_| {}).unwrap();
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    client.send(Command::Pause).unwrap();
+    // Refused, and it still closed the input for a moment.
+    client.send(Command::Pause).unwrap_err();
+    client.send(Command::Resume).unwrap();
+    // The window is only kept by a collector that reads again.
+    eventually("a checkpoint with the window", || {
+        rig.journal().contains("app1")
+    });
+    client.send(STOP).unwrap();
+    wait_phase(&mut client, Phase::Done);
+    let script = fakes.script();
+    assert!(!script.session.as_ref().unwrap().windows.is_empty());
 }
 
 #[test]
@@ -1105,7 +1183,6 @@ fn input_is_read_only_once_the_recording_is_known_to_run() {
         "starting",
         "start",
         "input",
-        "input pause",
         "opening",
         "show",
         "input resume",
@@ -1275,7 +1352,7 @@ fn a_recording_on_a_drive_that_is_away_waits_for_it() {
 #[test]
 fn a_recording_given_up_on_keeps_no_keys_and_no_voice() {
     let rig = Rig::new();
-    let (process, mut client) = recording_process(&rig, Preset::Annotate, "saves-input");
+    let (process, mut client) = recording_process(&rig, Preset::Annotate, "");
     wait_for(&mut client, "two seconds", |state| state.elapsed_ms >= 2000);
     process.end(libc::SIGKILL);
     let folder = std::fs::read_dir(rig.path("journals"))
@@ -1591,16 +1668,10 @@ fn a_hung_overlay_makes_the_process_fail_and_the_next_one_recover() {
 #[test]
 fn lost_input_keeps_the_last_checkpoint_and_the_ink() {
     let fakes = scripted(|script| {
-        script.saves_input = true;
         script.input_stop = Act::Panic;
     });
     let (rig, _service, mut client) = recording(Preset::Annotate, &fakes);
-    let saved = || {
-        let folder = std::fs::read_dir(rig.path("journals")).unwrap().next();
-        let journal = folder.unwrap().unwrap().path().join("journal.json");
-        std::fs::read_to_string(journal).unwrap().contains("Ctrl+K")
-    };
-    eventually("a checkpoint", saved);
+    eventually("a checkpoint", || rig.journal().contains("Ctrl+K"));
     client.send(STOP).unwrap();
     let result = wait_phase(&mut client, Phase::Done).result.unwrap();
     let warning = result.warning.unwrap();

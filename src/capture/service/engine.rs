@@ -373,8 +373,8 @@ impl Engine {
         self.input
             .ears
             .call("Saving the input", self.limits.part, move |ears| {
-                if let Some(collected) = ears.collector().and_then(|input| input.so_far(&clock)) {
-                    let _ = tx.send(Msg::Heard(run, collected));
+                if let Some(collector) = ears.collector() {
+                    let _ = tx.send(Msg::Heard(run, collector.so_far(&clock)));
                 }
             });
     }
@@ -1033,10 +1033,11 @@ impl Engine {
             let _ = ink_out.send(scene.finish());
         });
         let (events_out, events) = channel();
+        let gate = Arc::clone(&self.input.gate);
         self.input
             .ears
             .call("Stopping the input", self.limits.part, move |ears| {
-                let collected = ears.take_off().map(|collector| collector.stop(&clock));
+                let collected = ears.take_off(&gate).map(|collector| collector.stop(&clock));
                 let _ = events_out.send(collected);
             });
         let closing = self.closing.clone();
@@ -1133,10 +1134,11 @@ impl Engine {
         self.on_the_screen("Closing the overlay", |scene| {
             scene.finish();
         });
+        let gate = Arc::clone(&self.input.gate);
         self.input
             .ears
-            .call("Stopping the input", self.limits.part, |ears| {
-                drop(ears.take_off());
+            .call("Stopping the input", self.limits.part, move |ears| {
+                drop(ears.take_off(&gate));
             });
         let mut entry = self.entry.take();
         let marked = entry.as_mut().map_or(Ok(()), Entry::mark_discarded);

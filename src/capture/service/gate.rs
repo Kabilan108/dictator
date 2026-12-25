@@ -17,19 +17,42 @@ use super::lane::Lane;
 use super::machine::Run;
 use super::ports::{Collecting, Recording};
 use crate::capture::clock::monotonic_ns;
+use crate::capture::input::Cutoff;
 use crate::capture::protocol::Command;
 
 /// Set while the engine wants input. The other bits count the requests that
 /// arrived and are not dealt with.
+///
+/// The collector's own cutoff makes sure that a pause follows every close. It
+/// cannot know that the engine, with that request still in its queue, is about
+/// to ask for a resume from before it, or that the request is then refused.
 const WANTED: u64 = 1 << 63;
 
 /// Whether input may be read now.
 #[derive(Default)]
-pub(super) struct Gate(AtomicU64);
+pub(super) struct Gate {
+    state: AtomicU64,
+    /// When the latest request arrived that closed it.
+    closed_ns: AtomicU64,
+    /// Of the collector now running. Held only to copy or replace it.
+    cutoff: Mutex<Option<Cutoff>>,
+}
 
 impl Gate {
     pub fn is_open(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == WANTED
+        self.state.load(Ordering::SeqCst) == WANTED
+    }
+
+    fn cutoff(&self) -> MutexGuard<'_, Option<Cutoff>> {
+        self.cutoff.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self, at_ns: u64) {
+        self.state.fetch_add(1, Ordering::SeqCst);
+        self.closed_ns.fetch_max(at_ns, Ordering::SeqCst);
+        if let Some(cutoff) = &*self.cutoff() {
+            cutoff.close(at_ns);
+        }
     }
 }
 
@@ -38,19 +61,22 @@ impl Gate {
 pub(super) struct Ears {
     collector: Option<Box<dyn Collecting>>,
     reading: bool,
+    /// The latest close that a pause has followed.
+    handled_ns: u64,
 }
 
 impl Ears {
-    /// Takes a new collector in. It reads nothing before the gate opens,
-    /// whatever state it comes in.
+    /// Takes in a new collector, which is paused.
     pub fn put_on(&mut self, collector: Box<dyn Collecting>, gate: &Gate) {
-        collector.pause();
+        *gate.cutoff() = Some(collector.cutoff());
         self.collector = Some(collector);
         self.reading = false;
+        self.handled_ns = 0;
         self.follow(gate);
     }
 
-    pub fn take_off(&mut self) -> Option<Box<dyn Collecting>> {
+    pub fn take_off(&mut self, gate: &Gate) -> Option<Box<dyn Collecting>> {
+        *gate.cutoff() = None;
         self.collector.take()
     }
 
@@ -61,16 +87,24 @@ impl Ears {
     /// Does what the gate says by the time this runs, not what it said when
     /// this was asked for, so calls that wait in the lane do no harm.
     fn follow(&mut self, gate: &Gate) {
-        let read = gate.is_open();
-        if let Some(collector) = &self.collector
-            && read != self.reading
-        {
-            if read {
-                collector.resume();
-            } else {
-                collector.pause();
+        let Some(collector) = &self.collector else {
+            return;
+        };
+        let closed_ns = gate.closed_ns.load(Ordering::SeqCst);
+        if closed_ns > self.handled_ns {
+            collector.pause_at(closed_ns);
+            self.handled_ns = closed_ns;
+            self.reading = false;
+        }
+        match (gate.is_open(), self.reading) {
+            // When it stays shut a request has just arrived, and has put
+            // another call like this one in the lane.
+            (true, false) => self.reading = collector.resume(),
+            (false, true) => {
+                collector.pause_at(monotonic_ns());
+                self.reading = false;
             }
-            self.reading = read;
+            _ => {}
         }
     }
 }
@@ -92,17 +126,17 @@ impl Input {
             });
     }
 
-    fn hold(&self) -> Hold {
-        self.gate.0.fetch_add(1, Ordering::SeqCst);
+    fn hold(&self, at_ns: u64) -> Hold {
+        self.gate.close(at_ns);
         self.follow();
         Hold(self.clone())
     }
 
     pub fn set_wanted(&self, wanted: bool) {
         let before = if wanted {
-            self.gate.0.fetch_or(WANTED, Ordering::SeqCst)
+            self.gate.state.fetch_or(WANTED, Ordering::SeqCst)
         } else {
-            self.gate.0.fetch_and(!WANTED, Ordering::SeqCst)
+            self.gate.state.fetch_and(!WANTED, Ordering::SeqCst)
         };
         if (before & WANTED != 0) != wanted {
             self.follow();
@@ -158,7 +192,7 @@ pub(super) struct Hold(Input);
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.0.gate.0.fetch_sub(1, Ordering::SeqCst);
+        self.0.gate.state.fetch_sub(1, Ordering::SeqCst);
         self.0.follow();
     }
 }
@@ -210,7 +244,7 @@ impl Door {
     }
 
     fn enter(&self, shuts: Shuts, msg: impl FnOnce(Arrival) -> Msg) {
-        let hold = (shuts != Shuts::Nothing).then(|| self.input.hold());
+        let hold = (shuts != Shuts::Nothing).then(|| self.input.hold(monotonic_ns()));
         let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
         let at_ns = monotonic_ns();
         if let Shuts::Recording(asked_by) = shuts {
@@ -252,10 +286,6 @@ impl Door {
     /// For what has no time of its own.
     pub fn send(&self, msg: Msg) {
         let _ = self.engine.send(msg);
-    }
-
-    pub fn input_is_open(&self) -> bool {
-        self.input.gate.is_open()
     }
 }
 
@@ -300,10 +330,15 @@ mod tests {
         };
         input.set_wanted(true);
         put_on();
-        assert_eq!(calls(&input, &fakes), ["input pause", "input resume"]);
+        assert_eq!(calls(&input, &fakes), ["input resume"]);
 
-        let (stop, lock) = (input.hold(), input.hold());
-        assert_eq!(calls(&input, &fakes), ["input pause"]);
+        let (stop, lock) = (input.hold(monotonic_ns()), input.hold(monotonic_ns()));
+        let paused = calls(&input, &fakes);
+        assert!(!paused.is_empty());
+        assert!(
+            paused.iter().all(|call| call == "input pause"),
+            "{paused:?}"
+        );
         input.set_wanted(false);
         // The engine is still busy with a resume from before the stop.
         input.set_wanted(true);
@@ -316,7 +351,7 @@ mod tests {
         assert_eq!(calls(&input, &fakes), ["input resume"]);
 
         // A request that arrives before the collector does holds it, too.
-        let stop = input.hold();
+        let stop = input.hold(monotonic_ns());
         put_on();
         assert!(!calls(&input, &fakes).contains(&"input resume".to_string()));
         drop(stop);
@@ -325,23 +360,33 @@ mod tests {
 
     #[test]
     fn a_busy_collector_cannot_delay_the_cutoff_or_the_request() {
+        let fakes = Fakes::default();
         let input = input();
         input.set_wanted(true);
+        let (gate, collector) = (Arc::clone(&input.gate), Box::new(fakes.clone()));
+        input.ears.call("Starting", LIMIT, move |ears| {
+            ears.put_on(collector, &gate);
+        });
+        assert_eq!(calls(&input, &fakes), ["input resume"]);
         input.ears.call("Snapshotting", LIMIT, |_| {
             std::thread::sleep(Duration::from_secs(2));
         });
         let (tx, rx) = channel();
+        let gate = Arc::clone(&input.gate);
         let door = Door::new(tx, input, Reel::default());
-        assert!(door.input_is_open());
+        // The cutoff only shows its times.
+        let times = || format!("{:?}", fakes.script().cutoff);
+        let open = times();
         let asked = Instant::now();
         door.locked(true);
-        assert!(!door.input_is_open());
+        assert!(!gate.is_open());
+        assert_ne!(times(), open, "the collector was not cut off");
         let Ok(Msg::Locked(true, arrival)) = rx.try_recv() else {
             panic!("the lock was not queued");
         };
         assert!(asked.elapsed() < Duration::from_secs(1));
         drop(arrival);
-        assert!(door.input_is_open());
+        assert!(gate.is_open());
     }
 
     #[test]
