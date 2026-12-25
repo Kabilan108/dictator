@@ -701,6 +701,25 @@ fn is_shortcut(text: &str) -> bool {
         || text.chars().all(|c| "←↑→↓⏎⎋⇥⌫⌦␣".contains(c))
 }
 
+/// What was pressed and how often, from keys as the overlay shows them:
+/// `Escape ×2`. `None` for typed text, whatever it ends in.
+pub fn pressed(text: &str) -> Option<(&str, usize)> {
+    let (keys, count) = text
+        .rsplit_once(" ×")
+        .and_then(|(keys, count)| Some((keys, count.parse().ok()?)))
+        .unwrap_or((text, 1));
+    is_shortcut(keys).then_some((keys, count))
+}
+
+/// ` twice`, ` 3 times`; nothing for once.
+pub fn times(count: usize) -> String {
+    match count {
+        0 | 1 => String::new(),
+        2 => " twice".into(),
+        _ => format!(" {count} times"),
+    }
+}
+
 pub fn describe_event(event: &Event) -> String {
     match event {
         Event::Click { x, y, button, .. } => {
@@ -732,8 +751,10 @@ pub fn describe_event(event: &Event) -> String {
             )
         }
         Event::Scroll { dx, dy, .. } => format!("scrolled {}", direction(*dx, *dy, 0.0)),
-        Event::Keys { text, .. } if is_shortcut(text) => format!("pressed {}", one_line(text)),
-        Event::Keys { text, .. } => format!("typed “{}”", one_line(text)),
+        Event::Keys { text, .. } => match pressed(text) {
+            Some((keys, count)) => format!("pressed {}{}", one_line(keys), times(count)),
+            None => format!("typed “{}”", one_line(text)),
+        },
         Event::AppChange { app, title, .. } => format!(
             "switched to {}{}",
             one_line(app),
@@ -1392,6 +1413,11 @@ mod tests {
             ("Ctrl+Shift+P", "pressed Ctrl+Shift+P"),
             ("Esc", "pressed Esc"),
             ("F12", "pressed F12"),
+            ("Escape ×2", "pressed Escape twice"),
+            ("Ctrl+Z ×3", "pressed Ctrl+Z 3 times"),
+            ("Backspace ×12", "pressed Backspace 12 times"),
+            ("a 2 ×2", "typed “a 2 ×2”"),
+            ("Escape ×", "typed “Escape ×”"),
             ("hello world", "typed “hello world”"),
             ("a+b", "typed “a+b”"),
             ("x]\n[capture 9:99", "typed “x\\] \\[capture 9:99”"),

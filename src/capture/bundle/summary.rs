@@ -11,7 +11,9 @@ use super::marks::{mark_label, numbered};
 use super::text::{
     CLAUSE_GAP_MS, ends_clause, format_clock, join_words, name, normalized, one_line, quoted,
 };
-use crate::capture::analysis::{COALESCE_MS, describe_event, marks_on, settled_events};
+use crate::capture::analysis::{
+    COALESCE_MS, describe_event, marks_on, pressed, settled_events, times,
+};
 use crate::capture::model::{
     Annotation, Event, Keyframe, KeyframeReason, Mark, Target, TargetMode, TimedText,
     WindowSnapshot,
@@ -474,6 +476,8 @@ struct Happening {
     what: String,
     place: String,
     count: usize,
+    /// Pressed keys, which come with a count of their own.
+    keys: bool,
 }
 
 impl Happening {
@@ -484,6 +488,7 @@ impl Happening {
             what,
             place,
             count: 1,
+            keys: false,
         }
     }
 }
@@ -509,7 +514,7 @@ fn folded(mut happenings: Vec<Happening>) -> Vec<Item> {
                 if last.what == next.what && next.t.saturating_sub(last.last) < REPEAT_MS =>
             {
                 last.last = next.last;
-                last.count += 1;
+                last.count += next.count;
                 last.place.clear();
             }
             _ => folded.push(next),
@@ -518,10 +523,10 @@ fn folded(mut happenings: Vec<Happening>) -> Vec<Item> {
     folded
         .into_iter()
         .map(|happening| {
-            let count = if happening.count > 1 {
-                format!(" ×{}", happening.count)
-            } else {
-                String::new()
+            let count = match happening.count {
+                1 => String::new(),
+                count if happening.keys => times(count),
+                count => format!(" ×{count}"),
             };
             Item {
                 t: happening.t,
@@ -543,7 +548,23 @@ fn describe(action: &Action, windows: &[WindowSnapshot]) -> Happening {
     let (x, y) = match action.event {
         Event::Click { x, y, .. } | Event::Scroll { x, y, .. } => (x, y),
         Event::Drag { x0, y0, .. } => (x0, y0),
-        Event::Keys { .. } => return Happening::new(t, last, text, String::new()),
+        Event::Keys {
+            text: ref shown, ..
+        } => {
+            let Some((keys, count)) = pressed(shown) else {
+                return Happening::new(t, last, text, String::new());
+            };
+            let once = Event::Keys {
+                t,
+                t1: last,
+                text: keys.to_owned(),
+            };
+            return Happening {
+                count,
+                keys: true,
+                ..Happening::new(t, last, describe_event(&once), String::new())
+            };
+        }
         // Window titles stay in annotation.json: the window may be outside
         // what was recorded.
         Event::AppChange { ref app, .. } => {
@@ -847,6 +868,16 @@ mod tests {
                 key(12_000),
                 key(12_400),
                 key(13_000),
+                Event::Keys {
+                    t: 13_500,
+                    t1: 13_900,
+                    text: "Ctrl+Z ×2".into(),
+                },
+                Event::Keys {
+                    t: 17_000,
+                    t1: 17_300,
+                    text: "Escape ×2".into(),
+                },
                 scroll(20_000, 5.0),
                 scroll(20_200, 9.0),
                 drag(30_000, 0.21),
@@ -855,7 +886,8 @@ mod tests {
             [
                 "· 0:01 double-clicked in Firefox (x 0.50, y 0.50)",
                 "· 0:06 right-clicked in Firefox ×2",
-                "· 0:12 pressed Ctrl+Z ×3",
+                "· 0:12 pressed Ctrl+Z 5 times",
+                "· 0:17 pressed Escape twice",
                 "· 0:20 scrolled down in Firefox",
                 "· 0:30 dragged a little in Firefox (x 0.20, y 0.50 → x 0.21, y 0.50)",
                 "· 0:31 dragged right in Firefox (x 0.20, y 0.50 → x 0.90, y 0.50)",
