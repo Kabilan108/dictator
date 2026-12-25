@@ -203,7 +203,10 @@ impl Recording for ScreenRecording {
         }
     }
 
-    fn stop(self: Box<Self>) -> Result<Movie, String> {
+    fn stop(self: Box<Self>, at_ns: u64) -> Result<Movie, String> {
+        if let Err(error) = self.recorder.pause(at_ns) {
+            tracing::warn!("the recorder did not stop on time: {error:#}");
+        }
         let warnings = |extra: Option<String>| {
             let mut all = self
                 .warnings

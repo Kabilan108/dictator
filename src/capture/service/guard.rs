@@ -7,7 +7,6 @@
 //! stay paused.
 
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -18,6 +17,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{Connection, MatchRule, MessageStream};
 
 use super::engine::Msg;
+use super::gate::Door;
 
 const LOGIN: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";
@@ -41,19 +41,19 @@ pub enum Guard {
 }
 
 /// Reports until `closing` fires, connecting again whenever the bus is lost.
-pub(super) async fn watch(guard: Guard, engine: Sender<Msg>, closing: CancellationToken) {
+pub(super) async fn watch(guard: Guard, door: Door, closing: CancellationToken) {
     if guard == Guard::Off {
-        let _ = engine.send(Msg::Guarded(Ok(())));
+        door.send(Msg::Guarded(Ok(())));
         return;
     }
     let follow = async {
         loop {
-            let ended = match follow(&guard, &engine).await {
+            let ended = match follow(&guard, &door).await {
                 Ok(()) => "logind went away".to_string(),
                 Err(error) => format!("{error:#}"),
             };
             warn!("cannot tell when the session locks: {ended}");
-            let _ = engine.send(Msg::Guarded(Err(ended)));
+            door.send(Msg::Guarded(Err(ended)));
             tokio::time::sleep(RETRY).await;
         }
     };
@@ -70,7 +70,7 @@ async fn within<T>(what: &str, answer: impl Future<Output = zbus::Result<T>>) ->
         .with_context(|| format!("failed {what}"))
 }
 
-async fn follow(guard: &Guard, engine: &Sender<Msg>) -> Result<()> {
+async fn follow(guard: &Guard, door: &Door) -> Result<()> {
     let connecting = async {
         match guard {
             Guard::Bus(address) => {
@@ -88,26 +88,26 @@ async fn follow(guard: &Guard, engine: &Sender<Msg>) -> Result<()> {
     let mut sleep = signals(&bus, MANAGER_PATH, MANAGER, "PrepareForSleep").await?;
     let mut lock = signals(&bus, &session, SESSION, "Lock").await?;
     let mut changes = signals(&bus, &session, PROPERTIES, "PropertiesChanged").await?;
-    let tell = |msg| {
-        let _ = engine.send(msg);
-    };
-    tell(Msg::Locked(locked(&bus, &session).await?));
-    tell(Msg::Asleep(false));
-    tell(Msg::Guarded(Ok(())));
+    let first = door.arrive(true);
+    door.send(Msg::Locked(locked(&bus, &session).await?, first));
+    door.send(Msg::Asleep(false, door.arrive(false)));
+    door.send(Msg::Guarded(Ok(())));
     debug!("watching the session for locking and sleep");
     loop {
+        // The input closes with the signal, before what it says is looked up.
         tokio::select! {
             Some(message) = sleep.next() => match message?.body().deserialize::<bool>() {
-                Ok(asleep) => tell(Msg::Asleep(asleep)),
+                Ok(asleep) => door.send(Msg::Asleep(asleep, door.arrive(asleep))),
                 Err(error) => warn!(%error, "ignoring malformed PrepareForSleep signal"),
             },
             Some(message) = lock.next() => {
                 message?;
-                tell(Msg::LockRequested);
+                door.send(Msg::LockRequested(door.arrive(true)));
             }
             Some(message) = changes.next() => {
                 if concerns_lock(&message?) {
-                    tell(Msg::Locked(locked(&bus, &session).await?));
+                    let arrival = door.arrive(true);
+                    door.send(Msg::Locked(locked(&bus, &session).await?, arrival));
                 }
             }
             else => return Ok(()),

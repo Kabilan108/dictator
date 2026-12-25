@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use super::engine::Msg;
+use super::gate::Door;
 use crate::capture::protocol::{Message, Request, State};
 use crate::ipc::unix_socket::{SocketProbe, probe_socket};
 
@@ -209,7 +208,7 @@ impl Drop for Bound {
 pub(super) async fn serve(
     listener: UnixListener,
     hub: Arc<Hub>,
-    engine: Sender<Msg>,
+    door: Door,
     closing: CancellationToken,
 ) {
     let mut tasks = JoinSet::new();
@@ -220,7 +219,7 @@ pub(super) async fn serve(
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    tasks.spawn(serve_client(stream, Arc::clone(&hub), engine.clone()));
+                    tasks.spawn(serve_client(stream, Arc::clone(&hub), door.clone()));
                 }
                 Err(error) => {
                     warn!(%error, "failed to accept a capture client");
@@ -234,7 +233,7 @@ pub(super) async fn serve(
     let _ = tokio::time::timeout(DRAIN_LIMIT, drained).await;
 }
 
-async fn serve_client(stream: UnixStream, hub: Arc<Hub>, engine: Sender<Msg>) {
+async fn serve_client(stream: UnixStream, hub: Arc<Hub>, door: Door) {
     let Some((id, mut outbox, evicted)) = hub.join() else {
         debug!("too many capture clients");
         return;
@@ -252,7 +251,7 @@ async fn serve_client(stream: UnixStream, hub: Arc<Hub>, engine: Sender<Msg>) {
     tokio::select! {
         () = evicted.cancelled() => {}
         () = &mut writing => {}
-        () = read_requests(reader, &hub, id, &engine) => {
+        () = read_requests(reader, &hub, id, &door) => {
             hub.leave(id);
             writing.await;
         }
@@ -261,7 +260,7 @@ async fn serve_client(stream: UnixStream, hub: Arc<Hub>, engine: Sender<Msg>) {
 }
 
 /// Returns when the client hangs up or sends something that cannot be a line.
-async fn read_requests(reader: OwnedReadHalf, hub: &Hub, id: ClientId, engine: &Sender<Msg>) {
+async fn read_requests(reader: OwnedReadHalf, hub: &Hub, id: ClientId, door: &Door) {
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     loop {
@@ -281,7 +280,7 @@ async fn read_requests(reader: OwnedReadHalf, hub: &Hub, id: ClientId, engine: &
         }
         let reply = match serde_json::from_slice::<Request>(&line) {
             Ok(request) => {
-                let result = ask(engine, &request).await;
+                let result = ask(door, &request).await;
                 Message::Reply {
                     id: request.id,
                     ok: result.is_ok(),
@@ -294,12 +293,12 @@ async fn read_requests(reader: OwnedReadHalf, hub: &Hub, id: ClientId, engine: &
     }
 }
 
-async fn ask(engine: &Sender<Msg>, request: &Request) -> Result<(), String> {
+async fn ask(door: &Door, request: &Request) -> Result<(), String> {
     let (answer, answered) = oneshot::channel();
     let answer = Box::new(move |result| {
         let _ = answer.send(result);
     });
-    let _ = engine.send(Msg::Command(request.command.clone(), answer));
+    door.command(request.command.clone(), answer);
     answered
         .await
         .unwrap_or_else(|_| Err("The capture service is shutting down".to_string()))

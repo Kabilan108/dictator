@@ -6,6 +6,8 @@
 //! - `engine`: the thread that carries out the machine's decisions
 //! - [`guard`]: pausing when the session locks or sleeps
 //! - [`input`]: the real input collector as one of the parts
+//! - `gate`: when a request arrived, and closing the input at that moment
+//! - `stage`: the thread that waits for the screen and the input devices
 //! - [`ui`]: the channel to the overlay and picker on the main thread
 //! - `socket`, [`client`], [`cli`]: how everyone else talks to it
 //! - [`journal`]: what survives a crash
@@ -17,7 +19,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -27,6 +29,7 @@ use tracing::warn;
 
 pub use self::engine::Limits;
 use self::engine::{Engine, Msg};
+use self::gate::Door;
 use self::guard::Guard;
 use self::journal::Journals;
 use self::machine::Run;
@@ -41,6 +44,7 @@ pub mod cli;
 pub mod client;
 pub mod desktop;
 mod engine;
+mod gate;
 pub mod guard;
 pub mod input;
 pub mod jobs;
@@ -49,6 +53,7 @@ pub mod machine;
 pub mod naming;
 pub mod ports;
 mod socket;
+mod stage;
 pub mod ui;
 
 #[cfg(test)]
@@ -83,15 +88,15 @@ impl Default for Options {
 /// service. Cheap to clone; every call returns at once.
 #[derive(Clone)]
 pub struct ServiceHandle {
-    engine: Sender<Msg>,
+    door: Door,
     /// The recording it was made for, so one that ended cannot disturb the
     /// next.
     run: Run,
 }
 
 impl ServiceHandle {
-    fn for_run(engine: Sender<Msg>, run: Run) -> Self {
-        Self { engine, run }
+    fn for_run(door: Door, run: Run) -> Self {
+        Self { door, run }
     }
 
     /// A command as from the socket. A refusal is only logged; the state
@@ -102,7 +107,7 @@ impl ServiceHandle {
                 warn!("a capture command was refused: {refusal}");
             }
         });
-        let _ = self.engine.send(Msg::Command(command, answer));
+        self.door.command(command, answer);
     }
 
     /// The overlay started or stopped drawing. `active` is whether it has the
@@ -110,19 +115,19 @@ impl ServiceHandle {
     /// `pen` is whether the pen is on, which a held draw key does not change.
     /// Neither comes back through `Overlay::draw`.
     pub fn set_drawing(&self, active: bool, pen: bool) {
-        let _ = self.engine.send(Msg::Drawing(self.run, active, pen));
+        self.door.send(Msg::Drawing(self.run, active, pen));
     }
 
     /// Every stroke of the recording so far, sent whenever one is finished,
     /// undone or cleared. Only read if the overlay does not live to answer
     /// `finish`, and saved in case the process does not either.
     pub fn strokes(&self, strokes: Vec<Stroke>) {
-        let _ = self.engine.send(Msg::Strokes(self.run, strokes));
+        self.door.send(Msg::Strokes(self.run, strokes));
     }
 
     /// Finishes the movie under way and ends the service.
     pub fn shut_down(&self) {
-        let _ = self.engine.send(Msg::ShutDown);
+        self.door.send(Msg::ShutDown);
     }
 }
 
@@ -161,12 +166,16 @@ impl Service {
             .context("failed to start the capture runtime")?;
 
         let (tx, rx) = channel();
+        let door = Door {
+            engine: tx,
+            gate: Arc::default(),
+        };
         let hub = Arc::new(Hub::default());
         let engine = Engine::new(
             parts,
             options.sources,
             Journals::new(options.journals),
-            tx.clone(),
+            door.clone(),
             Box::new({
                 let hub = Arc::clone(&hub);
                 move |state| hub.publish(state)
@@ -177,8 +186,8 @@ impl Service {
         let server = {
             let _runtime = runtime.enter();
             let listener = socket.listen()?;
-            runtime.spawn(guard::watch(options.guard, tx.clone(), closing.clone()));
-            runtime.spawn(socket::serve(listener, hub, tx.clone(), closing.clone()))
+            runtime.spawn(guard::watch(options.guard, door.clone(), closing.clone()));
+            runtime.spawn(socket::serve(listener, hub, door.clone(), closing.clone()))
         };
         let engine = std::thread::Builder::new()
             .name("capture-engine".to_string())
@@ -190,7 +199,7 @@ impl Service {
             })
             .context("failed to start the capture engine")?;
         Ok(Self {
-            handle: ServiceHandle::for_run(tx, 0),
+            handle: ServiceHandle::for_run(door, 0),
             engine: Some(engine),
             server: Some(server),
             closing,

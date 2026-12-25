@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::client::Client;
 use super::fakes::{Act, Fakes, Script, stroke};
 use super::*;
+use crate::capture::clock::monotonic_ns;
 use crate::capture::protocol::{
     Action, ExportFormat, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest, State,
 };
@@ -110,6 +111,14 @@ fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
+fn without_overlay(fakes: &Fakes) -> Vec<String> {
+    let calls = fakes.script().calls.clone();
+    calls
+        .into_iter()
+        .filter(|call| !call.starts_with("overlay"))
+        .collect()
+}
+
 fn scripted(change: impl FnOnce(&mut Script)) -> Fakes {
     let fakes = Fakes::default();
     change(&mut fakes.script());
@@ -133,7 +142,9 @@ fn an_annotation_goes_from_start_to_a_copied_bundle() {
     client.send(Command::Pause).unwrap();
     wait_phase(&mut client, Phase::Paused);
     client.send(STOP).unwrap();
-    let state = wait_phase(&mut client, Phase::Done);
+    let state = wait_for(&mut client, "a copied bundle", |state| {
+        state.result.as_ref().is_some_and(|result| result.copied)
+    });
 
     let result = state.result.unwrap();
     assert_eq!(result.recording, rig.path("rec/demo.mp4"));
@@ -431,11 +442,15 @@ fn what_the_overlay_reports_never_comes_back_to_it() {
     );
 
     client.send(Command::Draw { on: None }).unwrap();
-    assert_eq!(drawing(&fakes).last().unwrap(), "draw false");
+    eventually("the pen goes down", || {
+        drawing(&fakes).last().unwrap() == "draw false"
+    });
     client.send(Command::Pause).unwrap();
     client.send(Command::Resume).unwrap();
+    eventually("the overlay resumes", || {
+        fakes.called("overlay resume, showing Some(Paused)")
+    });
     assert!(fakes.called("overlay pause, showing Some(Recording)"));
-    assert!(fakes.called("overlay resume, showing Some(Paused)"));
 
     first.send(Command::Cancel);
     wait_phase(&mut client, Phase::Idle);
@@ -857,13 +872,9 @@ fn locking_child() {
     assert_eq!(state.actions, [Action::Stop, Action::Cancel]);
     assert!(client.send(Command::Resume).is_err());
     assert!(client.send(Command::TogglePause).is_err());
-    let calls = fakes.script().calls.clone();
+    let calls = without_overlay(&fakes);
     assert!(
-        calls.ends_with(&[
-            "input pause".into(),
-            "pause".into(),
-            "overlay pause, showing Some(Recording)".into()
-        ]),
+        calls.ends_with(&["input pause".into(), "pause".into()]),
         "{calls:?}"
     );
 
@@ -874,15 +885,9 @@ fn locking_child() {
     assert_eq!(state.phase, Phase::Paused, "only the user resumes");
     client.send(Command::Resume).unwrap();
     wait_phase(&mut client, Phase::Recording);
-    let calls = fakes.script().calls.clone();
-    assert!(
-        calls.ends_with(&[
-            "resume".into(),
-            "overlay resume, showing Some(Paused)".into(),
-            "input resume".into()
-        ]),
-        "{calls:?}"
-    );
+    eventually("input is read again", || {
+        without_overlay(&fakes).ends_with(&["resume".into(), "input resume".into()])
+    });
 
     // The session locks before the first picture and never unlocks.
     client.send(Command::Cancel).unwrap();
@@ -931,7 +936,7 @@ fn locking_child() {
     fakes.script().overlay_opens_in = Duration::ZERO;
     client.send(Command::Resume).unwrap();
     wait_phase(&mut client, Phase::Recording);
-    assert!(fakes.called("input resume"));
+    eventually("input is read", || fakes.called("input resume"));
 
     sleep(true);
     wait_phase(&mut client, Phase::Paused);
@@ -1370,7 +1375,9 @@ fn a_bundle_that_was_finished_before_the_crash_is_not_built_twice() {
     assert!(state.result.unwrap().bundle.is_some());
     assert!(!fakes.called("pipeline") && !fakes.called("allocate"));
     client.send(Command::Copy).unwrap();
-    assert_eq!(fakes.script().clipboard, "finished before");
+    eventually("the text is copied", || {
+        fakes.script().clipboard == "finished before"
+    });
 }
 
 #[test]
@@ -1404,4 +1411,97 @@ fn work_that_hangs_ends_the_service_and_the_next_one_goes_on() {
         assert!(state.result.unwrap().bundle.is_some());
         assert_eq!(rig.journals(), 0);
     }
+}
+
+const BLOCKED: Duration = Duration::from_secs(10);
+/// Far less than a blocked part takes, and enough for a busy machine.
+const PROMPT: Duration = Duration::from_secs(3);
+
+fn blocked_rig() -> (Rig, Fakes, Service, Client) {
+    let fakes = scripted(|script| script.blocks = BLOCKED);
+    let rig = Rig::new();
+    let options = Options {
+        limits: Limits {
+            shut_down: Duration::from_millis(300),
+            ..Limits::default()
+        },
+        ..rig.options()
+    };
+    let service = Service::start(fakes.parts(), options, || {}).unwrap();
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    (rig, fakes, service, client)
+}
+
+fn promptly(client: &mut Client, command: Command) -> (u64, u64) {
+    let before = monotonic_ns();
+    let asked = Instant::now();
+    client.send(command.clone()).unwrap();
+    assert!(
+        asked.elapsed() < PROMPT,
+        "{command:?}: {:?}",
+        asked.elapsed()
+    );
+    (before, monotonic_ns())
+}
+
+#[test]
+fn blocked_parts_hold_up_no_request_and_no_time_is_added() {
+    let (_rig, fakes, _service, mut client) = blocked_rig();
+    promptly(&mut client, Command::Pause);
+    wait_phase(&mut client, Phase::Paused);
+    promptly(&mut client, Command::Resume);
+    wait_phase(&mut client, Phase::Recording);
+    let (before, after) = promptly(&mut client, STOP);
+    wait_phase(&mut client, Phase::Processing);
+    eventually("the recorder is told", || {
+        fakes.script().stopped_at.is_some()
+    });
+    let stopped = fakes.script().stopped_at.unwrap();
+    assert!((before..=after).contains(&stopped));
+    assert!(
+        !fakes.called("input resume"),
+        "nothing was ready to be read"
+    );
+}
+
+#[test]
+fn a_blocked_recording_can_be_cancelled_and_another_one_started() {
+    let (rig, fakes, _service, mut client) = blocked_rig();
+    promptly(&mut client, Command::Cancel);
+    wait_phase(&mut client, Phase::Idle);
+    eventually("the movie is deleted", || rig.movie().is_none());
+    fakes.script().blocks = Duration::ZERO;
+    promptly(&mut client, start(Preset::Annotate));
+    wait_phase(&mut client, Phase::Recording);
+}
+
+#[test]
+fn a_stop_counts_from_its_arrival_when_the_engine_is_late() {
+    let late = Duration::from_millis(1200);
+    let fakes = scripted(|script| script.resume_takes = late);
+    let (rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    eventually("input is read", || fakes.called("input resume"));
+    client.send(Command::Pause).unwrap();
+    fakes.script().calls.clear();
+    std::thread::scope(|scope| {
+        // Holds the engine up.
+        scope.spawn(|| rig.client().send(Command::Resume).unwrap());
+        eventually("the engine is held up", || fakes.called("resume"));
+        let before = monotonic_ns();
+        client.send(STOP).unwrap();
+        let waited = Duration::from_nanos(monotonic_ns() - before);
+        assert!(waited > late / 3, "the engine was not held up: {waited:?}");
+        eventually("the recorder is told", || {
+            fakes.script().stopped_at.is_some()
+        });
+        let stopped = fakes.script().stopped_at.unwrap();
+        let kept = Duration::from_nanos(stopped.saturating_sub(before));
+        assert!(stopped >= before && kept < late / 3, "{kept:?} too much");
+    });
+    assert!(
+        !fakes.called("input resume"),
+        "input was read after the stop had arrived"
+    );
 }

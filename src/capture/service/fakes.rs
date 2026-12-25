@@ -39,6 +39,12 @@ pub struct Script {
     /// A failed repair is worth another try.
     pub recovers_later: bool,
     pub discard: Act,
+    /// How long everything that may block does.
+    pub blocks: Duration,
+    /// How long the engine itself is held up by a resume.
+    pub resume_takes: Duration,
+    /// The time the recorder was told to stop at.
+    pub stopped_at: Option<u64>,
     pub overlay: Act,
     /// How long the overlay takes to open.
     pub overlay_opens_in: Duration,
@@ -67,6 +73,11 @@ pub struct Fakes(Arc<Mutex<Script>>);
 impl Fakes {
     pub fn script(&self) -> MutexGuard<'_, Script> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn block(&self) {
+        let blocks = self.script().blocks;
+        std::thread::sleep(blocks);
     }
 
     fn call(&self, what: impl Into<String>) {
@@ -241,10 +252,14 @@ impl Recording for FakeRecording {
     fn resume(&mut self, _at_ns: u64) {
         self.empty = false;
         self.fakes.call("resume");
+        let takes = self.fakes.script().resume_takes;
+        std::thread::sleep(takes);
     }
 
-    fn stop(self: Box<Self>) -> Result<Movie, String> {
+    fn stop(self: Box<Self>, at_ns: u64) -> Result<Movie, String> {
         self.fakes.call("stop");
+        self.fakes.script().stopped_at = Some(at_ns);
+        self.fakes.block();
         if self.empty {
             std::fs::remove_file(&self.spec.movie).map_err(|error| error.to_string())?;
             return Err("nothing was recorded: there was no picture to keep".into());
@@ -269,6 +284,7 @@ impl Recording for FakeRecording {
 
 impl Input for Fakes {
     fn start(&self, _setup: InputSetup) -> Result<Box<dyn Collecting>, String> {
+        self.block();
         let how = self.script().input;
         act(how, "input", None)?;
         self.call("input");
@@ -302,6 +318,7 @@ impl Collecting for Fakes {
     }
 
     fn stop(self: Box<Self>, _clock: &CaptureClock) -> Collected {
+        self.block();
         collected()
     }
 }
@@ -311,6 +328,7 @@ impl Overlay for Fakes {
         let how = self.script().overlay;
         act(how, "overlay", None)?;
         self.call("opening");
+        self.block();
         let opens_in = self.script().overlay_opens_in;
         std::thread::sleep(opens_in);
         self.script().overlay_handle = Some(service);
@@ -338,6 +356,7 @@ impl Overlay for Fakes {
 
     fn finish(&self) -> Option<Vec<Stroke>> {
         self.call("finish");
+        self.block();
         Some(vec![stroke()])
     }
 }
@@ -402,6 +421,7 @@ impl Exporter for Fakes {
 
 impl Desktop for Fakes {
     fn copy(&self, text: &str) -> Result<(), String> {
+        self.block();
         let how = self.script().copy;
         act(how, "copy", None)?;
         self.script().clipboard = text.to_string();

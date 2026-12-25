@@ -127,7 +127,8 @@ pub trait Recording: Send {
     /// Finishes the movie. Also called after [`OnDeath`], to keep what there
     /// is. A recording that was paused all along is an error and leaves no
     /// files.
-    fn stop(self: Box<Self>) -> Result<Movie, String>;
+    /// Nothing from after `at_ns` belongs in it, which may be a while ago.
+    fn stop(self: Box<Self>, at_ns: u64) -> Result<Movie, String>;
     /// Stops and deletes the movie and the narration.
     fn discard(self: Box<Self>);
 }
@@ -184,8 +185,8 @@ pub struct OverlaySetup {
     pub feed: LiveFeed,
 }
 
-/// The on-screen parts during a recording. No call may wait on the user, and
-/// only `show` and `finish` may wait on the UI.
+/// The on-screen parts during a recording. All calls come from one thread, in
+/// order, which nothing else waits for. None may wait on the user.
 pub trait Overlay: Send + Sync {
     /// Opens the overlay. Report finished strokes through
     /// [`ServiceHandle::strokes`] and the capsule's buttons through
