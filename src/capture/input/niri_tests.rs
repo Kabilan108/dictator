@@ -61,6 +61,31 @@ fn desktop(windows: Vec<Value>) -> Desktop {
     desktop
 }
 
+impl Desktop {
+    /// `DP-1` with workspace 1 and, to its right, `DP-2` with workspace 2,
+    /// each 1000 by 1000.
+    pub(crate) fn load_two_outputs(&mut self, windows: Vec<Value>) {
+        self.outputs = [("DP-1", 0.0), ("DP-2", 1000.0)]
+            .map(|(name, x)| Output {
+                name: name.into(),
+                frame: Rect {
+                    x,
+                    y: 0.0,
+                    width: 1000.0,
+                    height: 1000.0,
+                },
+                scale: 1.0,
+            })
+            .into();
+        let workspaces = [
+            workspace(1, "DP-1", true, true),
+            workspace(2, "DP-2", true, false),
+        ];
+        self.apply(json!({"WorkspacesChanged": {"workspaces": workspaces}}));
+        self.apply(json!({"WindowsChanged": {"windows": windows}}));
+    }
+}
+
 fn focus(desktop: &mut Desktop, id: u64, workspace: u64) {
     desktop.apply(json!({"WindowFocusChanged": {"id": id}}));
     desktop.apply(json!({"WorkspaceActiveWindowChanged":
@@ -123,18 +148,44 @@ fn floating_windows_stack_by_focus_above_tiles() {
     assert_eq!(desktop.focused_window().map(|w| w.id), Some(1));
 }
 
+/// The outputs share an edge at x = 1920 and overlap from y = 200 to 1080.
 #[test]
-fn a_window_is_not_found_past_the_edge_of_its_output() {
-    let desktop = desktop(vec![window(
-        1,
-        1,
-        Some((1, 1)),
-        Some((1500.0, 0.0)),
-        (900, 900),
-        0.0,
-    )]);
-    assert_eq!(desktop.window_at(1900.0, 300.0).map(|w| w.id), Some(1));
-    assert_eq!(desktop.window_at(1950.0, 300.0), None);
+fn columns_past_an_edge_never_reach_the_neighbouring_output() {
+    let column = |id, workspace, index, x| {
+        let place = Some((index, 1));
+        window(id, workspace, place, Some((x, 300.0)), (900, 500), 0.0)
+    };
+    let mut desktop = desktop(vec![
+        column(1, 1, 1, 1500.0),
+        column(2, 3, 1, -600.0),
+        // Only its border is still in view.
+        window(3, 1, Some((2, 1)), Some((1916.0, 0.0)), (900, 500), 4.0),
+        column(4, 2, 1, 0.0),
+    ]);
+    let frames: Vec<_> = desktop.windows().iter().map(|w| (w.id, w.frame)).collect();
+    let part = |x, y, width| Rect {
+        x,
+        y,
+        width,
+        height: 500.0,
+    };
+    assert_eq!(
+        frames,
+        [
+            (1, part(1500.0, 300.0, 420.0)),
+            (2, part(1920.0, 500.0, 300.0))
+        ]
+    );
+    let at = |x| desktop.window_at(x, 600.0).map(|w| w.id);
+    assert_eq!(
+        [at(1919.0), at(1920.0), at(2219.0), at(2220.0)],
+        [Some(1), Some(2), Some(2), None]
+    );
+    focus(&mut desktop, 1, 1);
+    let focused = desktop.focused_window().map(|w| w.frame);
+    assert_eq!(focused, Some(part(1500.0, 300.0, 420.0)));
+    focus(&mut desktop, 3, 1);
+    assert_eq!(desktop.focused_window(), None);
 }
 
 #[test]

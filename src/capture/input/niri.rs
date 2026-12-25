@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 
 use crate::capture::model::Rect;
 
+use super::space::clip;
+
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,8 +42,8 @@ pub struct DesktopWindow {
     pub app: String,
     pub title: String,
     pub output: String,
-    /// The window without its border, in global logical coordinates. It can
-    /// hang off the output.
+    /// The part of the window on its output, without its border, in global
+    /// logical coordinates.
     pub frame: Rect,
     pub floating: bool,
     pub focused: bool,
@@ -175,11 +177,6 @@ impl Desktop {
             let frame = window.frame;
             (frame.x..frame.x + frame.width).contains(&x)
                 && (frame.y..frame.y + frame.height).contains(&y)
-                && self.output(&window.output).is_some_and(|output| {
-                    let edge = output.frame;
-                    (edge.x..edge.x + edge.width).contains(&x)
-                        && (edge.y..edge.y + edge.height).contains(&y)
-                })
         })
     }
 
@@ -252,17 +249,23 @@ impl Desktop {
             .filter_map(|w| {
                 let tile = w.layout.tile_pos_in_workspace_view?;
                 let offset = w.layout.window_offset_in_tile;
-                Some(DesktopWindow {
-                    id: w.id,
-                    app: w.app_id.clone().unwrap_or_default(),
-                    title: w.title.clone().unwrap_or_default(),
-                    output: output.name.clone(),
-                    frame: Rect {
+                // A column scrolled partly out of view keeps its whole
+                // position, which would reach onto the next output.
+                let frame = clip(
+                    Rect {
                         x: output.frame.x + tile.0 + offset.0,
                         y: output.frame.y + tile.1 + offset.1,
                         width: w.layout.window_size.0,
                         height: w.layout.window_size.1,
                     },
+                    output.frame,
+                )?;
+                Some(DesktopWindow {
+                    id: w.id,
+                    app: w.app_id.clone().unwrap_or_default(),
+                    title: w.title.clone().unwrap_or_default(),
+                    output: output.name.clone(),
+                    frame,
                     floating: w.is_floating,
                     focused: w.is_focused,
                 })

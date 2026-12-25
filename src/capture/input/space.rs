@@ -60,6 +60,19 @@ pub(super) fn overlap_fraction(rect: Rect, frame: Rect) -> Option<Rect> {
     })
 }
 
+/// The part of `rect` inside `edge`, or `None` when nothing is.
+pub(super) fn clip(rect: Rect, edge: Rect) -> Option<Rect> {
+    let (left, top) = (rect.x.max(edge.x), rect.y.max(edge.y));
+    let width = (rect.x + rect.width).min(edge.x + edge.width) - left;
+    let height = (rect.y + rect.height).min(edge.y + edge.height) - top;
+    (width > 0.0 && height > 0.0).then_some(Rect {
+        x: left,
+        y: top,
+        width,
+        height,
+    })
+}
+
 fn round4(value: f64) -> f32 {
     ((value * 10_000.0).round() / 10_000.0) as f32
 }

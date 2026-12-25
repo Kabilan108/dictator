@@ -214,6 +214,41 @@ fn window_states_from_before_the_start_and_from_pauses_carry_over() {
     assert_eq!(settled, [(0, 2), (500, 3), (1_000, 5), (2_000, 6)]);
 }
 
+/// The other output's window runs left onto the recorded one in global
+/// coordinates; the recorded output's own window runs off its left edge.
+#[test]
+fn snapshots_hold_only_what_the_recorded_output_shows() {
+    let mut desktop = Desktop::default();
+    desktop.load_two_outputs(vec![
+        window(1, 1, Some((1, 1)), Some((-200.0, 0.0)), (500, 1000), 0.0),
+        window(2, 2, Some((1, 1)), Some((-600.0, 0.0)), (900, 1000), 0.0),
+    ]);
+    let target = Target {
+        frame: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 1000.0,
+        },
+        ..target()
+    };
+    let mut core = Core::new(
+        Options {
+            target,
+            ..Options::default()
+        },
+        None,
+    );
+    core.windows_changed(&desktop, 0);
+    let collected = core.finish(&CaptureClock::new(0));
+    let seen: Vec<_> = collected.windows[0]
+        .windows
+        .iter()
+        .map(|w| (w.id, w.frame.x, w.frame.width))
+        .collect();
+    assert_eq!(seen, [(1, 0.0, 0.3)]);
+}
+
 #[test]
 fn a_recording_without_input_devices_or_wayland_still_collects_windows() {
     let mut focused = window(1, 1, Some((1, 1)), Some((0.0, 0.0)), (350, 500), 0.0);
