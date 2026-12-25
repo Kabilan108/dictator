@@ -294,6 +294,9 @@ pub(super) struct Aligned {
     ready: VecDeque<f32>,
     /// Samples per channel taken out so far.
     taken: u64,
+    /// Where the first sample lies that the source gave, not the silence put in
+    /// for it.
+    own_from: Option<u64>,
 }
 
 struct Waiting {
@@ -316,7 +319,13 @@ impl Aligned {
             cut: false,
             ready: VecDeque::new(),
             taken: 0,
+            own_from: None,
         }
+    }
+
+    /// Whether the source gave anything before `end`, however quiet.
+    pub fn has_own_before(&self, end: u64) -> bool {
+        self.own_from.is_some_and(|from| from < end)
     }
 
     /// Where the samples end, in samples of capture time.
@@ -436,9 +445,11 @@ impl Aligned {
         let end = self.end() as i64;
         let ahead = position - end;
         let count = samples.len() / self.channels;
+        let mut from = self.end();
         if exactly || ahead.abs() > JUMP {
             if ahead >= 0 {
                 self.pad_to(position as u64);
+                from = self.end();
                 self.ready.extend(samples);
             } else {
                 let skip = (-ahead) as usize * self.channels;
@@ -450,6 +461,9 @@ impl Aligned {
             self.ready.extend(stretch(samples, self.channels, to));
         } else {
             self.ready.extend(samples);
+        }
+        if self.end() > from {
+            self.own_from.get_or_insert(from);
         }
     }
 
@@ -465,6 +479,7 @@ impl Aligned {
         if keep < self.ready.len() {
             self.ready.truncate(keep);
             self.cut = true;
+            self.own_from.take_if(|from| *from >= end);
         }
     }
 

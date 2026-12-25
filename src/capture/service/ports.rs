@@ -91,8 +91,8 @@ pub struct Movie {
     /// does so later.
     #[serde(default)]
     pub unfinished: bool,
-    /// It has no sound track, asked for or not. One of some milliseconds can
-    /// end before there is any sound.
+    /// It has no sound, asked for or not: no source worked, or it ended before
+    /// there was any. A quiet room is sound.
     #[serde(default)]
     pub silent: bool,
     /// What was left out, such as a microphone that went away, and why it

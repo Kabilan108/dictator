@@ -673,16 +673,20 @@ fn sigterm_interrupts_a_bundle_and_leaves_it_for_the_next_start() {
 
 #[test]
 fn a_crash_is_recovered_with_what_was_saved_by_then() {
-    for (saved, events, warned) in [
-        (false, 0, "Clicks, keys, the pointer and windows were lost"),
-        (true, 1, "from its last seconds may be missing"),
-    ] {
+    for wait in [false, true] {
         let rig = Rig::new();
         let (process, _client) = recording_process(&rig, Preset::Annotate, "");
-        if saved {
-            eventually("a checkpoint", || rig.journal().contains("Ctrl+K"));
+        let is_saved = || rig.journal().contains("Ctrl+K");
+        if wait {
+            eventually("a checkpoint", is_saved);
         }
         assert!(!process.end(libc::SIGKILL).success());
+        // On a busy computer there can be one without the wait.
+        let (events, warned) = if is_saved() {
+            (1, "from its last seconds may be missing")
+        } else {
+            (0, "Clicks, keys, the pointer and windows were lost")
+        };
         assert!(
             rig.path("capture.sock").exists(),
             "a crash cleans nothing up"
@@ -998,9 +1002,10 @@ fn locking_child() {
     assert_eq!(state.phase, Phase::Paused, "only the user resumes");
     client.send(Command::Resume).unwrap();
     wait_phase(&mut client, Phase::Recording);
+    // Each has a queue of its own, so only its own order tells anything.
     eventually("the recorder and the input go on", || {
-        let calls = since("pause");
-        calls.contains(&"resume".into()) && calls.contains(&"input resume".into())
+        since("pause").contains(&"resume".into())
+            && since("input pause").contains(&"input resume".into())
     });
 
     // The session locks before the first picture and never unlocks.
@@ -1787,6 +1792,42 @@ fn a_movie_that_cannot_be_finished_is_not_tried_forever() {
         assert_eq!(rig.journals(), 0);
         assert!(rig.movie().is_some());
     }
+}
+
+#[test]
+fn a_movie_that_takes_too_long_to_finish_is_not_tried_forever() {
+    let rig = Rig::new();
+    let service = rig.serve(&scripted(|script| script.no_room = true));
+    let mut client = rig.client();
+    client.send(start(Preset::Record)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    client.send(STOP).unwrap();
+    wait_phase(&mut client, Phase::Done);
+    drop(service);
+
+    for _ in 0..2 {
+        assert_eq!(rig.journals(), 1);
+        // It answers after the watchdog looked and before the service is gone.
+        let fakes = scripted(|script| {
+            script.no_room = true;
+            script.recover_takes = REVIEW + Duration::from_secs(3);
+        });
+        let options = Options {
+            limits: Limits {
+                stop: Duration::from_millis(500),
+                ..Limits::default()
+            },
+            ..rig.options()
+        };
+        let service = Service::start(fakes.parts(), options, |_| {}).unwrap();
+        let error = service.wait().unwrap_err();
+        assert!(error.to_string().contains("got stuck"), "{error}");
+        assert!(fakes.called("recover"), "it gave no answer");
+    }
+    let fakes = Fakes::default();
+    let _service = rig.serve(&fakes);
+    eventually("it is given up", || rig.journals() == 0);
+    assert!(!fakes.called("recovering") && rig.movie().is_some());
 }
 
 #[test]

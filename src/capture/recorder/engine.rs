@@ -392,6 +392,14 @@ impl Engine {
         self.movie.hold_last(end_ns)
     }
 
+    /// Whether something that a source gave is in the movie.
+    fn has_sound(&self, end_ns: u64) -> bool {
+        let end = ns_to_samples(end_ns).min(self.heard);
+        self.tracks
+            .iter()
+            .any(|track| track.aligned.has_own_before(end))
+    }
+
     /// The narration ends with the movie whatever became of that.
     fn finish_narration(&mut self, end_ns: u64) {
         if let Some(narration) = &mut self.narration
@@ -414,6 +422,7 @@ impl Engine {
             self.ended_early.get_or_insert(format!("{err:#}"));
         }
         self.finish_narration(end_ns);
+        let has_sound = self.has_sound(end_ns);
         let Self { movie, shown, .. } = self;
         let encoder = movie.encoder();
         // The pictures' memory goes after the encoder that used it.
@@ -461,6 +470,7 @@ impl Engine {
             width: info.width,
             height: info.height,
             encoder,
+            has_sound: has_sound && !tracks.is_empty(),
             audio_tracks: tracks,
             pictures,
             dropped: self.control.dropped.load(Ordering::Relaxed),
@@ -839,6 +849,7 @@ impl Engine {
     /// Ends a recording whose movie is finished.
     fn report(mut self, clock: CaptureClock, end_ns: u64) -> Result<Recording> {
         self.finish_narration(end_ns);
+        let has_sound = self.has_sound(end_ns);
         self.shown = None;
         let encoder = self.movie.encoder();
         let recording = Recording {
@@ -851,6 +862,7 @@ impl Engine {
             width: self.size.0,
             height: self.size.1,
             encoder,
+            has_sound,
             audio_tracks: self.layout,
             pictures: self.movie.pictures,
             dropped: self.control.dropped.load(Ordering::Relaxed),

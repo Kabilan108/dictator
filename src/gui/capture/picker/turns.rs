@@ -33,6 +33,9 @@ pub(super) struct Connected {
 
 type Reply = oneshot::Sender<Choice>;
 
+/// Dropped once its pick has started or is cancelled.
+pub(super) type Unstarted = Box<dyn Send>;
+
 pub(super) struct Host {
     pub(super) make: Box<dyn Fn() -> Arc<dyn Stage> + Send>,
     pub(super) connected: Box<dyn Fn() -> Vec<Connected> + Send>,
@@ -44,7 +47,7 @@ pub(super) struct Host {
     /// The latest pick, which may be over.
     pub(super) live: Option<Arc<Live>>,
     /// Starts when `live` has left the screen.
-    pub(super) waiting: Option<(PickRequest, Reply)>,
+    pub(super) waiting: Option<(PickRequest, Reply, Unstarted)>,
 }
 
 impl Host {
@@ -68,7 +71,7 @@ impl Host {
 
     /// Cancels the open pick and any waiting one.
     pub(super) fn cancel(&mut self) {
-        if let Some((_, reply)) = self.waiting.take() {
+        if let Some((_, reply, _)) = self.waiting.take() {
             let _ = reply.send(Choice::Cancelled);
         }
         if let Some(live) = &self.live {
@@ -91,9 +94,9 @@ impl Host {
         self.warm();
     }
 
-    pub(super) fn pick(&mut self, request: PickRequest, reply: Reply) {
+    pub(super) fn pick(&mut self, request: PickRequest, reply: Reply, unstarted: Unstarted) {
         self.cancel();
-        self.waiting = Some((request, reply));
+        self.waiting = Some((request, reply, unstarted));
         self.advance();
     }
 
@@ -102,8 +105,9 @@ impl Host {
         if self.live.as_ref().is_some_and(|live| !live.settled()) {
             return;
         }
-        if let Some((request, reply)) = self.waiting.take() {
+        if let Some((request, reply, unstarted)) = self.waiting.take() {
             self.start(request, reply);
+            drop(unstarted);
         }
     }
 
@@ -364,6 +368,15 @@ mod tests {
         }
 
         fn pick(&mut self, kind: TargetKind, names: &[&str]) -> oneshot::Receiver<Choice> {
+            self.watched_pick(kind, names, Box::new(()))
+        }
+
+        fn watched_pick(
+            &mut self,
+            kind: TargetKind,
+            names: &[&str],
+            unstarted: Unstarted,
+        ) -> oneshot::Receiver<Choice> {
             let outputs = names.iter().map(|name| Output {
                 name: (*name).to_owned(),
                 frame: Rect {
@@ -379,7 +392,7 @@ mod tests {
                 ..PickRequest::default()
             };
             let (reply, choice) = oneshot::channel();
-            self.host.pick(request, reply);
+            self.host.pick(request, reply, unstarted);
             choice
         }
 
@@ -450,6 +463,30 @@ mod tests {
         assert!(!Arc::ptr_eq(&before, &rig.live()));
         assert!(rig.fake(0).on_screen() && rig.fake(1).on_screen());
         assert!(unsent(&mut second));
+    }
+
+    #[test]
+    fn a_pick_counts_as_unstarted_until_it_starts_or_is_cancelled() {
+        for cancelled in [false, true] {
+            let mut rig = Rig::new();
+            let watch = Arc::new(());
+            let is_watched = || Arc::strong_count(&watch) == 2;
+            let _first = rig.watched_pick(TargetKind::Region, BOTH, Box::new(watch.clone()));
+            assert!(!is_watched(), "the user may take any time");
+
+            let monitor = (TargetKind::Monitor, ["DP-1"]);
+            let _second = rig.watched_pick(monitor.0, &monitor.1, Box::new(watch.clone()));
+            rig.fake(0).vanish();
+            rig.turn();
+            assert!(is_watched(), "the first one is still on screen");
+            if cancelled {
+                rig.host.cancel();
+            } else {
+                rig.fake(1).vanish();
+                rig.turn();
+            }
+            assert!(!is_watched());
+        }
     }
 
     #[test]

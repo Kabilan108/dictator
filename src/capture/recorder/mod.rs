@@ -142,6 +142,9 @@ pub struct Recording {
     pub encoder: Encoder,
     /// What sound the movie has; a recording of some milliseconds can have none.
     pub audio_tracks: Vec<AudioTrack>,
+    /// Whether any source gave sound, however quiet. The tracks of one that
+    /// never did are filled with silence.
+    pub has_sound: bool,
     /// Pictures in the movie, repeats of a still screen included.
     pub pictures: u64,
     /// Refreshes missed because the encoder was behind.

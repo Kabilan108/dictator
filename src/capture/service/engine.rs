@@ -1999,11 +1999,13 @@ fn polish(parts: &Parts, watch: (&Calls, Limits), mut entry: Entry) {
         _ => return entry.remove(),
     }
     match repair(parts.recorder.as_ref(), watch, &mut entry) {
-        Ok(movie) => {
-            entry.journal.movie = Some(movie);
-            if entry.retire().is_none() {
-                info!(recording = %spec.movie.display(), "finished a movie that had no room");
-            }
+        // Its journal says so already, and how often this was tried.
+        Ok(movie) if movie.unfinished => {
+            info!(recording = %spec.movie.display(), "there is still no room to finish a movie");
+        }
+        Ok(_) => {
+            info!(recording = %spec.movie.display(), "finished a movie that had no room");
+            entry.remove();
         }
         Err(error) if error.useless => {
             warn!(recording = %spec.movie.display(), "a movie cannot be finished: {}", error.message);
@@ -2033,7 +2035,7 @@ fn uncounted(error: &anyhow::Error) -> String {
 }
 
 /// Has the recorder repair the movie. A crash, a panic or a hang in it counts
-/// towards [`MAX_RECOVERIES`]; an error it reports in time does not.
+/// towards [`MAX_RECOVERIES`]; what it reports in time does not.
 fn repair(
     recorder: &dyn Recorder,
     (calls, limits): (&Calls, Limits),
@@ -2055,7 +2057,8 @@ fn repair(
             useless: false,
         });
     };
-    if repaired.is_ok() || !running.got_stuck() {
+    let is_finished = matches!(&repaired, Ok(movie) if !movie.unfinished);
+    if is_finished || !running.got_stuck() {
         entry.journal.attempts -= 1;
         entry.save_or_warn();
     }

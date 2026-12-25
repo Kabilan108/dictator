@@ -38,8 +38,8 @@ pub struct Reply<T> {
 }
 
 impl<T> Reply<T> {
-    /// What to drop once the UI got to the request, when only that is watched
-    /// and not the answer.
+    /// What to drop once the UI has opened what was asked for, when only that is
+    /// watched and not the answer.
     pub fn until_taken(&mut self) -> Option<Watched> {
         self.watched.take()
     }

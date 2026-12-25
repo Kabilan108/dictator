@@ -523,6 +523,46 @@ fn sound_that_waited_out_a_stall_is_not_replaced_by_silence() {
     assert!(quiet < 16_000 / 20, "{} ms of silence", quiet / 16);
 }
 
+#[test]
+fn only_what_a_source_gave_counts_as_sound() {
+    let given = |samples: f32, from: u64| {
+        move |start: u64| -> Vec<Input> {
+            (from..from + 100)
+                .map(|n| {
+                    Input::Heard(
+                        Source::Microphone,
+                        Heard::Chunk(Chunk {
+                            samples: vec![samples; SAMPLE_RATE as usize / 100],
+                            arrived_ns: start + (n + 1) * 10 * MS,
+                            stream: 1,
+                        }),
+                    )
+                })
+                .collect()
+        }
+    };
+    let nothing = |_: u64| {
+        let error = "it is gone".to_owned();
+        vec![Input::Heard(Source::Microphone, Heard::Lost(error))]
+    };
+    type Given<'a> = &'a dyn Fn(u64) -> Vec<Input>;
+    let cases: [(&str, Given, bool); 3] = [
+        ("a quiet room", &given(0.0, 0), true),
+        ("a source that never works", &nothing, false),
+        ("sound from after the end", &given(0.25, 310), false),
+    ];
+    for (name, given, expected) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let start = monotonic_ns() - 10_000 * MS;
+        let mut queued = vec![picture(RED, start)];
+        queued.extend(given(start));
+        let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
+        let done = driven.stop(start + 3_000 * MS).unwrap().unwrap();
+        assert_eq!(done.has_sound, expected, "{name}");
+        assert_eq!(done.audio_tracks.len(), 1, "{name}");
+    }
+}
+
 /// Pictures no encoder can shrink, so that most of the file is one track.
 fn noise(seed: u32) -> Frame {
     painted((WIDTH, HEIGHT), |x, y| {

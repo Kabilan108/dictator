@@ -254,10 +254,10 @@ impl Bridge {
             .iter()
             .map(|output| (output.name.clone(), output.frame))
             .collect();
-        let watched = reply.until_taken();
+        let unstarted = reply.until_taken();
         self.picking = Some(Picking {
             id: request.id,
-            choice: self.picker.pick(offered, move || drop(watched)),
+            choice: self.picker.pick(offered, unstarted),
             reply,
             outputs,
         });

@@ -254,7 +254,7 @@ impl Recording for ScreenRecording {
             duration_ms: done.duration_ms,
             narrated: done.narration.is_some(),
             unfinished: recorder::probe(&done.movie).is_ok_and(|info| info.unfinished),
-            silent: done.audio_tracks.is_empty(),
+            silent: !done.has_sound,
             warnings: all_warnings(done.ended_early.as_ref()),
         })
     }
