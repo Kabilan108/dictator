@@ -42,6 +42,12 @@ pub enum Live {
         pressed: bool,
         at_ns: u64,
     },
+    /// Another key went down before the draw key counted as held, so it is
+    /// part of a shortcut and its release is not a tap. At most once a press,
+    /// in every `KeyDisplay` mode, and never saying which key.
+    DrawKeyCancelled {
+        at_ns: u64,
+    },
     /// A new item, or a newer version of the one with the same id.
     Keys(KeyItem),
 }

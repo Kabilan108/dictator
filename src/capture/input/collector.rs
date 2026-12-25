@@ -27,6 +27,8 @@ use super::space::{TargetSpace, overlap_fraction};
 
 /// How long starting waits for a source that does not answer.
 const START_TIMEOUT: Duration = Duration::from_secs(2);
+/// Held this long, the draw key draws; the overlay goes by the same time.
+const DRAW_HOLD_NS: u64 = 250_000_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -68,6 +70,12 @@ impl Spans {
     }
 }
 
+/// The draw key while it is down.
+struct DrawHold {
+    since_ns: u64,
+    cancelled: bool,
+}
+
 /// Everything is judged by when it happened, not by when it was read: an
 /// event from a pause can be read after it.
 struct Core {
@@ -75,7 +83,7 @@ struct Core {
     space: Option<TargetSpace>,
     keys: KeyDisplay,
     draw_key: DrawKey,
-    draw_down: bool,
+    draw_hold: Option<DrawHold>,
     paused: Spans,
     drawing: Spans,
     ended_ns: Option<u64>,
@@ -98,7 +106,7 @@ impl Core {
             space,
             keys: options.keys,
             draw_key: options.draw_key,
-            draw_down: false,
+            draw_hold: None,
             paused: Spans::default(),
             drawing: Spans::default(),
             ended_ns: None,
@@ -195,8 +203,11 @@ impl Core {
                 at_ns,
                 ..
             }) if code == self.draw_key.0 && self.records(at_ns) => match motion {
-                Motion::Press if !self.draw_down => {
-                    self.draw_down = true;
+                Motion::Press if self.draw_hold.is_none() => {
+                    self.draw_hold = Some(DrawHold {
+                        since_ns: at_ns,
+                        cancelled: false,
+                    });
                     self.feed.push(Live::DrawKey {
                         pressed: true,
                         at_ns,
@@ -205,12 +216,27 @@ impl Core {
                 Motion::Release => self.release_draw_key(at_ns),
                 _ => {}
             },
+            Input::Key(KeyInput {
+                motion: Motion::Press,
+                at_ns,
+                ..
+            }) if self.listens(at_ns) => self.cancel_draw_key(at_ns),
             _ => {}
         }
     }
 
+    fn cancel_draw_key(&mut self, at_ns: u64) {
+        if let Some(hold) = &mut self.draw_hold
+            && !hold.cancelled
+            && at_ns < hold.since_ns + DRAW_HOLD_NS
+        {
+            hold.cancelled = true;
+            self.feed.push(Live::DrawKeyCancelled { at_ns });
+        }
+    }
+
     fn release_draw_key(&mut self, at_ns: u64) {
-        if std::mem::take(&mut self.draw_down) {
+        if self.draw_hold.take().is_some() {
             self.feed.push(Live::DrawKey {
                 pressed: false,
                 at_ns,

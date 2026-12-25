@@ -152,6 +152,37 @@ fn the_draw_key_reports_once_each_way_in_every_mode() {
 }
 
 #[test]
+fn a_shortcut_with_the_draw_key_cancels_it_once_without_naming_the_key() {
+    let draw_key = |pressed, ms| Live::DrawKey {
+        pressed,
+        at_ns: ms * MS,
+    };
+    let cancelled = |ms| Live::DrawKeyCancelled { at_ns: ms * MS };
+    let mut bench = Bench::new(KeyDisplay::Off);
+    bench.key(RIGHT_CTRL, Motion::Press, 10);
+    bench.tap(C, 60);
+    bench.tap(ENTER, 100);
+    bench.key(RIGHT_CTRL, Motion::Release, 120);
+    let first = [draw_key(true, 10), cancelled(60), draw_key(false, 120)];
+    assert_eq!(bench.feed.drain(), first);
+    // Without the draw key, and once it counts as held, nothing is said.
+    bench.tap(C, 200);
+    bench.key(RIGHT_CTRL, Motion::Press, 1_000);
+    bench.key(RIGHT_CTRL, Motion::Repeat, 1_100);
+    bench.tap(C, 1_250);
+    bench.key(RIGHT_CTRL, Motion::Release, 1_300);
+    assert_eq!(
+        bench.feed.drain(),
+        [draw_key(true, 1_000), draw_key(false, 1_300)]
+    );
+    // The colour keys belong to the pen, however soon it is taken up.
+    bench.key(RIGHT_CTRL, Motion::Press, 2_000);
+    bench.act(|core| core.set_drawing(true, 2_050 * MS));
+    bench.tap(2, 2_100);
+    assert_eq!(bench.feed.drain(), [draw_key(true, 2_000)]);
+}
+
+#[test]
 fn drawing_is_not_a_drag_and_its_number_keys_are_not_shortcuts() {
     let mut bench = Bench::new(KeyDisplay::Shortcuts);
     bench.act(|core| core.pointer_moved(Some((350, 250)), 0));
