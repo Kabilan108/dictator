@@ -132,7 +132,7 @@ fn obey(overlay: &CaptureOverlay, picker: Option<&Picker>, line: &str) -> Result
                 }],
                 ..PickRequest::default()
             };
-            let choice = picker.context("needs --as-service")?.pick(request);
+            let choice = picker.context("needs --as-service")?.pick(request, || {});
             std::thread::spawn(move || println!("picked {:?}", choice.blocking_recv()));
         }
         "unpick" => picker.context("needs --as-service")?.cancel(),

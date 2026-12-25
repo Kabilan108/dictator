@@ -9,7 +9,7 @@ use ffmpeg_sys_next as ff;
 
 use super::ffi::{
     Codec, EAGAIN, Frame, MS_TIME_BASE, NS_TIME_BASE, Options, Packet, Scaler, c_path, check,
-    quiet_log, rescale,
+    is_damage, quiet_log, rescale,
 };
 use super::recover::scan;
 use crate::capture::model;
@@ -77,6 +77,15 @@ pub fn probe(movie: &Path) -> Result<MovieInfo> {
                 .unfinished,
         })
     }
+}
+
+/// Whether nothing in the movie plays, and never will. One that cannot be read
+/// now, for whatever reason, is not.
+pub fn is_broken(movie: &Path) -> bool {
+    // FFmpeg takes a read that failed for the end of the file.
+    let read = std::fs::File::open(movie)
+        .and_then(|mut file| std::io::copy(&mut file, &mut std::io::sink()));
+    read.is_ok() && probe(movie).is_err_and(|error| is_damage(&error))
 }
 
 /// The picture on screen at each of `times_ms`, in the order asked, stamped
@@ -230,9 +239,7 @@ impl Input {
                 ptr::null_mut(),
                 0,
             );
-            if video < 0 {
-                bail!("{} has no video", path.display());
-            }
+            let video = check(video, &format!("find the video in {}", path.display()))?;
             input.video = video as usize;
         }
         Ok(input)

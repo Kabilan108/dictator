@@ -16,6 +16,7 @@ struct Call {
     what: &'static str,
     since: Instant,
     limit: Duration,
+    got_stuck: bool,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ impl Calls {
                 what,
                 since: Instant::now(),
                 limit,
+                got_stuck: false,
             },
         );
         Running {
@@ -53,17 +55,20 @@ impl Calls {
         }
     }
 
+    /// Why the service has to end, if it does.
     pub fn overdue(&self) -> Option<String> {
-        let outstanding = self.outstanding();
-        let call = outstanding
-            .calls
-            .values()
-            .find(|call| call.since.elapsed() > call.limit)?;
-        Some(format!(
-            "{} got stuck for {} seconds, so the service starts again",
-            call.what,
-            call.limit.as_secs()
-        ))
+        let mut why = None;
+        for call in self.outstanding().calls.values_mut() {
+            if call.since.elapsed() > call.limit {
+                call.got_stuck = true;
+                why = Some(format!(
+                    "{} got stuck for {} seconds, so the service starts again",
+                    call.what,
+                    call.limit.as_secs()
+                ));
+            }
+        }
+        why
     }
 }
 
@@ -78,6 +83,15 @@ impl Running {
         if let Some(call) = self.calls.outstanding().calls.get_mut(&self.id) {
             call.since = Instant::now();
         }
+    }
+
+    /// Whether the service ends because of this, even if it goes on after all.
+    pub fn got_stuck(&self) -> bool {
+        let outstanding = self.calls.outstanding();
+        outstanding
+            .calls
+            .get(&self.id)
+            .is_some_and(|call| call.got_stuck)
     }
 }
 

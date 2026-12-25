@@ -137,17 +137,9 @@ impl Recorder for ScreenRecorder {
     fn recover(&self, spec: &RecordingSpec) -> Result<Movie, Unrecovered> {
         recovered(&spec.movie, spec.narration.as_deref()).map_err(|message| Unrecovered {
             message,
-            useless: is_broken(&spec.movie),
+            useless: recorder::is_broken(&spec.movie),
         })
     }
-}
-
-/// Whether the movie was read and has nothing in it that plays. One that cannot
-/// be read now, or that plays, is worth another try.
-fn is_broken(movie: &Path) -> bool {
-    let read = std::fs::File::open(movie)
-        .and_then(|mut file| std::io::copy(&mut file, &mut std::io::sink()));
-    read.is_ok() && recorder::probe(movie).is_err()
 }
 
 /// Repairs a movie that was not finished.
@@ -508,12 +500,12 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let movie = root.path().join("movie.mp4");
-        assert!(!is_broken(&movie), "it is not there now");
+        assert!(!recorder::is_broken(&movie), "it is not there now");
         std::fs::write(&movie, "no movie at all").unwrap();
-        assert!(is_broken(&movie));
+        assert!(recorder::is_broken(&movie));
         std::fs::set_permissions(&movie, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(!is_broken(&movie), "it cannot be read now");
-        assert!(!is_broken(root.path()), "reading it fails");
+        assert!(!recorder::is_broken(&movie), "it cannot be read now");
+        assert!(!recorder::is_broken(root.path()), "reading it fails");
     }
 
     #[test]

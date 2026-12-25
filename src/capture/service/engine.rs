@@ -42,7 +42,7 @@ const CHECKPOINT: Duration = if cfg!(test) {
     Duration::from_secs(15)
 };
 /// How often the settings, and a finished recording's file, are checked.
-const REVIEW: Duration = Duration::from_secs(2);
+pub(super) const REVIEW: Duration = Duration::from_secs(2);
 /// How long a service that ends because a part hangs waits for the others.
 const LAST_CALL: Duration = Duration::from_secs(5);
 /// A disk this slow is still taken to be working.
@@ -402,10 +402,9 @@ impl Engine {
         {
             return;
         }
-        active.saved_in_pause = paused;
         active.checkpoint = Instant::now();
         entry.journal.strokes.clone_from(&active.strokes);
-        entry.save_or_warn();
+        active.saved_in_pause = entry.save_or_warn() && paused;
         let Some(clock) = self.machine.clock().cloned() else {
             return;
         };
@@ -490,6 +489,8 @@ impl Engine {
             Msg::Strokes(run, strokes) if run == self.machine.run() => {
                 if let Some(active) = &mut self.active {
                     active.strokes = strokes;
+                    // A stroke can end just after the pause did.
+                    active.saved_in_pause = false;
                 }
                 Vec::new()
             }
@@ -500,13 +501,15 @@ impl Engine {
             }
             Msg::Started(run, started) => {
                 self.workers -= 1;
+                // A start that was cancelled can end after the next one.
+                let is_current = self.machine.awaits_start(run);
                 let effects = self.started(run, started);
                 if let Err(error) = self.perform(effects) {
                     warn!("{error}");
                 }
                 // Only now may a request go past the engine to the recorder: a
                 // pause from before the first picture has to come first.
-                if let Some(active) = &self.active {
+                if is_current && let Some(active) = &self.active {
                     self.reel.load(run, active.recorder.clone());
                 }
                 return;
@@ -528,9 +531,9 @@ impl Engine {
             }
             Msg::Shown(run, shown) if run == self.machine.run() => self.shown(shown),
             Msg::Heard(run, collected) if run == self.machine.run() && self.active.is_some() => {
-                if let Some(entry) = &mut self.entry {
+                if let (Some(entry), Some(active)) = (&mut self.entry, &mut self.active) {
                     entry.journal.collected = Some(collected);
-                    entry.save_or_warn();
+                    active.saved_in_pause &= entry.save_or_warn();
                 }
                 Vec::new()
             }
@@ -1234,7 +1237,9 @@ impl Engine {
     fn leave_for_later(&mut self) {
         match self.entry.take() {
             Some(entry) if entry.journal.content() == Content::None => entry.remove(),
-            Some(entry) => entry.save_or_warn(),
+            Some(entry) => {
+                entry.save_or_warn();
+            }
             None => {}
         }
     }
@@ -1841,16 +1846,7 @@ fn recover(
                 entry.save_or_warn();
             }
             Err(error) if error.useless => return lost(entry, &error.message),
-            Err(error) => {
-                return Err(sentences(&[
-                    format!("The recording {} could not be recovered yet", spec.title),
-                    error.message,
-                    format!(
-                        "It is in {} and is tried again when the service starts",
-                        spec.movie.display()
-                    ),
-                ]));
-            }
+            Err(error) => return Err(postponed(&spec, error.message)),
         }
     }
     let movie = entry.journal.movie.clone().unwrap_or(Movie {
@@ -1888,23 +1884,29 @@ fn recover(
     let mut bundle = None;
     let mut clipboard = None;
     entry.journal.attempts += 1;
-    entry.save_or_warn();
+    let counted = entry.save();
     if entry.journal.after == After::Bundle {
         let done = entry
             .journal
             .bundle
             .as_deref()
             .and_then(|folder| parts.pipeline.finished(folder));
+        let mut got_stuck = false;
         let built = match done {
             Some(output) => Ok(output),
+            None if let Err(error) = &counted => {
+                return Err(postponed(&spec, uncounted(error)));
+            }
             None => pipeline_input(&mut entry, parts.pipeline.as_ref(), sources.narration())
                 .and_then(|input| {
                     warnings.extend(missing_transcript(&input));
-                    catch_unwind(AssertUnwindSafe(|| {
-                        let running = calls.begin("Building a bundle again", limits.analysis);
+                    let running = calls.begin("Building a bundle again", limits.analysis);
+                    let built = catch_unwind(AssertUnwindSafe(|| {
                         parts.pipeline.run(input, &|_| running.moved(), cancel)
                     }))
-                    .unwrap_or_else(|_| Err("An internal error stopped this step".to_string()))
+                    .unwrap_or_else(|_| Err("An internal error stopped this step".to_string()));
+                    got_stuck = running.got_stuck();
+                    built
                 }),
         };
         match built {
@@ -1915,9 +1917,12 @@ fn recover(
             }
             Err(_) if cancel.is_cancelled() => {
                 // Interrupted on purpose, which says nothing about whether
-                // the next attempt will crash.
-                entry.journal.attempts -= 1;
-                entry.save_or_warn();
+                // the next attempt will crash. Unless it is what the service
+                // ends for: that would go on at every start.
+                if !got_stuck {
+                    entry.journal.attempts -= 1;
+                    entry.save_or_warn();
+                }
                 return Ok(None);
             }
             Err(error) => warnings.push(format!("The bundle could not be built: {error}")),
@@ -2010,24 +2015,49 @@ fn polish(parts: &Parts, watch: (&Calls, Limits), mut entry: Entry) {
     }
 }
 
-/// Has the recorder repair the movie. A crash or a panic in it counts towards
-/// [`MAX_RECOVERIES`]; an error it reports itself does not.
+fn postponed(spec: &RecordingSpec, reason: String) -> String {
+    sentences(&[
+        format!("The recording {} could not be recovered yet", spec.title),
+        reason,
+        format!(
+            "It is in {} and is tried again when the service starts",
+            spec.movie.display()
+        ),
+    ])
+}
+
+/// Work that may end the service is not begun without a count of the attempts,
+/// or it could end every one that starts.
+fn uncounted(error: &anyhow::Error) -> String {
+    format!("The attempt could not be noted: {error:#}")
+}
+
+/// Has the recorder repair the movie. A crash, a panic or a hang in it counts
+/// towards [`MAX_RECOVERIES`]; an error it reports in time does not.
 fn repair(
     recorder: &dyn Recorder,
     (calls, limits): (&Calls, Limits),
     entry: &mut Entry,
 ) -> Result<Movie, Unrecovered> {
     entry.journal.attempts += 1;
-    entry.save_or_warn();
+    if let Err(error) = entry.save() {
+        entry.journal.attempts -= 1;
+        return Err(Unrecovered {
+            message: uncounted(&error),
+            useless: false,
+        });
+    }
     let spec = entry.journal.spec.clone();
-    let _running = calls.begin("Recovering a recording", copy_limit(&spec, limits.stop));
+    let running = calls.begin("Recovering a recording", copy_limit(&spec, limits.stop));
     let Ok(repaired) = catch_unwind(AssertUnwindSafe(|| recorder.recover(&spec))) else {
         return Err(Unrecovered {
             message: "The recorder failed".to_string(),
             useless: false,
         });
     };
-    entry.journal.attempts -= 1;
-    entry.save_or_warn();
+    if repaired.is_ok() || !running.got_stuck() {
+        entry.journal.attempts -= 1;
+        entry.save_or_warn();
+    }
     repaired
 }

@@ -7,6 +7,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio_util::sync::CancellationToken;
@@ -105,11 +106,13 @@ pub fn build(
     }
 
     let mut candidates = Candidates::new(&session.target);
+    let heard = Mutex::new(None);
     let (transcript, sampled) = std::thread::scope(|scope| {
         let speech = audio.as_deref().map(|wav| {
             step("Transcribing", None);
             scope.spawn(|| {
                 transcribe(wav, tools.narrator, cancel, &|done| {
+                    *heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(done);
                     step("Transcribing", Some(done));
                 })
             })
@@ -122,7 +125,12 @@ pub fn build(
                 cancel,
                 |frames, done| {
                     candidates.extend(&frames);
-                    if speech.is_none() {
+                    // Whoever waits hears of every batch, or a long recording
+                    // would look stuck. What it says is what takes longest.
+                    if speech.as_ref().is_some_and(|speech| !speech.is_finished()) {
+                        let heard = *heard.lock().unwrap_or_else(PoisonError::into_inner);
+                        step("Transcribing", heard);
+                    } else {
                         step("Reading the recording", Some(done));
                     }
                 },
@@ -477,7 +485,6 @@ fn save_keyframe(
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::Mutex;
 
     use super::super::fixture::{self, Screen};
     use super::super::mock::{Provider, Reply};
@@ -680,6 +687,70 @@ mod tests {
             "Saving",
         ] {
             assert!(steps.iter().any(|s| s == step), "{step}");
+        }
+    }
+
+    /// Notes how many steps were reported when each batch was asked for, and
+    /// cancels at the last one.
+    struct Counting<'a> {
+        steps: &'a Mutex<Vec<String>>,
+        batches: Mutex<Vec<usize>>,
+        cancel: CancellationToken,
+    }
+
+    impl Movie for Counting<'_> {
+        fn frames_at(&self, path: &Path, times: &[u64], edge: u32) -> Result<Vec<Frame>> {
+            let mut batches = self.batches.lock().unwrap();
+            batches.push(self.steps.lock().unwrap().len());
+            if batches.len() == 5 {
+                self.cancel.cancel();
+            }
+            Screen.frames_at(path, times, edge)
+        }
+        fn probe(&self, path: &Path) -> Result<MovieInfo> {
+            Screen.probe(path)
+        }
+    }
+
+    #[test]
+    fn every_batch_of_frames_is_progress_whatever_the_narration_does() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::new(root.path().join("captures"));
+        let movie = root.path().join("movie.mp4");
+        let voice = root.path().join("voice.wav");
+        std::fs::write(&movie, b"synthetic").unwrap();
+        std::fs::write(&voice, wav(2_000, &[(0, 2_000)])).unwrap();
+        let session = Session {
+            duration_ms: 5 * SAMPLE_BATCH as u64 * CANDIDATE_INTERVAL_MS,
+            ..fixture::session()
+        };
+        let mute = Provider::mute();
+        for narrator in [Err("No provider is set up."), Ok(&mute.narrator())] {
+            let steps = Mutex::new(Vec::new());
+            let cancel = CancellationToken::new();
+            let tool = Counting {
+                steps: &steps,
+                batches: Mutex::default(),
+                cancel: cancel.clone(),
+            };
+            let built = build(
+                &Request {
+                    session: &session,
+                    movie: &movie,
+                    narration: Some(&voice),
+                    dir: &library.create(7).unwrap(),
+                },
+                &Tools {
+                    movie: &tool,
+                    narrator,
+                },
+                &cancel,
+                &|progress| steps.lock().unwrap().push(progress.step),
+            );
+            assert_eq!(built.unwrap_err().to_string(), "cancelled");
+            let batches = tool.batches.into_inner().unwrap();
+            assert_eq!(batches.len(), 5);
+            assert!(batches.is_sorted_by(|a, b| a < b), "{batches:?}");
         }
     }
 
