@@ -237,7 +237,9 @@ fn cancelling_deletes_the_recording_and_its_journal() {
     wait_phase(&mut client, Phase::Idle);
     eventually("the movie is deleted", || rig.movie().is_none());
     eventually("the journal is deleted", || rig.journals() == 0);
-    assert!(fakes.called("discard") && fakes.called("finish"));
+    eventually("every part ends", || {
+        fakes.called("discard") && fakes.called("finish")
+    });
 }
 
 #[test]
@@ -1003,7 +1005,9 @@ fn locking_child() {
     eventually("input is read", || fakes.called("input resume"));
     set_locked(true);
     set_locked(false);
-    wait_phase(&mut client, Phase::Paused);
+    wait_for(&mut client, "paused and unlocked", |state| {
+        state.phase == Phase::Paused && state.actions.contains(&Action::Resume)
+    });
     client.send(Command::Resume).unwrap();
     wait_phase(&mut client, Phase::Recording);
 
@@ -1021,7 +1025,7 @@ fn locking_child() {
         "it read the lock screen: {:?}",
         fakes.script().calls
     );
-    assert!(fakes.called("input pause"));
+    eventually("the input pauses", || fakes.called("input pause"));
     set_locked(false);
     wait_for(&mut client, "unlocked", |state| {
         state.actions.contains(&Action::Resume)
@@ -1179,7 +1183,6 @@ fn input_is_read_only_once_the_recording_is_known_to_run() {
     let mut calls = fakes.script().calls.clone();
     calls.retain(|call| call != "begin");
     let expected = [
-        "clear screen",
         "starting",
         "start",
         "input",
@@ -1600,6 +1603,8 @@ fn an_overlay_cannot_command_the_recording_after_its_own() {
     let old = fakes.script().overlay_handle.take().unwrap();
     client.send(Command::Cancel).unwrap();
     wait_phase(&mut client, Phase::Idle);
+    // Its recorder pauses, too, and that must not be taken for the next one's.
+    eventually("the first recorder is gone", || fakes.called("discard"));
     fakes.script().calls.clear();
     client.send(start(Preset::Annotate)).unwrap();
     wait_phase(&mut client, Phase::Recording);
@@ -1837,4 +1842,281 @@ fn an_overlay_that_did_not_open_before_the_stop_is_no_failure() {
     assert!(result.bundle.is_some());
     let warning = result.warning.unwrap_or_default();
     assert!(!warning.contains("overlay"), "{warning}");
+}
+
+#[test]
+fn a_pause_while_the_input_starts_reaches_the_overlay() {
+    let fakes = scripted(|script| script.blocks = Duration::from_millis(700));
+    let rig = Rig::new();
+    let _service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    // All of this comes before the overlay is asked to open.
+    client.send(Command::Draw { on: Some(true) }).unwrap();
+    client.send(Command::Pause).unwrap();
+    client.send(Command::Resume).unwrap();
+    client.send(Command::Draw { on: Some(true) }).unwrap();
+    client.send(Command::Pause).unwrap();
+    assert!(!fakes.called("opening"));
+    eventually("the overlay is up", || fakes.called("show"));
+    let clock = fakes.script().clocks.overlay.clone().unwrap();
+    assert!(clock.is_paused(), "it shows a running recording");
+    client.send(Command::Resume).unwrap();
+    client.send(Command::Draw { on: Some(true) }).unwrap();
+    client.send(STOP).unwrap();
+    wait_phase(&mut client, Phase::Done);
+    let clocks = fakes.script().clocks.clone();
+    assert!(clocks.overlay.is_some());
+    assert_eq!(clocks.overlay, clocks.engine);
+}
+
+#[test]
+fn a_pen_turned_on_before_the_overlay_is_there_is_on_in_it() {
+    let fakes = scripted(|script| script.blocks = Duration::from_millis(500));
+    let rig = Rig::new();
+    let _service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    client.send(Command::Draw { on: None }).unwrap();
+    eventually("the pen", || fakes.called("draw true"));
+    let calls = fakes.script().calls.clone();
+    let at = |what: &str| calls.iter().position(|call| call == what);
+    assert!(
+        at("show").is_some() && at("show") < at("draw true"),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn a_ui_that_never_answers_ends_the_service() {
+    use super::ui::UiRequest;
+
+    let (port, inbox) = super::ui::ui_channel();
+    let quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Opens the overlay and then hangs with whatever else it is asked.
+    let ui = std::thread::spawn({
+        let quit = Arc::clone(&quit);
+        move || {
+            let mut asked = Vec::new();
+            while !quit.load(std::sync::atomic::Ordering::SeqCst) {
+                match inbox.next() {
+                    Some(UiRequest::Show { reply, .. }) => reply.send(Ok(())),
+                    request => asked.extend(request),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let rig = Rig::new();
+    let fakes = Fakes::default();
+    let mut parts = fakes.parts();
+    parts.overlay = Arc::new(port);
+    let options = Options {
+        limits: Limits {
+            // Longer than the service itself waits for the ink.
+            part: Duration::from_millis(4700),
+            shut_down: Duration::from_millis(500),
+            ..Limits::default()
+        },
+        ..rig.options()
+    };
+    let service = Service::start(parts, options, |_| {}).unwrap();
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    eventually("input is read", || fakes.called("input resume"));
+    client.send(STOP).unwrap();
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || ended.send(service.wait()));
+    let error = end.recv_timeout(LIMIT).expect("it went on").unwrap_err();
+    assert!(
+        error.to_string().contains("Closing the overlay got stuck"),
+        "{error}"
+    );
+    quit.store(true, std::sync::atomic::Ordering::SeqCst);
+    ui.join().unwrap();
+}
+
+#[test]
+fn ink_and_events_are_saved_although_the_movie_fails() {
+    let fakes = scripted(|script| {
+        script.stop = Act::Fail;
+        script.recover = Act::Fail;
+        script.recovers_later = true;
+    });
+    let rig = Rig::new();
+    let service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    eventually("the overlay is up", || fakes.called("show"));
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!rig.journal().contains("Ctrl+K"), "a checkpoint came first");
+    client.send(STOP).unwrap();
+    wait_phase(&mut client, Phase::Error);
+    drop(service);
+
+    let fakes = Fakes::default();
+    let _service = rig.serve(&fakes);
+    wait_phase(&mut rig.client(), Phase::Done);
+    let script = fakes.script();
+    let session = script.session.as_ref().unwrap();
+    assert_eq!((session.events.len(), session.strokes.len()), (1, 1));
+}
+
+#[test]
+fn a_paused_recording_is_saved_once() {
+    let fakes = Fakes::default();
+    let rig = Rig::new();
+    let _service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    eventually("the overlay is up", || fakes.called("show"));
+    client.send(Command::Pause).unwrap();
+    assert!(!rig.journal().contains("Ctrl+K"), "a checkpoint came first");
+    eventually("a checkpoint", || rig.journal().contains("Ctrl+K"));
+}
+
+#[test]
+fn a_bundle_that_hangs_again_is_given_up_and_holds_nothing_up() {
+    let rig = killed_while_analysing();
+    let short = Duration::from_millis(500);
+    for _ in 0..2 {
+        let options = Options {
+            limits: Limits {
+                analysis: short,
+                shut_down: short,
+                ..Limits::default()
+            },
+            ..rig.options()
+        };
+        let fakes = scripted(|script| script.pipeline = Act::Stall);
+        let service = Service::start(fakes.parts(), options, |_| {}).unwrap();
+        let error = service.wait().unwrap_err();
+        assert!(error.to_string().contains("got stuck"), "{error}");
+    }
+    let _service = rig.serve(&scripted(|script| script.pipeline = Act::Stall));
+    let error = wait_phase(&mut rig.client(), Phase::Error).error.unwrap();
+    assert!(error.contains("could not be recovered"), "{error}");
+    assert!(rig.movie().is_some());
+}
+
+#[test]
+fn only_what_was_shown_is_cleared() {
+    let fakes = Fakes::default();
+    let (_rig, _service, mut client) = recording(Preset::Record, &fakes);
+    assert!(!fakes.called("clear screen"), "nothing had been shown");
+    client.send(STOP).unwrap();
+    wait_phase(&mut client, Phase::Done);
+    client.send(start(Preset::Record)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    assert!(fakes.called("clear screen"));
+}
+
+/// Any order of requests from two threads, with parts that take their time,
+/// from before the first picture on.
+#[test]
+fn everyone_agrees_on_when_a_recording_was_paused() {
+    let mut compared = 0;
+    // More of them to look for something rare.
+    let seeds = std::env::var("CAPTURE_TEST_SEEDS")
+        .ok()
+        .and_then(|seeds| seeds.parse().ok())
+        .unwrap_or(40_u64);
+    for seed in 1..=seeds {
+        let fakes = scripted(|script| {
+            script.jitter = seed;
+            script.start_takes = Duration::from_millis(seed % 4 * 3);
+        });
+        let rig = Rig::new();
+        let service = rig.serve(&fakes);
+        let mut client = rig.client();
+        client.send(start(Preset::Annotate)).unwrap();
+        let door = service.handle().door;
+        std::thread::scope(|scope| {
+            for thread in 0..2_u64 {
+                let door = &door;
+                scope.spawn(move || {
+                    let mut state = (seed * 2 + thread).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                    let mut random = move |below: u64| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state % below
+                    };
+                    let command = |command| door.command(None, command, Box::new(|_| {}));
+                    for _ in 0..30 {
+                        match random(40) {
+                            0..=11 => command(Command::TogglePause),
+                            12..=16 => command(Command::Pause),
+                            17..=25 => command(Command::Resume),
+                            26..=28 => door.locked(true),
+                            29..=34 => door.locked(false),
+                            35 => door.lock_requested(),
+                            36..=38 => command(Command::Draw { on: None }),
+                            _ if random(8) == 0 => command(STOP),
+                            _ => {}
+                        }
+                        std::thread::sleep(Duration::from_micros(random(1500)));
+                    }
+                });
+            }
+        });
+        let phase = || rig.client().state().unwrap().phase;
+        eventually("it started", || phase() != Phase::Selecting);
+        // A stop from above may still be on its way.
+        eventually("the overlay is up or the recording over", || {
+            fakes.called("show") || !matches!(phase(), Phase::Recording | Phase::Paused)
+        });
+        door.command(None, STOP, Box::new(|_| {}));
+        eventually("it ended", || {
+            let phase = rig.client().state().unwrap().phase;
+            phase == Phase::Done || phase == Phase::Idle
+        });
+
+        let clocks = fakes.script().clocks.clone();
+        // Without it the recording was over before the input was there.
+        let Some(engine) = clocks.engine else {
+            continue;
+        };
+        assert_eq!(
+            clocks.recorder.as_ref(),
+            Some(&engine),
+            "seed {seed}: recorder"
+        );
+        if fakes.called("show") {
+            assert_eq!(
+                clocks.overlay.as_ref(),
+                Some(&engine),
+                "seed {seed}: overlay"
+            );
+            compared += 1;
+        }
+        for (from, until) in clocks.reads {
+            let (first, last) = (engine.at_ns(from), engine.at_ns(until - 1));
+            assert!(
+                matches!((first, last), (Some(first), Some(last)) if last - first == until - 1 - from),
+                "seed {seed}: input was read in a pause"
+            );
+        }
+    }
+    assert!(compared > 20, "the overlay was up in only {compared}");
+}
+
+#[test]
+fn what_the_input_goes_without_by_the_stop_is_said_once() {
+    let fakes = scripted(|script| {
+        script.input_warnings = vec!["There is no mouse".into(), "Keys rest".into()];
+    });
+    let (_rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    fakes.script().input_warnings = vec!["There is no mouse".into(), "A keyboard left".into()];
+    client.send(STOP).unwrap();
+    let result = wait_phase(&mut client, Phase::Done).result.unwrap();
+    let warning = result.warning.unwrap();
+    for once in ["There is no mouse", "Keys rest", "A keyboard left"] {
+        assert_eq!(warning.matches(once).count(), 1, "{warning}");
+    }
 }

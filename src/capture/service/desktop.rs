@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use super::ports::Desktop;
 
-const COPY_LIMIT: Duration = Duration::from_secs(3);
+/// Its failure has to be known before the overlay shows the ending.
+const COPY_LIMIT: Duration = Duration::from_millis(1500);
+const _: () = assert!(COPY_LIMIT.as_millis() < super::engine::COPY_PATIENCE.as_millis());
 
 /// `wl-copy` and `xdg-open`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -86,6 +88,16 @@ mod tests {
         path.display().to_string()
     }
 
+    /// A process that another test is forking can still have the script open.
+    fn copy(program: &str, text: &str, limit: Duration) -> Result<(), String> {
+        loop {
+            match copy_with(program, text, limit) {
+                Err(error) if error.contains("Text file busy") => {}
+                copied => return copied,
+            }
+        }
+    }
+
     #[test]
     fn copying_waits_for_neither_the_server_it_leaves_nor_a_stuck_program() {
         let dir = tempfile::tempdir().unwrap();
@@ -95,20 +107,13 @@ mod tests {
             &format!("cat > '{}'\nsleep 3 &\nexit 0", out.display()),
         );
         let started = Instant::now();
-        // A process another test is forking can still have the script open.
-        let copied = loop {
-            match copy_with(&program, "héllo", Duration::from_secs(2)) {
-                Err(error) if error.contains("Text file busy") => {}
-                copied => break copied,
-            }
-        };
-        copied.unwrap();
+        copy(&program, "héllo", Duration::from_secs(2)).unwrap();
         assert_eq!(std::fs::read_to_string(out).unwrap(), "héllo");
         assert!(started.elapsed() < Duration::from_secs(2));
 
         let large = "x".repeat(1 << 20);
         let program = script(dir.path(), "exec sleep 3");
-        let error = copy_with(&program, &large, Duration::from_millis(100)).unwrap_err();
+        let error = copy(&program, &large, Duration::from_millis(100)).unwrap_err();
         assert!(error.contains("did not answer"), "{error}");
         assert!(copy_with("/nonexistent/wl-copy", "", COPY_LIMIT).is_err());
     }

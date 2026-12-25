@@ -231,6 +231,10 @@ impl Bridge {
     }
 
     fn pick(&mut self, request: &PickRequest, reply: PickReply) {
+        // Gone before the answer to this one can start a recording.
+        if self.picking.take().is_some() {
+            self.picker.cancel();
+        }
         let desktop = match Desktop::read() {
             Ok(desktop) => desktop,
             Err(error) => {

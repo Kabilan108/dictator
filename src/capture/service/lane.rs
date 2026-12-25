@@ -87,6 +87,28 @@ impl Drop for Running {
     }
 }
 
+/// Watches for what a part has been asked and has not answered, also after the
+/// part itself stopped waiting for it.
+#[derive(Clone)]
+pub struct Watchdog {
+    calls: Calls,
+    limit: Duration,
+}
+
+impl Watchdog {
+    pub(super) fn new(calls: Calls, limit: Duration) -> Self {
+        Self { calls, limit }
+    }
+
+    /// Ends the service if the answer is not dropped in time.
+    pub fn watch(&self, what: &'static str) -> Watched {
+        Watched(self.calls.begin(what, self.limit))
+    }
+}
+
+/// Something still to be answered.
+pub struct Watched(#[expect(dead_code, reason = "counts until it is dropped")] Running);
+
 struct Task<S> {
     what: &'static str,
     limit: Duration,

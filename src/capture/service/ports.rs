@@ -12,8 +12,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::ServiceHandle;
 use super::naming::AudioTrack;
+use super::{ServiceHandle, Watchdog};
 use crate::capture::clock::CaptureClock;
 use crate::capture::input::{Cutoff, LiveFeed};
 use crate::capture::model::{CursorSample, Event, Rect, Session, Stroke, Target, WindowSnapshot};
@@ -166,7 +166,8 @@ pub trait Input: Send + Sync {
 pub trait Collecting: Send {
     /// What the overlay shows as it happens.
     fn feed(&self) -> LiveFeed;
-    /// What this recording goes without.
+    /// What this recording goes without at this moment. Asked at the start and
+    /// again before the stop.
     fn warnings(&self) -> Vec<String>;
     /// Closes the input at once, from any thread and without waiting. Every
     /// close is followed by [`Collecting::pause_at`] with its time.
@@ -200,6 +201,10 @@ pub struct OverlaySetup {
 /// The on-screen parts during a recording. All calls come from one thread, in
 /// order, which nothing else waits for. None may wait on the user.
 pub trait Overlay: Send + Sync {
+    /// Given once, before anything else. A part that gives up on an answer has
+    /// to keep it watched until it comes, because a UI that never answers can
+    /// only be started again.
+    fn watched_by(&self, _watchdog: Watchdog) {}
     /// Takes what the last recording left on screen away, such as "Saved",
     /// and waits until it is gone. Called before the next one's first picture.
     fn clear(&self);

@@ -8,17 +8,19 @@
 
 use std::cell::Cell;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::ServiceHandle;
 use super::ports::{Overlay, OverlaySetup, PickRequest, Picked, Picker};
+use super::{ServiceHandle, Watchdog, Watched};
 use crate::capture::model::Stroke;
 use crate::capture::protocol::State;
 
-const SHOW_LIMIT: Duration = Duration::from_secs(5);
+/// The overlay allows itself 15 seconds while the process is young and 3.5
+/// after that, so this is reached only when the UI hangs.
+const SHOW_LIMIT: Duration = Duration::from_secs(16);
 const CLEAR_LIMIT: Duration = Duration::from_secs(2);
 /// The overlay itself gives up on a stuck UI after 2 seconds, and still has the
 /// strokes that were done by then.
@@ -29,12 +31,20 @@ const CANCEL_POLL: Duration = Duration::from_millis(30);
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Answers one request. Dropping it unanswered counts as a failure.
-#[derive(Debug)]
-pub struct Reply<T>(Sender<T>);
+pub struct Reply<T> {
+    answer: Sender<T>,
+    /// Until the UI has answered, whether or not anyone waits any more.
+    watched: Option<Watched>,
+}
 
 impl<T> Reply<T> {
     pub fn send(self, answer: T) {
-        let _ = self.0.send(answer);
+        let Self {
+            answer: to,
+            watched,
+        } = self;
+        drop(watched);
+        let _ = to.send(answer);
     }
 }
 
@@ -85,6 +95,7 @@ pub fn ui_channel() -> (UiPort, UiInbox) {
         UiPort {
             requests,
             wake: Arc::clone(&wake),
+            watchdog: Arc::default(),
         },
         UiInbox {
             inbox,
@@ -110,19 +121,18 @@ impl UiInbox {
     }
 
     /// Picks are asked for from threads of their own, so an abandoned one can
-    /// arrive after the one that replaced it. It is left out, and so is its
-    /// end.
+    /// arrive after the one that replaced it, and is left out. The end of an
+    /// older one is not: its picker may still be on screen.
     pub fn next(&self) -> Option<UiRequest> {
         loop {
             let request = self.inbox.try_recv().ok()?;
-            let id = match &request {
-                UiRequest::Pick { request, .. } => request.id,
-                UiRequest::StopPicking { id } => *id,
+            match &request {
+                UiRequest::Pick { request, .. } if request.id < self.newest_pick.get() => {}
+                UiRequest::Pick { request: pick, .. } => {
+                    self.newest_pick.set(pick.id);
+                    return Some(request);
+                }
                 _ => return Some(request),
-            };
-            if id >= self.newest_pick.get() {
-                self.newest_pick.set(id);
-                return Some(request);
             }
         }
     }
@@ -133,12 +143,20 @@ impl UiInbox {
 pub struct UiPort {
     requests: Sender<UiRequest>,
     wake: Arc<Mutex<Option<Wake>>>,
+    watchdog: Arc<OnceLock<Watchdog>>,
 }
 
 impl UiPort {
     /// Ends the main loop, for the service's `on_exit`.
     pub fn quit(&self) {
         self.ask(UiRequest::Quit);
+    }
+
+    /// `what` starts a sentence on what the UI is doing.
+    fn reply<T>(&self, what: &'static str) -> (Reply<T>, Receiver<T>) {
+        let (answer, answered) = channel();
+        let watched = self.watchdog.get().map(|watchdog| watchdog.watch(what));
+        (Reply { answer, watched }, answered)
     }
 
     /// Whether there is still a UI to receive it.
@@ -162,10 +180,14 @@ impl Picker for UiPort {
         request: &PickRequest,
         cancel: &CancellationToken,
     ) -> Result<Option<Picked>, String> {
-        let (reply, answer) = channel();
+        // The user may take any time over it, so nothing watches this one.
+        let (answer_to, answer) = channel();
         self.ask(UiRequest::Pick {
             request: request.clone(),
-            reply: Reply(reply),
+            reply: Reply {
+                answer: answer_to,
+                watched: None,
+            },
         });
         loop {
             match answer.recv_timeout(CANCEL_POLL) {
@@ -184,22 +206,24 @@ impl Picker for UiPort {
 }
 
 impl Overlay for UiPort {
+    fn watched_by(&self, watchdog: Watchdog) {
+        let _ = self.watchdog.set(watchdog);
+    }
+
     fn clear(&self) {
-        let (reply, answer) = channel();
-        self.ask(UiRequest::Clear {
-            reply: Reply(reply),
-        });
+        let (reply, answer) = self.reply("Clearing the screen");
+        self.ask(UiRequest::Clear { reply });
         if answer.recv_timeout(CLEAR_LIMIT).is_err() {
             tracing::warn!("the last recording's overlay may still be on screen");
         }
     }
 
     fn show(&self, setup: OverlaySetup, service: ServiceHandle) -> Result<(), String> {
-        let (reply, answer) = channel();
+        let (reply, answer) = self.reply("Showing the overlay");
         self.ask(UiRequest::Show {
             setup: Box::new(setup),
             service,
-            reply: Reply(reply),
+            reply,
         });
         answer
             .recv_timeout(SHOW_LIMIT)
@@ -223,10 +247,8 @@ impl Overlay for UiPort {
     }
 
     fn finish(&self) -> Option<Vec<Stroke>> {
-        let (reply, answer) = channel();
-        self.ask(UiRequest::Finish {
-            reply: Reply(reply),
-        });
+        let (reply, answer) = self.reply("Closing the overlay");
+        self.ask(UiRequest::Finish { reply });
         answer.recv_timeout(FINISH_LIMIT).ok()
     }
 }
@@ -291,19 +313,24 @@ mod tests {
     fn a_pick_that_was_replaced_is_never_shown() {
         let (port, inbox) = ui_channel();
         let pick = |id| {
-            let (reply, answer) = channel();
+            let (reply, answer) = port.reply("Picking");
             port.ask(UiRequest::Pick {
                 request: request(id),
-                reply: Reply(reply),
+                reply,
             });
             answer
         };
-        let newer = pick(2);
+        let newer: Receiver<Result<Option<Picked>, String>> = pick(2);
         let older = pick(1);
         port.ask(UiRequest::StopPicking { id: 1 });
         port.quit();
         let shown = inbox.next();
         assert!(matches!(&shown, Some(UiRequest::Pick { request, .. }) if request.id == 2));
+        // The older one's picker may be up from before, so its end counts.
+        assert!(matches!(
+            inbox.next(),
+            Some(UiRequest::StopPicking { id: 1 })
+        ));
         assert!(matches!(inbox.next(), Some(UiRequest::Quit)));
         assert!(older.try_recv().is_err());
         drop((shown, newer));
