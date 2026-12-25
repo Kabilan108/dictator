@@ -328,6 +328,11 @@ impl Collecting for Fakes {
 }
 
 impl Overlay for Fakes {
+    fn clear(&self) {
+        self.block();
+        self.call("clear screen");
+    }
+
     fn show(&self, _setup: OverlaySetup, service: ServiceHandle) -> Result<(), String> {
         let how = self.script().overlay;
         act(how, "overlay", None)?;

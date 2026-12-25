@@ -1083,6 +1083,7 @@ fn input_is_read_only_once_the_recording_is_known_to_run() {
     eventually("input is read", || fakes.called("input resume"));
     let calls = fakes.script().calls.clone();
     let expected = [
+        "clear screen",
         "starting",
         "start",
         "begin",

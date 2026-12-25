@@ -18,6 +18,11 @@ pub(super) struct Scene {
 }
 
 impl Scene {
+    pub fn clear(&mut self) {
+        self.shown = false;
+        self.overlay.clear();
+    }
+
     pub fn show(
         &mut self,
         setup: OverlaySetup,

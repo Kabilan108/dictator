@@ -152,7 +152,8 @@ The Rune app must:
 1. Call `inbox.set_waker(waker)` from `AppSpec::setup`.
 2. In `poll`, handle `inbox.next()` until it returns `None`.
 3. Answer every request that has a `reply`: `Pick` when the user chose or backed
-   out (with the target and the whole output's global rectangle), `Show` when the overlay is up (within 5 seconds), `Finish` at once with
+   out (with the target and the whole output's global rectangle), `Clear` when the
+   last recording's overlay is off the screen (within 2 seconds), `Show` when the overlay is up (within 5 seconds), `Finish` at once with
    every stroke (within 2 seconds). Dropping a reply counts as a failure.
 4. Close the picker on `StopPicking` and leave the main loop on `Quit`.
 5. Between `Show` and `Finish`, use the `ServiceHandle` it was given:

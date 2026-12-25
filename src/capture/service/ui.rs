@@ -19,6 +19,7 @@ use crate::capture::model::Stroke;
 use crate::capture::protocol::State;
 
 const SHOW_LIMIT: Duration = Duration::from_secs(5);
+const CLEAR_LIMIT: Duration = Duration::from_secs(2);
 const FINISH_LIMIT: Duration = Duration::from_secs(2);
 const CANCEL_POLL: Duration = Duration::from_millis(30);
 
@@ -48,6 +49,10 @@ pub enum UiRequest {
     /// wanted. A newer pick may be open by the time this is read.
     StopPicking {
         id: u64,
+    },
+    /// Take whatever is on screen away and answer once it is gone.
+    Clear {
+        reply: Reply<()>,
     },
     /// Open the overlay and answer once it is up. Keep `service` for strokes,
     /// the pen and the capsule's buttons until `Finish`.
@@ -164,6 +169,16 @@ impl Picker for UiPort {
 }
 
 impl Overlay for UiPort {
+    fn clear(&self) {
+        let (reply, answer) = channel();
+        self.ask(UiRequest::Clear {
+            reply: Reply(reply),
+        });
+        if answer.recv_timeout(CLEAR_LIMIT).is_err() {
+            tracing::warn!("the last recording's overlay may still be on screen");
+        }
+    }
+
     fn show(&self, setup: OverlaySetup, service: ServiceHandle) -> Result<(), String> {
         let (reply, answer) = channel();
         self.ask(UiRequest::Show {

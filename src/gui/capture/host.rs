@@ -187,21 +187,24 @@ impl Bridge {
                 service,
                 reply,
             } => {
-                self.overlay.show(Setup {
-                    target: setup.target,
-                    output: setup.output,
-                    clock: setup.clock,
-                    keys: setup.keys,
-                    can_draw: setup.can_draw,
-                });
                 setup.feed.set_waker(waker(&self.wake));
                 self.shown = Some(Shown {
                     service,
                     feed: setup.feed,
                     strokes: BTreeMap::new(),
                 });
-                reply.send(Ok(()));
+                self.overlay.show(
+                    Setup {
+                        target: setup.target,
+                        output: setup.output,
+                        clock: setup.clock,
+                        keys: setup.keys,
+                        can_draw: setup.can_draw,
+                    },
+                    move |opened| reply.send(opened),
+                );
             }
+            UiRequest::Clear { reply } => self.overlay.clear(move || reply.send(())),
             UiRequest::State(state) => self.overlay.send(overlay::Input::State(state)),
             UiRequest::Draw(on) => self.overlay.send(overlay::Input::Draw(Some(on))),
             UiRequest::Pause { at_ns } => self.overlay.send(overlay::Input::Pause { at_ns }),

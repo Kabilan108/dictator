@@ -46,6 +46,8 @@ const REVIEW: Duration = Duration::from_secs(2);
 /// How long a finished movie waits for the overlay's ink and the collector's
 /// events. Each part has a shorter limit of its own.
 const CURTAIN_LIMIT: Duration = Duration::from_secs(60);
+/// How long a new recording waits for the last one's overlay to go.
+const CLEAR_LIMIT: Duration = Duration::from_secs(3);
 const MAX_RECOVERIES: u32 = 2;
 
 /// How long work that nothing can interrupt may take.
@@ -661,9 +663,15 @@ impl Engine {
         self.machine.set_title(spec.title.clone());
         let (recorder, cancel) = (Arc::clone(&self.parts.recorder), self.interrupt.clone());
         let tx = self.tx.clone();
+        let (cleared, clear) = channel();
+        self.stage.then(move |scene| {
+            scene.clear();
+            let _ = cleared.send(());
+        });
         self.work(
             "capture-start",
             move || {
+                await_clear(&clear, &cancel)?;
                 recorder.start(
                     &spec,
                     Box::new(move |reason| {
@@ -1279,6 +1287,23 @@ impl Engine {
             self.unpolished = entry.retire();
         }
     }
+}
+
+/// Waits until the last recording's overlay is off the screen, so it is not in
+/// the first picture. One that is stuck does not stop a new recording.
+fn await_clear(clear: &Receiver<()>, cancel: &CancellationToken) -> Result<(), String> {
+    let deadline = Instant::now() + CLEAR_LIMIT;
+    while !cancel.is_cancelled() {
+        match clear.recv_timeout(Duration::from_millis(20)) {
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(RecvTimeoutError::Timeout) => {
+                warn!("recording without waiting for the last overlay to go");
+                return Ok(());
+            }
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+    Err("the recording was cancelled".to_string())
 }
 
 /// Runs a part's code; a panic in it is an error like any other.

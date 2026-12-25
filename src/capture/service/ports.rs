@@ -193,7 +193,11 @@ pub struct OverlaySetup {
 /// The on-screen parts during a recording. All calls come from one thread, in
 /// order, which nothing else waits for. None may wait on the user.
 pub trait Overlay: Send + Sync {
-    /// Opens the overlay. Report finished strokes through
+    /// Takes what the last recording left on screen away, such as "Saved",
+    /// and waits until it is gone. Called before the next one's first picture.
+    fn clear(&self);
+    /// Opens the overlay and waits until it is on screen. After an error it
+    /// must not appear later. Report finished strokes through
     /// [`ServiceHandle::strokes`] and the capsule's buttons through
     /// [`ServiceHandle::send`].
     fn show(&self, setup: OverlaySetup, service: ServiceHandle) -> Result<(), String>;
