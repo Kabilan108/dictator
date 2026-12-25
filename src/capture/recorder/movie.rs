@@ -1,5 +1,6 @@
 //! The movie file: one H.264 picture track and any number of AAC tracks.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
@@ -32,9 +33,13 @@ pub(super) struct Movie {
     output: Output,
     video: VideoEncoder,
     video_stream: usize,
-    /// Waits for the next picture, which decides how long it is shown.
-    held: Option<Packet>,
+    /// Encoded but not in the file, so that a stop or pause that comes a little
+    /// late can still take them back. The last waits for the next picture,
+    /// which decides how long it is shown.
+    held: VecDeque<Packet>,
     last_pts: Option<i64>,
+    /// Up to when pictures are in the file.
+    written_pts: i64,
     audio: Vec<AudioTrack>,
     pub pictures: u64,
     /// The encoder remembers every GPU picture it was given until it closes, so
@@ -70,8 +75,9 @@ impl Movie {
             output,
             video,
             video_stream,
-            held: None,
+            held: VecDeque::new(),
             last_pts: None,
+            written_pts: 0,
             audio,
             pictures: 0,
             kept: Vec::new(),
@@ -94,7 +100,7 @@ impl Movie {
 
     /// Shows `picture` from `at_ns` of capture time until the next one.
     pub fn show(&mut self, picture: &Frame, at_ns: u64) -> Result<()> {
-        let mut pts = rescale(at_ns as i64, NS_TIME_BASE, VIDEO_TIME_BASE);
+        let mut pts = to_pts(at_ns);
         if let Some(last) = self.last_pts {
             // A frame can be stamped with a refresh still to come; one right
             // after a pause can then map to the same moment or just before.
@@ -108,14 +114,54 @@ impl Movie {
 
     fn drain_video(&mut self) -> Result<()> {
         while let Some(packet) = self.video.receive()? {
-            if let Some(mut held) = self.held.take() {
-                let duration = packet.pts() - held.pts();
-                held.set_duration(duration);
-                self.output.write_now(self.video_stream, &held)?;
+            if let Some(last) = self.held.back_mut() {
+                last.set_duration(packet.pts() - last.pts());
             }
-            self.held = Some(packet);
+            self.held.push_back(packet);
         }
         Ok(())
+    }
+
+    /// Puts the pictures that were over by `before_ns` of capture time in the
+    /// file.
+    pub fn release(&mut self, before_ns: u64) -> Result<()> {
+        let before = to_pts(before_ns);
+        while self.held.get(1).is_some_and(|next| next.pts() <= before) {
+            self.write_next()?;
+        }
+        Ok(())
+    }
+
+    fn write_next(&mut self) -> Result<()> {
+        if let Some(packet) = self.held.pop_front() {
+            self.written_pts = packet.pts() + packet.duration();
+            self.output.write_now(self.video_stream, &packet)?;
+        }
+        Ok(())
+    }
+
+    /// Drops the pictures from `end_ns` on that are not in the file yet.
+    /// Another picture can follow.
+    pub fn take_back(&mut self, end_ns: u64) {
+        let end = to_pts(end_ns);
+        while self.held.back().is_some_and(|last| last.pts() >= end) {
+            self.held.pop_back();
+            self.pictures -= 1;
+            // What comes next cannot build on a picture that is gone.
+            self.video.restart();
+        }
+        self.last_pts = self.last_pts.map(|last| last.min(end - 1));
+    }
+
+    /// The last picture is still to be written, and can be shown for as long as
+    /// it takes.
+    pub fn is_open_ended(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Up to when the file has pictures already.
+    pub fn written_ns(&self) -> u64 {
+        rescale(self.written_pts, VIDEO_TIME_BASE, NS_TIME_BASE) as u64
     }
 
     /// Appends interleaved samples to an audio track.
@@ -134,20 +180,16 @@ impl Movie {
         Ok(())
     }
 
+    /// Writes the pictures from before `end_ns`, the last shown up to there.
     fn release_held(&mut self, end_ns: u64) -> Result<()> {
-        if let Some(mut held) = self.held.take() {
-            let end = rescale(end_ns as i64, NS_TIME_BASE, VIDEO_TIME_BASE).max(held.pts() + 1);
-            held.set_duration(end - held.pts());
-            self.last_pts = self.last_pts.max(Some(end - 1));
-            self.output.write_now(self.video_stream, &held)?;
+        self.take_back(end_ns);
+        if let Some(last) = self.held.back_mut() {
+            last.set_duration((to_pts(end_ns) - last.pts()).max(1));
+        }
+        while !self.held.is_empty() {
+            self.write_next()?;
         }
         Ok(())
-    }
-
-    /// When the newest picture is shown.
-    pub fn newest_ns(&self) -> u64 {
-        let pts = self.last_pts.unwrap_or(0);
-        rescale(pts, VIDEO_TIME_BASE, NS_TIME_BASE) as u64
     }
 
     /// Ends the movie at `end_ns` of capture time.
@@ -156,10 +198,9 @@ impl Movie {
         self.output.finish()
     }
 
-    /// Writes everything there is but leaves the file in fragments, and tells
-    /// where they are.
-    pub fn finish_in_fragments(mut self) -> Vec<Mark> {
-        let end_ns = self.newest_ns() + 1_000_000;
+    /// Writes what is left from before `end_ns` but leaves the file in
+    /// fragments, and tells where they are.
+    pub fn finish_in_fragments(mut self, end_ns: u64) -> Vec<Mark> {
         let written = self
             .write_the_rest(end_ns)
             .and_then(|()| self.output.end_fragment());
@@ -179,6 +220,10 @@ impl Movie {
         }
         Ok(())
     }
+}
+
+fn to_pts(ns: u64) -> i64 {
+    rescale(ns as i64, NS_TIME_BASE, VIDEO_TIME_BASE)
 }
 
 struct AudioTrack {

@@ -70,6 +70,11 @@ impl CaptureClock {
 
     /// Time recorded up to `now_ns`; stands still during a pause.
     pub fn elapsed_ms(&self, now_ns: u64) -> u64 {
+        self.elapsed_ns(now_ns) / 1_000_000
+    }
+
+    /// The same in nanoseconds.
+    pub fn elapsed_ns(&self, now_ns: u64) -> u64 {
         let until = match self.pauses.last() {
             Some(&(from, None)) => from.min(now_ns),
             _ => now_ns,
@@ -79,7 +84,7 @@ impl CaptureClock {
             .iter()
             .filter_map(|&(from, to)| Some(to?.min(until).saturating_sub(from)))
             .sum();
-        until.saturating_sub(self.start_ns).saturating_sub(removed) / 1_000_000
+        until.saturating_sub(self.start_ns).saturating_sub(removed)
     }
 }
 

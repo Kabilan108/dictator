@@ -67,8 +67,6 @@ pub(super) struct Picture {
     /// When it was on screen: when it got there, or when it was asked for if it
     /// was there already.
     pub at_ns: u64,
-    /// When it had been captured, so nothing in it is newer than this.
-    pub taken_ns: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,7 +584,6 @@ impl Screen {
                 Some(Ok(())) => {
                     failures = 0;
                     let changed = first || self.state.capture.touches(self.buffer_area());
-                    let taken_ns = monotonic_ns();
                     let presented_ns = plausible(self.state.capture.presented_ns);
                     let at_ns = presented_ns.max(self.state.capture.asked_ns);
                     if let Some(index) = self.state.capture.buffer.take()
@@ -594,11 +591,7 @@ impl Screen {
                     {
                         let store = &self.buffers[index].store;
                         let frame = store.picture(&self.shape(), &control.wake)?;
-                        show(Picture {
-                            frame,
-                            at_ns,
-                            taken_ns,
-                        });
+                        show(Picture { frame, at_ns });
                         first = false;
                     }
                 }

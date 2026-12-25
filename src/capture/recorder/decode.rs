@@ -314,6 +314,10 @@ impl Input {
         Ok(ends.into_iter().map(|end| end.max(0) as u64).collect())
     }
 
+    pub fn is_picture(&self, packet: &Packet) -> bool {
+        packet.stream() == self.video
+    }
+
     /// Whether a packet has nothing from after `until_ns`, once a picture is
     /// shown no longer than to there.
     pub fn trim(&self, packet: &mut Packet, until_ns: u64) -> bool {

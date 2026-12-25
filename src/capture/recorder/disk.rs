@@ -23,6 +23,7 @@ const MOST_QUEUED: usize = 256 << 20;
 pub(super) trait Storage: Send + 'static {
     fn write_all_at(&self, bytes: &[u8], at: u64) -> std::io::Result<()>;
     fn set_len(&self, length: u64) -> std::io::Result<()>;
+    fn len(&self) -> std::io::Result<u64>;
 }
 
 impl Storage for File {
@@ -33,6 +34,10 @@ impl Storage for File {
     fn set_len(&self, length: u64) -> std::io::Result<()> {
         Self::set_len(self, length)
     }
+
+    fn len(&self) -> std::io::Result<u64> {
+        self.metadata().map(|metadata| metadata.len())
+    }
 }
 
 enum Work {
@@ -42,14 +47,12 @@ enum Work {
     },
     /// The file is complete up to here once everything before is written.
     Mark(u64),
-    /// Drop what is after this.
-    Cut(u64),
 }
 
 pub(super) struct DiskFile {
     writes: Option<Sender<Work>>,
     state: Arc<State>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Box<dyn Storage>>>,
 }
 
 #[derive(Default)]
@@ -72,7 +75,10 @@ impl DiskFile {
             .name("capture-disk".into())
             .spawn({
                 let state = Arc::clone(&state);
-                move || write_all(&file, &queue, &state)
+                move || {
+                    write_all(&file, &queue, &state);
+                    Box::new(file) as Box<dyn Storage>
+                }
             })
             .context("could not start a writing thread")?;
         Ok(Self {
@@ -113,19 +119,24 @@ impl DiskFile {
         }
     }
 
-    /// Shortens the file to `length` bytes.
-    pub fn cut(&self, length: u64) {
-        if let Some(writes) = &self.writes {
-            let _ = writes.send(Work::Cut(length));
-        }
-    }
-
     /// Waits until everything is written.
     pub fn finish(&mut self) -> Result<()> {
-        self.join()?;
+        self.finish_with(|_| Ok(()))
+    }
+
+    /// The same, and then lets `last` change the file, whether or not every
+    /// write before worked.
+    pub fn finish_with(
+        &mut self,
+        last: impl FnOnce(&dyn Storage) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let changed = match self.join()? {
+            Some(file) => last(&*file),
+            None => Ok(()),
+        };
         match self.lock().failed.take() {
             Some(err) => Err(err.into()),
-            None => Ok(()),
+            None => Ok(changed?),
         }
     }
 
@@ -136,11 +147,12 @@ impl DiskFile {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn join(&mut self) -> Result<()> {
+    fn join(&mut self) -> Result<Option<Box<dyn Storage>>> {
         self.writes = None;
         match self.thread.take().map(JoinHandle::join) {
+            Some(Ok(file)) => Ok(Some(file)),
             Some(Err(_)) => Err(anyhow!("the writing thread panicked")),
-            _ => Ok(()),
+            None => Ok(None),
         }
     }
 }
@@ -167,7 +179,6 @@ fn write_all(file: &impl Storage, queue: &Receiver<Work>, state: &State) {
                 complete = length;
                 continue;
             }
-            Work::Cut(length) => (file.set_len(length), 0),
         };
         let failed = result.is_err();
         if failed && let Err(err) = file.set_len(complete) {
@@ -209,6 +220,10 @@ impl Storage for SmallDisk {
 
     fn set_len(&self, length: u64) -> std::io::Result<()> {
         self.file.set_len(length)
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        Storage::len(&self.file)
     }
 }
 
