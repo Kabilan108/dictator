@@ -319,6 +319,7 @@ fn arrow_tip(points: &[[f32; 2]], big: f32) -> Option<usize> {
     let (left, right) = (reach(1.0), reach(-1.0));
     (head && left.min(right) > 0.3 * left.max(right)).then_some(tip)
 }
+
 /// Only pen strokes of one colour join: the other tools say what they are, and
 /// a new colour is a new thing to talk about.
 fn joins(previous: &Stroke, next: &Stroke) -> bool {
@@ -328,16 +329,18 @@ fn joins(previous: &Stroke, next: &Stroke) -> bool {
         && next.t0.saturating_sub(previous.t1) <= MARK_GAP_MS
 }
 
-/// Groups strokes, in drawing order, into marks and names their shapes.
+/// Groups strokes into marks, in the order they were drawn, and names their shapes.
 ///
 /// `size` is the captured area in logical units: shapes are measured in those,
 /// while positions stay fractions of the area.
 pub fn marks_of(strokes: &[Stroke], size: [f32; 2]) -> Vec<Mark> {
+    let mut order: Vec<usize> = (0..strokes.len())
+        .filter(|&i| !strokes[i].points.is_empty())
+        .collect();
+    order.sort_by_key(|&i| strokes[i].t0);
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    for (i, stroke) in strokes.iter().enumerate() {
-        if stroke.points.is_empty() {
-            continue;
-        }
+    for i in order {
+        let stroke = &strokes[i];
         match groups.last_mut() {
             Some(group)
                 if group.len() < MAX_MARK_STROKES
@@ -487,6 +490,9 @@ fn color_name(color: InkColor) -> &'static str {
     }
 }
 
+/// Strokes of a mark further apart than this (a fraction of the area) are in different places.
+const ONE_PLACE: f32 = 0.02;
+
 /// What the mark is and where, without how much of it its keyframe shows:
 /// `Mark::description` adds that once keyframes are chosen.
 pub fn describe_mark(mark: &Mark) -> String {
@@ -497,7 +503,10 @@ pub fn describe_mark(mark: &Mark) -> String {
     } else {
         String::new()
     };
+    let apart = |size: f32| mark.strokes.len() > 1 && size > ONE_PLACE;
     let text = match mark.shape {
+        Shape::Underline if apart(y1 - y0) => format!("underlined in region {region}{many}"),
+        Shape::Tap if apart((x1 - x0).max(y1 - y0)) => format!("tapped in region {region}{many}"),
         Shape::Circle => format!("circled region {region}{many}"),
         Shape::Rectangle => format!("boxed region {region}"),
         Shape::Underline => format!(
@@ -1237,6 +1246,41 @@ mod tests {
             "underlined x 0.10–0.80 at y 0.50 (2 strokes) in red"
         );
         assert_eq!(marks[1].color, InkColor::Green);
+    }
+
+    #[test]
+    fn strokes_are_grouped_in_time_order_whatever_order_they_arrive_in() {
+        let line = [[0.1, 0.5], [0.8, 0.5]];
+        let strokes = [stroke(&line, 5_000), stroke(&line, 0), stroke(&line, 200)];
+        let marks = marks_of(&strokes, SIZE);
+        let grouped: Vec<_> = marks
+            .iter()
+            .map(|m| (m.strokes.clone(), m.t0, m.t1))
+            .collect();
+        assert_eq!(grouped, [(vec![1, 2], 0, 300), (vec![0], 5_000, 5_100)]);
+    }
+
+    #[test]
+    fn separated_underlines_and_taps_are_described_by_the_region_they_cover() {
+        let described = |strokes: &[Stroke]| marks_of(strokes, SIZE)[0].description.clone();
+        let lines = [
+            stroke(&[[0.1, 0.2], [0.5, 0.2]], 0),
+            stroke(&[[0.2, 0.6], [0.6, 0.6]], 300),
+        ];
+        assert_eq!(
+            described(&lines),
+            "underlined in region x 0.10–0.60, y 0.20–0.60 (2 strokes) in red"
+        );
+        let taps = [stroke(&[[0.1, 0.2]], 0), stroke(&[[0.7, 0.2]], 300)];
+        assert_eq!(
+            described(&taps),
+            "tapped in region x 0.10–0.70, y 0.20–0.20 (2 strokes) in red"
+        );
+        let twice = [stroke(&[[0.5, 0.2]], 0), stroke(&[[0.505, 0.2]], 300)];
+        assert_eq!(
+            described(&twice),
+            "tapped x 0.50, y 0.20 (2 strokes) in red"
+        );
     }
 
     #[test]

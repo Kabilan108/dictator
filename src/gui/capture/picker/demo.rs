@@ -37,23 +37,36 @@ fn spec() -> AppSpec<Still> {
     }
 }
 
-fn live(kind: &str, file: &str) -> Result<()> {
+fn load(kind: &str, file: &str) -> Result<PickRequest> {
     let kind: TargetKind = serde_json::from_value(kind.into()).context("KIND")?;
-    let request = read_request(kind, &std::fs::read_to_string(file).context("FILE")?)?;
+    read_request(kind, &std::fs::read_to_string(file).context("FILE")?)
+}
+
+fn live(kind: &str, file: &str) -> Result<()> {
+    let request = load(kind, file)?;
     rune::set_app_id("org.dictator.Picker");
     let app = App::new(spec()).windowless();
     let handle = app.handle();
     let picker = Picker::install(&handle);
     let waiting = std::thread::spawn(move || {
-        // One pick per line on stdin, so a second one can be timed warm.
+        // A pick per line on stdin, so a second one can be timed warm. A line
+        // `KIND FILE` picks that instead.
         for line in std::io::stdin().lines() {
             let Ok(line) = line else { break };
             if line == "cancel" {
                 picker.cancel();
                 continue;
             }
+            let other = line.split_once(' ').map(|(kind, file)| load(kind, file));
+            let request = match other {
+                Some(Ok(request)) => request,
+                Some(Err(error)) => {
+                    println!("failed {error:#}");
+                    continue;
+                }
+                None => request.clone(),
+            };
             let picker = picker.clone();
-            let request = request.clone();
             std::thread::spawn(move || {
                 let began = std::time::Instant::now();
                 match picker.pick(request).blocking_recv() {
