@@ -86,13 +86,16 @@ fn answer(library: &Library, movie: &dyn Movie, message: &Value) -> Option<Value
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let arguments = Arguments(
-                params
-                    .get("arguments")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
+            // Anything else would read as no arguments, and so as the latest
+            // capture.
+            let arguments = match params.get("arguments") {
+                None | Some(Value::Null) => Arguments(Map::new()),
+                Some(Value::Object(arguments)) => Arguments(arguments.clone()),
+                Some(_) => {
+                    let message = "arguments must be an object";
+                    return Some(failure(id, INVALID_PARAMS, message));
+                }
+            };
             let called = match name {
                 "list_captures" => list_captures(library, &arguments),
                 "get_capture" => get_capture(library, &arguments),
@@ -620,6 +623,47 @@ mod tests {
             let text = result["content"][0]["text"].as_str().unwrap();
             assert!(text.contains(why), "{text}");
         }
+    }
+
+    #[test]
+    fn arguments_that_are_not_an_object_are_refused() {
+        let (_root, library, _) = fixture::library();
+        let call = |params: Value| {
+            let request =
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+            exchange(&library, &[request]).remove(0)
+        };
+        for arguments in [json!("latest"), json!(["latest"]), json!(7), json!(false)] {
+            let reply = call(json!({"name": "get_capture", "arguments": arguments}));
+            assert_eq!(reply["error"]["code"], INVALID_PARAMS, "{arguments}");
+        }
+        for params in [
+            json!({"name": "get_capture"}),
+            json!({"name": "get_capture", "arguments": null}),
+        ] {
+            assert_eq!(call(params)["result"]["isError"], false);
+        }
+    }
+
+    #[test]
+    fn nothing_outside_the_library_can_be_reached() {
+        let (root, library, dir) = fixture::library();
+        let id = library.latest().unwrap().annotation.id;
+        let outside = root.path().join("outside.capture");
+        std::fs::rename(&dir, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        for id in [id.as_str(), "latest"] {
+            for (name, arguments) in [
+                ("get_capture", json!({"id": id})),
+                ("zoom_capture", json!({"id": id, "at": "0:01"})),
+                ("get_capture_frames", json!({"id": id, "keyframes": [1]})),
+            ] {
+                let result = call(&library, name, arguments);
+                assert_eq!(result["isError"], true, "{name} {id}");
+            }
+        }
+        let list = call(&library, "list_captures", json!({}));
+        assert_eq!(list["content"][0]["text"], "There are no captures yet.");
     }
 
     #[test]

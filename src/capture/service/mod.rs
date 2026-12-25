@@ -102,9 +102,12 @@ impl ServiceHandle {
         let _ = self.engine.send(Msg::Command(command, answer));
     }
 
-    /// The overlay turned the pen on or off, by itself or for the draw key.
-    pub fn set_drawing(&self, on: bool) {
-        let _ = self.engine.send(Msg::Drawing(self.run, on));
+    /// The overlay started or stopped drawing. `active` is whether it has the
+    /// pointer and the keyboard, so that they are not recorded as the app's;
+    /// `pen` is whether the pen is on, which a held draw key does not change.
+    /// Neither comes back through `Overlay::draw`.
+    pub fn set_drawing(&self, active: bool, pen: bool) {
+        let _ = self.engine.send(Msg::Drawing(self.run, active, pen));
     }
 
     /// Every stroke of the recording so far, sent whenever one is finished,
@@ -251,9 +254,10 @@ impl Drop for Service {
     }
 }
 
-/// A process that was just being forked keeps the lock of a service that has
-/// ended until it runs its own program, so a restart may find it taken.
-const LOCK_LIMIT: Duration = Duration::from_secs(1);
+/// A process that was just being forked keeps the lock and the socket of a
+/// service that has ended until it runs its own program, so a restart may find
+/// them taken for a moment.
+const HANDOVER_LIMIT: Duration = Duration::from_secs(1);
 
 /// Held for as long as the service runs, so there is one recorder per
 /// session however many processes try. The kernel releases it after a crash.
@@ -267,7 +271,7 @@ fn only_instance(socket: &Path) -> Result<File> {
         .mode(0o600)
         .open(&path)
         .with_context(|| format!("failed to open {}", path.display()))?;
-    let deadline = Instant::now() + LOCK_LIMIT;
+    let deadline = Instant::now() + HANDOVER_LIMIT;
     loop {
         // SAFETY: `file` is an open descriptor for the length of the call.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {

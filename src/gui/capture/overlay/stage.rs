@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use rune::{
-    Color, Cx, Drag, El, Key, KeyEvent, LineCap, Phase as Touch, PointerEvent, Shape, Tx, canvas,
-    el,
+    Color, Cx, Drag, El, Key, KeyEvent, LineCap, Phase as Touch, PhysicalKeyCode, PointerEvent,
+    Shape, Tx, canvas, el,
 };
 
 use crate::capture::clock::CaptureClock;
@@ -25,6 +25,12 @@ use super::spring::MAX_STEP;
 use super::{Input, Link, Output, Setup};
 
 const NS: f64 = 1e9;
+/// How many polls input that already arrived may take to come through: Rune
+/// hands it out in the frame after an update, between that frame's polls.
+const SETTLE_POLLS: u8 = 3;
+
+/// Who waits for the strokes of a finished recording.
+pub(super) type Reply = std::sync::mpsc::Sender<Vec<Stroke>>;
 
 /// Something the overlay asks of its host surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +70,13 @@ pub(super) struct Step {
     pub(super) wake: Option<Duration>,
 }
 
+/// A recording that is over, once the last input has come through.
+#[derive(Default)]
+struct Finishing {
+    polls: u8,
+    replies: Vec<Reply>,
+}
+
 #[derive(Default)]
 pub struct Stage {
     pub(super) link: Option<Link>,
@@ -77,6 +90,11 @@ pub struct Stage {
     /// A pin was already dropped by clicking during this hold of the key, so
     /// letting go drops no other.
     stamped: bool,
+    /// The overlay's own button is down, so its pointer cannot leave.
+    button_down: bool,
+    /// The overlay got the keyboard since it began to draw.
+    focused: bool,
+    finishing: Option<Finishing>,
     /// The last [`Output::Drawing`] sent.
     told: (bool, bool),
     pub(super) out: Vec<Output>,
@@ -102,9 +120,11 @@ enum KeyCommand {
     Color(InkColor),
 }
 
-/// `base` is what the key types with nothing held. The draw key is a modifier
-/// and may be down, so only undo looks at modifiers.
-fn key_command(event: &KeyEvent, base: Option<char>) -> Option<KeyCommand> {
+/// The draw key is a modifier and may be down, so only undo looks at modifiers.
+/// With AltGr as the draw key, or digits in the shifted row, a key types
+/// something that is neither a letter nor a digit, and `physical` says which
+/// one it is.
+fn key_command(event: &KeyEvent, physical: Option<PhysicalKeyCode>) -> Option<KeyCommand> {
     let typed = match &event.key {
         Key::Escape => return Some(KeyCommand::Stop),
         Key::Command(c) => Some(*c),
@@ -129,7 +149,31 @@ fn key_command(event: &KeyEvent, base: Option<char>) -> Option<KeyCommand> {
             _ => return None,
         })
     };
-    typed.and_then(command).or_else(|| base.and_then(command))
+    let plain = typed.is_some_and(|key| key.is_ascii_alphanumeric());
+    typed.and_then(command).or_else(|| {
+        physical
+            .filter(|_| !plain)
+            .and_then(us_key)
+            .and_then(command)
+    })
+}
+
+/// What a drawing key types on a US layout.
+fn us_key(key: PhysicalKeyCode) -> Option<char> {
+    Some(match key {
+        PhysicalKeyCode::KeyP => 'p',
+        PhysicalKeyCode::KeyA => 'a',
+        PhysicalKeyCode::KeyR => 'r',
+        PhysicalKeyCode::KeyN => 'n',
+        PhysicalKeyCode::KeyC => 'c',
+        PhysicalKeyCode::KeyZ => 'z',
+        PhysicalKeyCode::Digit1 => '1',
+        PhysicalKeyCode::Digit2 => '2',
+        PhysicalKeyCode::Digit3 => '3',
+        PhysicalKeyCode::Digit4 => '4',
+        PhysicalKeyCode::Digit5 => '5',
+        _ => return None,
+    })
 }
 
 impl Stage {
@@ -148,8 +192,15 @@ impl Stage {
             typing: setup.keys == KeyDisplay::All,
             ..Reading::default()
         };
+        if self.finishing.is_some() {
+            self.finish((self.now * NS) as u64);
+        }
         if self.told != (false, false) {
             self.surface.push(Surface::ReleaseKeys);
+            self.out.push(Output::Drawing {
+                active: false,
+                pen: false,
+            });
         }
         *self = Self {
             session: Some(Session {
@@ -158,7 +209,12 @@ impl Stage {
                 keys_shown: setup.keys,
                 can_draw: setup.can_draw,
                 capsule: Capsule::new(&area, &reading),
-                phase: Phase::Recording,
+                // The session may have locked while the recording started.
+                phase: if setup.clock.is_paused() {
+                    Phase::Paused
+                } else {
+                    Phase::Recording
+                },
                 finished: false,
                 progress: None,
                 ending: None,
@@ -267,10 +323,16 @@ impl Stage {
                     message: message.unwrap_or_else(|| "The recording failed".to_owned()),
                 });
             }
-            Phase::Idle | Phase::Selecting => session.capsule.leave(),
+            Phase::Idle | Phase::Selecting => {
+                session.capsule.leave();
+                self.finish(now_ns);
+                return;
+            }
             Phase::Processing => {}
         }
-        self.finish(now_ns);
+        if !session.finished {
+            self.finishing.get_or_insert_default();
+        }
     }
 
     /// Ends drawing for good and gives back every stroke that still counts.
@@ -287,7 +349,38 @@ impl Stage {
             self.clicks.wipe();
             self.keys.wipe();
         }
-        self.board.strokes()
+        let strokes = self.board.strokes();
+        for reply in self.finishing.take().unwrap_or_default().replies {
+            // The caller may have stopped waiting.
+            let _ = reply.send(strokes.clone());
+        }
+        strokes
+    }
+
+    /// Finishes once input that already arrived has been handled: an update
+    /// can overtake the pointer's last moves and the button's release.
+    pub(super) fn finish_settled(&mut self, reply: Reply, now_ns: u64) {
+        self.finishing.get_or_insert_default().replies.push(reply);
+        if self.session.as_ref().is_none_or(|session| session.finished) {
+            self.finish(now_ns);
+        }
+    }
+
+    /// The pointer and the keyboard go together: without the keyboard there is
+    /// no Escape. The compositor takes it for a lock screen, and Rune gives it
+    /// back when the event loop stalls.
+    pub(super) fn focus(&mut self, focused: bool, now_ns: u64) {
+        if !focused && self.focused && self.drawing.active(now_ns) {
+            self.stop_drawing(now_ns);
+        }
+        self.focused = focused;
+    }
+
+    /// Escape, by whichever way Rune reports it.
+    pub(super) fn stop_drawing(&mut self, now_ns: u64) {
+        self.button_down = false;
+        self.drawing.reset();
+        self.sync(now_ns);
     }
 
     /// Drawing and clicks belong to a running recording.
@@ -315,7 +408,7 @@ impl Stage {
             return false;
         };
         let at = session.area.local(at);
-        let running = session.phase == Phase::Recording && !session.finished;
+        let running = session.phase == Phase::Recording && !session.paused() && !session.finished;
         if !running || self.drawing.active(now_ns) || !session.area.contains(at) {
             return false;
         }
@@ -334,6 +427,12 @@ impl Stage {
     // The overlay's own pointer and keyboard, while drawing.
 
     pub(super) fn pointer(&mut self, at: [f32; 2], now_ns: u64) {
+        self.lay(at, now_ns, false);
+    }
+
+    /// Takes the pen to `at`. Only a press may leave a dot: a stroke that
+    /// starts under way has to go somewhere.
+    fn lay(&mut self, at: [f32; 2], now_ns: u64, pressed: bool) {
         let Some(session) = &self.session else {
             return;
         };
@@ -346,14 +445,14 @@ impl Stage {
         if self.board.live().is_some() {
             self.board.drag(at, now);
         } else {
-            let clicked = !self.drawing.held(now_ns);
-            self.board.begin(at, now, clicked);
+            self.board.begin(at, now, pressed);
         }
     }
 
     pub(super) fn press(&mut self, at: [f32; 2], now_ns: u64) {
+        self.button_down = true;
         self.drawing.button(true, now_ns);
-        self.pointer(at, now_ns);
+        self.lay(at, now_ns, true);
         if self.drawing.held(now_ns) && self.board.tool == Tool::Pin {
             self.stamped = false;
             self.lift(now_ns);
@@ -362,9 +461,27 @@ impl Stage {
     }
 
     pub(super) fn release(&mut self, at: [f32; 2], now_ns: u64) {
-        self.pointer(at, now_ns);
+        self.button_down = false;
+        if self.board.live().is_some() {
+            self.pointer(at, now_ns);
+        }
         self.drawing.button(false, now_ns);
         self.sync(now_ns);
+    }
+
+    /// The pointer left the recorded area. Ink from a held key ends there and
+    /// starts afresh where the pointer comes back; a pin was not dropped yet.
+    /// With the button down the pointer stays the overlay's until it is up.
+    pub(super) fn left(&mut self, now_ns: u64) {
+        if self.button_down {
+            return;
+        }
+        self.pen_at = None;
+        if self.board.live().is_some_and(|live| live.tool == Tool::Pin) {
+            self.board.abandon(seconds(now_ns));
+        } else {
+            self.lift(now_ns);
+        }
     }
 
     pub(super) fn hover(&mut self, over: bool) {
@@ -380,10 +497,7 @@ impl Stage {
     }
 
     pub(super) fn pause_pressed(&mut self) {
-        let paused = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.phase == Phase::Paused);
+        let paused = self.session.as_ref().is_some_and(Session::paused);
         self.out.push(if paused {
             Output::Resume
         } else {
@@ -421,29 +535,41 @@ impl Stage {
         self.board.recolor(color);
     }
 
-    pub(super) fn key(&mut self, event: &KeyEvent, base: Option<char>, now_ns: u64) -> bool {
+    pub(super) fn key(
+        &mut self,
+        event: &KeyEvent,
+        physical: Option<PhysicalKeyCode>,
+        now_ns: u64,
+    ) -> bool {
         if !self.drawing.active(now_ns) {
             return false;
         }
         self.now = self.now.max(seconds(now_ns));
-        match key_command(event, base) {
-            Some(KeyCommand::Stop) => {
-                self.drawing.reset();
-                self.sync(now_ns);
-            }
+        match key_command(event, physical) {
+            Some(KeyCommand::Stop) => self.stop_drawing(now_ns),
             Some(KeyCommand::Undo) => {
                 let change = self.board.undo(self.now);
                 self.tell(change);
+                self.spend_button(now_ns);
             }
             Some(KeyCommand::Clear) => {
                 let change = self.board.clear(self.now);
                 self.tell(change);
+                self.spend_button(now_ns);
             }
             Some(KeyCommand::Tool(tool)) => self.set_tool(tool),
             Some(KeyCommand::Color(color)) => self.set_color(color),
             None => {}
         }
         true
+    }
+
+    /// A stroke taken back under a held button is over: the hand's last
+    /// movements before it lets go are not a new one.
+    fn spend_button(&mut self, now_ns: u64) {
+        if self.board.live().is_none() && !self.drawing.held(now_ns) {
+            self.drawing.button(false, now_ns);
+        }
     }
 
     fn tell(&mut self, change: Option<Change>) {
@@ -480,6 +606,8 @@ impl Stage {
         if telling.0 != self.told.0 {
             self.pen_at = None;
             self.stamped = false;
+            self.button_down = false;
+            self.focused = false;
             if telling.0 {
                 self.clicks.release_all(seconds(now_ns));
                 self.surface.push(Surface::TakeKeys);
@@ -496,12 +624,18 @@ impl Stage {
 
     pub(super) fn step(&mut self, now_ns: u64) -> Step {
         let now = seconds(now_ns);
+        if let Some(finishing) = &mut self.finishing {
+            finishing.polls += 1;
+            if finishing.polls >= SETTLE_POLLS {
+                self.finish(now_ns);
+            }
+        }
         let (moving, next) = self.advance(now_ns);
         let due = self.due.is_some_and(|due| now >= due);
         let changed = moving || self.moved || due;
         self.moved = moving;
         self.due = next;
-        let wake = if moving {
+        let wake = if moving || self.finishing.is_some() {
             Some(Duration::ZERO)
         } else {
             next.map(|next| Duration::from_secs_f64((next - now).max(0.0)))
@@ -550,7 +684,7 @@ impl Stage {
         let (step, fraction) = session.progress.clone().unwrap_or_default();
         Reading {
             elapsed_ms: session.clock.elapsed_ms(now_ns),
-            paused: session.phase == Phase::Paused || session.clock.is_paused(),
+            paused: session.paused(),
             drawing: self.drawing.active(now_ns),
             pen: self.drawing.pen_is_on(),
             can_draw: session.can_draw,
@@ -594,6 +728,10 @@ impl Stage {
 }
 
 impl Session {
+    fn paused(&self) -> bool {
+        self.phase == Phase::Paused || self.clock.is_paused()
+    }
+
     fn fit(&self) -> Fit {
         Fit {
             area: self.area.size,
@@ -660,7 +798,16 @@ fn recorded(stage: &Stage, session: &Session, p: Paint, reading: &Reading) -> El
                 match drag.phase {
                     Touch::Down => stage.press(at, now_ns()),
                     Touch::Move => stage.pointer(at, now_ns()),
+                    // Rune takes an Escape during a drag for itself, and this
+                    // is all that is heard of it.
+                    Touch::Up if drag.escaped() => stage.stop_drawing(now_ns()),
                     Touch::Up => stage.release(at, now_ns()),
+                }
+                tx.instant();
+            })
+            .on_hover_change(|stage: &mut Stage, over: bool, tx: &mut Tx| {
+                if !over {
+                    stage.left(now_ns());
                 }
                 tx.instant();
             });
@@ -783,13 +930,12 @@ fn backdrop_view(backdrop: Backdrop, area: &Area) -> El {
 
 pub(super) fn on_key(stage: &mut Stage, event: &KeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
-    let base = tx.key_base();
-    stage.key(event, base, now_ns())
+    stage.key(event, tx.physical_key(), now_ns())
 }
 
 #[cfg(test)]
 mod tests {
-    use rune::{Env, Mods, Runtime};
+    use rune::{Env, Mods, PhysicalInput, Runtime};
 
     use super::super::drawing::DRAW_HOLD_NS;
     use super::super::keys::KeyLabel;
@@ -803,9 +949,15 @@ mod tests {
     const WHOLE: [f64; 4] = [0.0, 0.0, 1280.0, 720.0];
 
     /// A recording of `frame` on a monitor away from the origin at 150 %.
-    fn recording([x, y, width, height]: [f64; 4]) -> Stage {
+    fn recording(frame: [f64; 4]) -> Stage {
         let mut stage = Stage::new(Some(true));
-        stage.open(&Setup {
+        stage.open(&setup(frame));
+        rest(&mut stage, 0, 1_000);
+        stage
+    }
+
+    fn setup([x, y, width, height]: [f64; 4]) -> Setup {
+        Setup {
             target: Target {
                 frame: Rect {
                     x: 2560.0 + x,
@@ -825,9 +977,7 @@ mod tests {
             clock: CaptureClock::new(START),
             keys: KeyDisplay::Shortcuts,
             can_draw: true,
-        });
-        rest(&mut stage, 0, 1_000);
-        stage
+        }
     }
 
     /// Steps from `from` to `to`, milliseconds into the recording.
@@ -1167,11 +1317,6 @@ mod tests {
             mods: typed("", true).mods,
         };
         assert_eq!(key_command(&chord, None), Some(KeyCommand::Undo));
-        // AltGr as the draw key makes letters type something else.
-        assert_eq!(
-            key_command(&typed("þ", false), Some('p')),
-            Some(KeyCommand::Tool(Tool::Pen))
-        );
     }
 
     #[test]
@@ -1288,5 +1433,261 @@ mod tests {
         assert_eq!(stage.surface, [Surface::Hide]);
         assert_eq!(step.wake, None);
         assert!(stage.board.strokes().is_empty());
+    }
+
+    // Findings of the review of 8b934b270.
+
+    /// The stage under Rune, with the host's poll and keys but no surface.
+    fn hosted(stage: Stage) -> Runtime<Stage> {
+        let env = Env::new(true, 1.0);
+        let mut runtime = Runtime::new(stage, view, (1280.0, 720.0), env);
+        runtime.on_key = Some(on_key);
+        runtime.poll = Some(|stage, _, tx| {
+            let step = stage.step(now_ns());
+            if let Some(wake) = step.wake {
+                tx.wake_after(wake);
+            }
+            step.changed
+        });
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn drawing_with_the_pen() -> Runtime<Stage> {
+        let mut stage = recording(REGION);
+        stage.input(Input::Draw(Some(true)), now_ns());
+        hosted(stage)
+    }
+
+    fn drag(runtime: &mut Runtime<Stage>, from: [f32; 2], to: [f32; 2]) {
+        runtime.pointer_move(from[0], from[1]);
+        runtime.frame(0.016);
+        runtime.pointer_down(from[0], from[1]);
+        runtime.frame(0.016);
+        for k in 1..=10 {
+            let u = k as f32 / 10.0;
+            runtime.pointer_move(
+                from[0] + (to[0] - from[0]) * u,
+                from[1] + (to[1] - from[1]) * u,
+            );
+            runtime.frame(0.016);
+        }
+    }
+
+    fn press_escape(runtime: &mut Runtime<Stage>) {
+        let physical = PhysicalInput::Key {
+            key: PhysicalKeyCode::Escape,
+            mods: Mods::NONE,
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::NONE,
+        };
+        let logical = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::NONE,
+        };
+        runtime.physical_key_input(physical, logical, None);
+        runtime.frame(0.016);
+    }
+
+    #[test]
+    fn escape_gives_everything_back_even_in_the_middle_of_a_drag() {
+        for tool in [Tool::Pen, Tool::Arrow, Tool::Rectangle, Tool::Pin] {
+            let mut runtime = drawing_with_the_pen();
+            runtime.state.set_tool(tool);
+            runtime.frame(0.016);
+            drag(&mut runtime, [300.0, 200.0], [600.0, 300.0]);
+            assert!(runtime.state.board.live().is_some(), "{tool:?}");
+            press_escape(&mut runtime);
+            assert!(!runtime.state.drawing.active(now_ns()), "{tool:?}");
+            assert_eq!(runtime.state.surface.last(), Some(&Surface::ReleaseKeys));
+            assert!(!takes(runtime.hit_regions(), MIDDLE), "{tool:?}");
+            runtime.pointer_up(600.0, 300.0);
+            runtime.frame(0.016);
+            assert!(!runtime.state.drawing.active(now_ns()), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn losing_the_keyboard_gives_up_the_pointer_too() {
+        let mut stage = recording(REGION);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        stage.focus(false, START + 1_005 * MS);
+        assert!(stage.drawing.active(START + 1_005 * MS), "not focused yet");
+        stage.focus(true, START + 1_010 * MS);
+        stage.focus(false, START + 1_500 * MS);
+        assert!(!stage.drawing.active(START + 1_500 * MS));
+        assert_eq!(stage.surface.last(), Some(&Surface::ReleaseKeys));
+    }
+
+    #[test]
+    fn a_recording_that_replaces_a_drawing_one_reports_drawing_off() {
+        let mut stage = recording(REGION);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        stage.open(&setup(REGION));
+        let off = Output::Drawing {
+            active: false,
+            pen: false,
+        };
+        assert_eq!(stage.out.last(), Some(&off));
+    }
+
+    #[test]
+    fn undo_or_clear_with_the_button_down_leaves_nothing_behind() {
+        for (text, ctrl) in [("z", true), ("c", false)] {
+            let mut stage = recording(REGION);
+            stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+            stage.press([100.0, 100.0], START + 1_100 * MS);
+            glide(&mut stage, [100.0, 100.0], [300.0, 100.0], 1_100);
+            stage.key(&typed(text, ctrl), None, START + 1_320 * MS);
+            // The hand is not perfectly still before it lets go.
+            stage.pointer([301.0, 100.0], START + 1_330 * MS);
+            stage.release([301.0, 101.0], START + 1_340 * MS);
+            assert!(stage.finish(START + 1_400 * MS).is_empty(), "{text}");
+            assert!(strokes(&mut stage).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_new_colour_just_before_letting_go_leaves_no_dot() {
+        let mut stage = recording(REGION);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        stage.press([100.0, 100.0], START + 1_100 * MS);
+        glide(&mut stage, [100.0, 100.0], [300.0, 100.0], 1_100);
+        stage.key(&typed("2", false), None, START + 1_320 * MS);
+        stage.release([300.0, 100.0], START + 1_330 * MS);
+        assert_eq!(strokes(&mut stage).len(), 1);
+    }
+
+    #[test]
+    fn held_ink_stops_at_the_edge_and_starts_again_where_it_comes_back() {
+        let mut stage = recording(REGION);
+        stage.input(
+            Input::DrawKey {
+                pressed: true,
+                at_ns: now_ns() - 2 * DRAW_HOLD_NS,
+            },
+            now_ns(),
+        );
+        let mut runtime = hosted(stage);
+        runtime.frame(0.016);
+        // Along the left side, out, round, and back in on the right.
+        for y in [150.0, 180.0, 210.0, 240.0] {
+            runtime.pointer_move(230.0, y);
+            runtime.frame(0.016);
+        }
+        runtime.pointer_move(150.0, 240.0);
+        runtime.frame(0.016);
+        runtime.pointer_move(1_100.0, 300.0);
+        runtime.frame(0.016);
+        for y in [300.0, 330.0, 360.0, 390.0] {
+            runtime.pointer_move(960.0, y);
+            runtime.frame(0.016);
+        }
+        let strokes = runtime.state.finish(now_ns());
+        assert_eq!(strokes.len(), 2);
+        for stroke in strokes {
+            let xs = stroke.points.iter().map(|p| p.x);
+            let width = xs.clone().fold(0.0, f32::max) - xs.fold(1.0, f32::min);
+            assert!(width < 0.1, "a false line {width} wide");
+        }
+    }
+
+    #[test]
+    fn a_waiting_pin_is_not_dropped_at_the_edge() {
+        let mut stage = recording(REGION);
+        stage.set_tool(Tool::Pin);
+        key(&mut stage, true, 1_000);
+        rest(&mut stage, 1_000, 1_300);
+        glide(&mut stage, [400.0, 200.0], [799.0, 200.0], 1_300);
+        stage.left(START + 1_520 * MS);
+        key(&mut stage, false, 1_600);
+        assert!(strokes(&mut stage).is_empty());
+    }
+
+    #[test]
+    fn finishing_waits_for_input_that_has_already_arrived() {
+        let mut runtime = drawing_with_the_pen();
+        drag(&mut runtime, [300.0, 200.0], [500.0, 200.0]);
+        runtime.pointer_move(700.0, 200.0);
+        runtime.pointer_up(700.0, 200.0);
+        runtime.pointer_down(300.0, 300.0);
+        runtime.pointer_move(400.0, 320.0);
+        runtime.pointer_move(500.0, 300.0);
+        runtime.pointer_up(500.0, 300.0);
+        let (reply, strokes) = std::sync::mpsc::channel();
+        runtime.state.finish_settled(reply, now_ns());
+        for _ in 0..6 {
+            runtime.frame(0.016);
+        }
+        let strokes = strokes.try_recv().unwrap();
+        assert_eq!(strokes.len(), 2);
+        let last = strokes[0].points[strokes[0].points.len() - 1];
+        assert!((last.x - 0.625).abs() < 1e-3, "cut short at {}", last.x);
+        assert!(!runtime.state.drawing.active(now_ns()));
+    }
+
+    /// The service publishes the new state before it asks for the strokes.
+    #[test]
+    fn the_processing_state_does_not_cut_the_last_stroke_either() {
+        let mut runtime = drawing_with_the_pen();
+        drag(&mut runtime, [300.0, 200.0], [500.0, 200.0]);
+        runtime.pointer_move(700.0, 200.0);
+        runtime.pointer_up(700.0, 200.0);
+        let processing = State {
+            phase: Phase::Processing,
+            ..State::default()
+        };
+        runtime
+            .state
+            .input(Input::State(Box::new(processing)), now_ns());
+        for _ in 0..6 {
+            runtime.frame(0.016);
+        }
+        let strokes = runtime.state.finish(now_ns());
+        let last = strokes[0].points[strokes[0].points.len() - 1];
+        assert!((last.x - 0.625).abs() < 1e-3, "cut short at {}", last.x);
+    }
+
+    #[test]
+    fn letters_and_digits_work_where_the_layout_types_something_else() {
+        let alt_gr =
+            |typed_as: &str, key: PhysicalKeyCode| key_command(&typed(typed_as, false), Some(key));
+        assert_eq!(
+            alt_gr("ö", PhysicalKeyCode::KeyP),
+            Some(KeyCommand::Tool(Tool::Pen))
+        );
+        assert_eq!(
+            alt_gr("²", PhysicalKeyCode::Digit2),
+            Some(KeyCommand::Color(InkColor::Yellow))
+        );
+        // On Dvorak the key where P sits types L, and means L.
+        assert_eq!(alt_gr("l", PhysicalKeyCode::KeyP), None);
+        assert_eq!(alt_gr("ß", PhysicalKeyCode::KeyS), None);
+    }
+
+    #[test]
+    fn an_overlay_shown_during_a_pause_opens_paused() {
+        let mut setup = setup(REGION);
+        setup.clock.pause(START + 500 * MS);
+        let mut stage = Stage::new(Some(true));
+        stage.open(&setup);
+        rest(&mut stage, 1_000, 2_000);
+        let reading = stage.reading(START + 2_000 * MS);
+        assert!(reading.paused);
+        assert_eq!(reading.elapsed_ms, 500);
+        stage.input(Input::Draw(Some(true)), START + 2_000 * MS);
+        assert!(!stage.drawing.active(START + 2_000 * MS));
+        assert!(!button(&mut stage, true, (3000.0, 400.0), 2_000));
+        stage.pause_pressed();
+        assert_eq!(stage.out, [Output::Resume]);
+
+        let at_ns = START + 3_000 * MS;
+        stage.input(Input::Resume { at_ns }, at_ns);
+        state(&mut stage, Phase::Recording, 3_001);
+        stage.input(Input::Draw(Some(true)), at_ns);
+        assert!(stage.drawing.active(at_ns));
+        assert!(!stage.reading(at_ns).paused);
     }
 }

@@ -16,7 +16,7 @@ use super::ServiceHandle;
 use super::naming::AudioTrack;
 use crate::capture::clock::CaptureClock;
 use crate::capture::input::LiveFeed;
-use crate::capture::model::{CursorSample, Event, Session, Stroke, Target, WindowSnapshot};
+use crate::capture::model::{CursorSample, Event, Rect, Session, Stroke, Target, WindowSnapshot};
 use crate::capture::protocol::{ExportFormat, KeyDisplay, Preset, Progress, State, TargetKind};
 use crate::utils::Config;
 
@@ -39,6 +39,14 @@ pub struct PickRequest {
     pub output: Option<String>,
 }
 
+/// What was chosen, and the whole output it is on in niri's global logical
+/// coordinates.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Picked {
+    pub target: Target,
+    pub output: Rect,
+}
+
 pub trait Picker: Send + Sync {
     /// Blocks until something is chosen. `Ok(None)` when the user backs out
     /// or `cancel` fires. A monitor needs no picking: answer with the output.
@@ -46,7 +54,7 @@ pub trait Picker: Send + Sync {
         &self,
         request: &PickRequest,
         cancel: &CancellationToken,
-    ) -> Result<Option<Target>, String>;
+    ) -> Result<Option<Picked>, String>;
 }
 
 /// One recording, fixed before its first frame.
@@ -57,6 +65,8 @@ pub struct RecordingSpec {
     pub preset: Preset,
     pub title: String,
     pub target: Target,
+    /// The whole output the target is on, in global logical coordinates.
+    pub output: Rect,
     /// Where the finished movie must be. Write there from the start, in a
     /// form [`Recorder::recover`] can repair.
     pub movie: PathBuf,
@@ -153,6 +163,8 @@ pub struct OverlaySetup {
     pub clock: CaptureClock,
     pub preset: Preset,
     pub target: Target,
+    /// The whole output the target is on, in global logical coordinates.
+    pub output: Rect,
     pub keys: KeyDisplay,
     /// Whether the pen is offered.
     pub can_draw: bool,
@@ -169,7 +181,12 @@ pub trait Overlay: Send + Sync {
     fn show(&self, setup: OverlaySetup, service: ServiceHandle) -> Result<(), String>;
     /// The same state every client gets, for the capsule.
     fn state(&self, state: &State);
+    /// Turns the pen on or off because a client asked, or because a pause
+    /// puts it down. Never repeats what the overlay reported itself: `true`
+    /// after a held draw key was let go would leave the pen on.
     fn draw(&self, on: bool);
+    /// This and `resume` come before the state that follows from them. A
+    /// recording that begins in a locked session is paused before `show`.
     fn pause(&self, at_ns: u64);
     fn resume(&self, at_ns: u64);
     /// Closes the overlay and returns every stroke; `None` if it is gone.
@@ -200,7 +217,7 @@ pub trait Pipeline: Send + Sync {
     fn run(
         &self,
         input: PipelineInput,
-        progress: &dyn Fn(Progress),
+        progress: &(dyn Fn(Progress) + Sync),
         cancel: &CancellationToken,
     ) -> Result<PipelineOutput, String>;
 }

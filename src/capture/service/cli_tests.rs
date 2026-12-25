@@ -15,14 +15,6 @@ fn parse(line: &str) -> Commands {
 #[test]
 fn the_command_line_is_consistent() {
     Cli::command().debug_assert();
-    let names: Vec<String> = Cli::command()
-        .get_subcommands()
-        .map(|command| command.get_name().to_string())
-        .collect();
-    for reader in READER_COMMANDS {
-        assert!(!names.iter().any(|name| name == reader), "{reader}");
-        assert!(READER_HELP.contains(reader));
-    }
 }
 
 #[test]
@@ -53,18 +45,26 @@ fn a_start_passes_on_only_what_was_said() {
 }
 
 #[test]
-fn reader_commands_go_to_the_reader_untouched() {
-    let mut given = Vec::new();
-    let arguments = ["dictator-capture", "zoom", "--at", "3.5", "--help"].map(OsString::from);
-    run(
-        arguments.to_vec(),
-        || panic!("the service was started"),
-        |arguments| {
-            given = arguments.to_vec();
-            ExitCode::SUCCESS
-        },
-    );
-    assert_eq!(given, arguments[1..]);
+fn reading_captures_needs_no_service() {
+    for line in [
+        "dictator-capture list",
+        "dictator-capture show",
+        "dictator-capture inspect --marks --json",
+        "dictator-capture zoom --at 3.5",
+        "dictator-capture skill",
+        "dictator-capture mcp",
+    ] {
+        let mut read = false;
+        run(
+            line.split_whitespace().map(OsString::from).collect(),
+            || panic!("the service was started"),
+            |_| {
+                read = true;
+                Ok(())
+            },
+        );
+        assert!(read, "{line}");
+    }
 }
 
 struct Rig {

@@ -42,6 +42,7 @@ jobs:
           nix build .#gui --out-link result-gui -L
           test "$(result-cli/bin/dictator version)" = "$(python3 scripts/version.py)"
           test -x result-gui/bin/dictator-gui
+          test -x result-gui/bin/dictator-capture
 
   cli-archive:
     needs: [plan, nix-build]

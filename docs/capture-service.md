@@ -138,14 +138,16 @@ The Rune app must:
 1. Call `inbox.set_waker(waker)` from `AppSpec::setup`.
 2. In `poll`, handle `inbox.next()` until it returns `None`.
 3. Answer every request that has a `reply`: `Pick` when the user chose or backed
-   out, `Show` when the overlay is up (within 5 seconds), `Finish` at once with
+   out (with the target and the whole output's global rectangle), `Show` when the overlay is up (within 5 seconds), `Finish` at once with
    every stroke (within 2 seconds). Dropping a reply counts as a failure.
 4. Close the picker on `StopPicking` and leave the main loop on `Quit`.
 5. Between `Show` and `Finish`, use the `ServiceHandle` it was given:
-   `send(command)` for the capsule's buttons, `set_drawing(on)` when the pen
-   changes, and `strokes(all)` whenever a stroke is finished, undone or cleared.
-   `Draw` repeats a change the app reported itself; applying it twice must be
-   harmless.
+   `send(command)` for the capsule's buttons, `set_drawing(active, pen)` when
+   the overlay starts or stops drawing, and `strokes(all)` whenever a stroke is
+   finished, undone or cleared. `Draw` is a client's wish or a pause putting the
+   pen down, never an echo of `set_drawing`.
 6. Read `setup.feed` for the pointer, buttons, shown keys and the draw key, and
-   give it the waker. The overlay decides when a held draw key means drawing and
-   says so with `set_drawing`; the service passes that on to the collector.
+   give it the waker. The overlay decides when a held draw key means drawing.
+7. Expect `Pause` and `Resume` before the `State` that follows from them, and
+   `Pause` before `Show` when the session locked during the start. The clock in
+   `setup` is then already paused.

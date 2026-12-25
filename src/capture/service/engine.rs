@@ -21,12 +21,12 @@ use super::machine::{
 };
 use super::naming;
 use super::ports::{
-    Collected, Collecting, InputSetup, Movie, OverlaySetup, Parts, PipelineInput, PipelineOutput,
-    Recording, RecordingSpec,
+    Collected, Collecting, InputSetup, Movie, OverlaySetup, Parts, Picked, PipelineInput,
+    PipelineOutput, Recording, RecordingSpec,
 };
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::config::{Sources, Stamp};
-use crate::capture::model::{Session, Stroke, Target};
+use crate::capture::model::{Session, Stroke};
 use crate::capture::protocol::{
     CaptureResult, Command, ExportFormat, JobKind, Phase, Preset, Progress, State,
 };
@@ -48,9 +48,11 @@ type Stopped = (Collected, Result<(Movie, PathBuf, u64), String>);
 
 pub(super) enum Msg {
     Command(Command, Answer),
-    Drawing(Run, bool),
+    /// Whether the overlay has the pointer and keyboard, and whether the pen
+    /// is on.
+    Drawing(Run, bool, bool),
     Strokes(Run, Vec<Stroke>),
-    Picked(Run, Result<Option<Target>, String>),
+    Picked(Run, Result<Option<Picked>, String>),
     Started(Run, Result<Box<dyn Recording>, String>),
     Died(Run, String),
     Locked(bool),
@@ -243,7 +245,13 @@ impl Engine {
                 answer(result);
                 return;
             }
-            Msg::Drawing(run, on) if run == self.machine.run() => self.machine.set_drawing(on),
+            Msg::Drawing(run, active, pen) if run == self.machine.run() => {
+                if let Some(input) = self.active.as_ref().and_then(|now| now.input.as_ref()) {
+                    input.set_drawing(active);
+                }
+                self.machine.set_drawing(pen);
+                Vec::new()
+            }
             Msg::Strokes(run, strokes) if run == self.machine.run() => {
                 if let Some(active) = &mut self.active {
                     active.strokes = strokes;
@@ -370,7 +378,7 @@ impl Engine {
                     self.cancelled.push((run, entry));
                 }
             }
-            Effect::Record(target) => return Ok(self.record(run, target)),
+            Effect::Record(picked) => return Ok(self.record(run, picked)),
             Effect::ShowRecording { start_ns } => return Ok(self.show(run, start_ns)),
             Effect::Pause { at_ns } => {
                 if let Some(active) = &mut self.active {
@@ -392,14 +400,9 @@ impl Engine {
                     input.resume();
                 }
             }
-            Effect::Draw(on) => {
-                if let Some(active) = &self.active
-                    && let Some(input) = &active.input
-                {
-                    input.set_drawing(on);
-                }
-                self.parts.overlay.draw(on);
-            }
+            // The overlay reports what it makes of this, and only then does
+            // the collector hear of it.
+            Effect::Draw(on) => self.parts.overlay.draw(on),
             Effect::Finish {
                 after,
                 at_ns,
@@ -473,13 +476,13 @@ impl Engine {
         }
     }
 
-    fn record(&mut self, run: Run, target: Target) -> Vec<Effect> {
+    fn record(&mut self, run: Run, picked: Picked) -> Vec<Effect> {
         let loaded = self.sources.load();
         for problem in loaded.problems {
             self.machine.warn(problem);
         }
         let prepared = self.prepare(
-            target,
+            picked,
             loaded.settings.directory_path(),
             loaded.settings.fps,
         );
@@ -508,7 +511,7 @@ impl Engine {
 
     fn prepare(
         &mut self,
-        target: Target,
+        picked: Picked,
         directory: PathBuf,
         fps: u32,
     ) -> Result<RecordingSpec, String> {
@@ -533,7 +536,8 @@ impl Engine {
             created_at_ms: info.created_at_ms,
             preset: info.preset,
             title: naming::title_of(&movie),
-            target,
+            target: picked.target,
+            output: picked.output,
             movie,
             microphone: info.microphone,
             desktop_audio: info.desktop_audio,
@@ -628,6 +632,7 @@ impl Engine {
                 clock,
                 preset: spec.preset,
                 target: spec.target,
+                output: spec.output,
                 keys: spec.keys,
                 can_draw: self.machine.can_draw(),
                 feed: input.as_ref().map(|input| input.feed()).unwrap_or_default(),

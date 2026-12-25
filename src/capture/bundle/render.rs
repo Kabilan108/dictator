@@ -226,21 +226,41 @@ fn plan_sheet(sizes: &[(u32, u32)]) -> SheetPlan {
     }
 }
 
-/// Every keyframe in time order, each with its number. `None` without frames.
-pub fn contact_sheet(frames: &[(Frame, Badges)]) -> Option<Frame> {
-    if frames.is_empty() {
-        return None;
+/// Every keyframe in time order, each with its number. Tiles are drawn as they
+/// come, so none has to be kept.
+pub struct Sheet {
+    canvas: Canvas,
+    cells: Vec<[u32; 4]>,
+}
+
+impl Sheet {
+    /// A sheet for frames of these sizes.
+    pub fn new(sizes: &[(u32, u32)]) -> Self {
+        let plan = plan_sheet(sizes);
+        Self {
+            canvas: Canvas::solid(plan.width, plan.height, SHEET_BACKGROUND),
+            cells: plan.cells,
+        }
     }
-    let sizes: Vec<(u32, u32)> = frames.iter().map(|(f, _)| (f.width, f.height)).collect();
-    let plan = plan_sheet(&sizes);
-    let mut sheet = Canvas::solid(plan.width, plan.height, SHEET_BACKGROUND);
-    for ((frame, badges), [x, y, w, h]) in frames.iter().zip(plan.cells) {
-        sheet.paste(&resized(frame, w, h), x, y);
+
+    /// The size of the `index`th frame's tile.
+    pub fn cell(&self, index: usize) -> (u32, u32) {
+        let [_, _, width, height] = self.cells[index];
+        (width, height)
+    }
+
+    /// Draws the `index`th frame, already scaled to its cell.
+    pub fn add(&mut self, index: usize, tile: &Frame, badges: &Badges) {
+        let [x, y, w, h] = self.cells[index];
+        self.canvas.paste(tile, x, y);
         let rect = [x as f32, y as f32, w as f32, h as f32];
-        stamp_marks(&mut sheet, rect, badges, 1.0);
-        stamp_index(&mut sheet, rect, badges, SHEET_BADGE_SCALE);
+        stamp_marks(&mut self.canvas, rect, badges, 1.0);
+        stamp_index(&mut self.canvas, rect, badges, SHEET_BADGE_SCALE);
     }
-    Some(sheet.into_frame(0))
+
+    pub fn finish(self) -> Frame {
+        self.canvas.into_frame(0)
+    }
 }
 
 /// The size to decode frames at for a zoom sheet of `count` frames shaped

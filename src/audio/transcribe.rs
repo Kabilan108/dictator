@@ -34,8 +34,15 @@ pub struct TranscriptionResponse {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimedTranscription {
     pub text: String,
+    /// OpenAI lists every word here; Siren puts them in their segments.
     pub words: Vec<TimedSpan>,
-    pub segments: Vec<TimedSpan>,
+    pub segments: Vec<TimedSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedSegment {
+    pub span: TimedSpan,
+    pub words: Vec<TimedSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,7 +52,6 @@ pub struct TimedSpan {
     pub text: String,
 }
 
-/// OpenAI lists words beside the segments; Siren nests them inside.
 #[derive(Deserialize)]
 struct VerboseReply {
     text: String,
@@ -73,32 +79,93 @@ struct VerboseSegment {
 
 impl From<VerboseReply> for TimedTranscription {
     fn from(reply: VerboseReply) -> Self {
-        let mut words = reply.words.unwrap_or_default();
-        let mut segments = Vec::new();
-        let nested = words.is_empty();
-        for segment in reply.segments.unwrap_or_default() {
-            if nested {
-                words.extend(segment.words.unwrap_or_default());
-            }
-            segments.push(TimedSpan {
-                start: segment.start,
-                end: segment.end,
-                text: segment.text,
-            });
-        }
-        Self {
-            text: reply.text,
-            words: words
+        let spans = |words: Option<Vec<VerboseWord>>| -> Vec<TimedSpan> {
+            words
+                .unwrap_or_default()
                 .into_iter()
                 .map(|word| TimedSpan {
                     start: word.start,
                     end: word.end,
                     text: word.word,
                 })
+                .collect()
+        };
+        Self {
+            text: reply.text,
+            words: spans(reply.words),
+            segments: reply
+                .segments
+                .unwrap_or_default()
+                .into_iter()
+                .map(|segment| TimedSegment {
+                    span: TimedSpan {
+                        start: segment.start,
+                        end: segment.end,
+                        text: segment.text,
+                    },
+                    words: spans(segment.words),
+                })
                 .collect(),
-            segments,
         }
     }
+}
+
+/// Why no reply came back.
+enum SendError {
+    /// Nothing was sent: the provider cannot be used, or it was cancelled.
+    Unsent(anyhow::Error),
+    Request {
+        error: reqwest::Error,
+        attempts: u32,
+    },
+    Reply(anyhow::Error),
+}
+
+impl SendError {
+    fn for_dictation(self) -> anyhow::Error {
+        match self {
+            Self::Unsent(error) | Self::Reply(error) => error,
+            Self::Request { error, attempts } => {
+                error!(err = %error, attempts, "transcription request failed");
+                if attempts > 1 {
+                    anyhow!("request failed after {attempts} attempts: {error}")
+                } else {
+                    anyhow!("request failed: {error}")
+                }
+            }
+        }
+    }
+
+    fn for_capture(self) -> anyhow::Error {
+        match self {
+            Self::Unsent(error) => error,
+            Self::Request { error, .. } if error.is_timeout() => {
+                anyhow!("the provider did not answer in time")
+            }
+            Self::Request { error, .. } if error.is_connect() => {
+                anyhow!("the provider could not be reached")
+            }
+            Self::Request { .. } => anyhow!("the request to the provider failed"),
+            Self::Reply(_) => anyhow!(UNREADABLE_REPLY),
+        }
+    }
+}
+
+const UNREADABLE_REPLY: &str = "the provider's answer could not be read";
+
+/// What a status means, without the reply: a provider may quote the key in
+/// it, and a capture's text goes into files and to other programs.
+fn capture_refusal(status: reqwest::StatusCode) -> anyhow::Error {
+    let status = status.as_u16();
+    let meaning = match status {
+        401 | 403 => "the provider refused the API key",
+        404 | 405 => "the provider has no transcription service at its configured address",
+        413 => "the provider says the audio is too large",
+        429 => "the provider's rate limit or quota is used up",
+        500..=599 => "the provider had an error",
+        _ => "the provider refused the request",
+    };
+    anyhow!("{meaning} (status {status})")
 }
 
 /// How long one live preview may take, start to finish. A preview that
@@ -210,9 +277,16 @@ impl WhisperClient {
         cancel: &CancellationToken,
         req: &TranscriptionRequest,
     ) -> Result<TranscriptionResponse> {
-        let (status, body) = self.send_transcription(cancel, req, false).await?;
+        let (status, body) = self
+            .send_transcription(cancel, req, false)
+            .await
+            .map_err(SendError::for_dictation)?;
         if !status.is_success() {
-            bail!("{}", refusal(status, &body));
+            bail!(
+                "API request failed with status {}: {}",
+                status.as_u16(),
+                String::from_utf8_lossy(&body)
+            );
         }
         let parsed: TranscriptionResponse = serde_json::from_slice(&body)
             .map_err(|err| anyhow!("failed to decode response: {err}"))?;
@@ -224,28 +298,41 @@ impl WhisperClient {
         Ok(parsed)
     }
 
-    /// Asks for word times as well as text. A provider that cannot give them
-    /// is asked again for the text alone, which then comes back without times.
+    /// Asks for word times as well as text, for a capture. A provider that
+    /// cannot give them is asked again for the text alone, which then comes
+    /// back without times. Errors never repeat what the provider said.
     pub async fn transcribe_timed(
         &self,
         cancel: &CancellationToken,
         req: &TranscriptionRequest,
     ) -> Result<TimedTranscription> {
-        let (status, body) = self.send_transcription(cancel, req, true).await?;
+        let (status, body) = self
+            .send_transcription(cancel, req, true)
+            .await
+            .map_err(SendError::for_capture)?;
         if status.is_success() {
-            let parsed: VerboseReply = serde_json::from_slice(&body)
-                .map_err(|err| anyhow!("failed to decode response: {err}"))?;
-            return Ok(parsed.into());
+            return serde_json::from_slice::<VerboseReply>(&body)
+                .map(TimedTranscription::from)
+                .map_err(|_| anyhow!(UNREADABLE_REPLY));
         }
         if !matches!(status.as_u16(), 400 | 415 | 422 | 500 | 501) {
-            bail!("{}", refusal(status, &body));
+            return Err(capture_refusal(status));
         }
         warn!(
             status = status.as_u16(),
             "provider refused word timestamps, asking for plain text"
         );
+        let (status, body) = self
+            .send_transcription(cancel, req, false)
+            .await
+            .map_err(SendError::for_capture)?;
+        if !status.is_success() {
+            return Err(capture_refusal(status));
+        }
+        let reply: TranscriptionResponse =
+            serde_json::from_slice(&body).map_err(|_| anyhow!(UNREADABLE_REPLY))?;
         Ok(TimedTranscription {
-            text: self.transcribe(cancel, req).await?.text,
+            text: reply.text,
             ..TimedTranscription::default()
         })
     }
@@ -255,20 +342,23 @@ impl WhisperClient {
         cancel: &CancellationToken,
         req: &TranscriptionRequest,
         word_times: bool,
-    ) -> Result<(reqwest::StatusCode, Vec<u8>)> {
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), SendError> {
+        let cancelled = || SendError::Unsent(anyhow!("transcription cancelled"));
         if cancel.is_cancelled() {
-            bail!("transcription cancelled");
+            return Err(cancelled());
         }
         debug!(filename = %req.filename, "starting transcription request");
 
-        let (provider_name, provider, model, vocabulary) =
-            self.resolve_target(&req.provider, &req.model)?;
+        let (provider_name, provider, model, vocabulary) = self
+            .resolve_target(&req.provider, &req.model)
+            .map_err(SendError::Unsent)?;
         let url = normalize_endpoint(&provider.endpoint);
 
         let mut attempts = 0;
         let resp = loop {
             attempts += 1;
-            let mut form = build_form(req, model, vocabulary.as_deref())?;
+            let mut form =
+                build_form(req, model, vocabulary.as_deref()).map_err(SendError::Unsent)?;
             if word_times {
                 form = form
                     .text("response_format", "verbose_json")
@@ -285,26 +375,24 @@ impl WhisperClient {
 
             let result = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => bail!("transcription cancelled"),
+                _ = cancel.cancelled() => return Err(cancelled()),
                 result = send => result,
             };
 
             match result {
                 Ok(resp) => break resp,
                 Err(err) if attempts == 1 && never_reached_server(&err) => {
-                    warn!(attempt = attempts, err = %err, "could not connect, retrying");
+                    warn!(
+                        attempt = attempts,
+                        err = %describe_request_error(&err),
+                        "could not connect, retrying"
+                    );
                     tokio::select! {
-                        _ = cancel.cancelled() => bail!("transcription cancelled"),
+                        _ = cancel.cancelled() => return Err(cancelled()),
                         _ = tokio::time::sleep(RETRY_DELAY) => {}
                     }
                 }
-                Err(err) => {
-                    error!(err = %err, attempts, "transcription request failed");
-                    if attempts > 1 {
-                        bail!("request failed after {attempts} attempts: {err}");
-                    }
-                    bail!("request failed: {err}");
-                }
+                Err(error) => return Err(SendError::Request { error, attempts }),
             }
         };
 
@@ -314,7 +402,9 @@ impl WhisperClient {
         } else {
             MAX_ERROR_BYTES
         };
-        let body = read_response(cancel, resp, limit).await?;
+        let body = read_response(cancel, resp, limit)
+            .await
+            .map_err(SendError::Reply)?;
         Ok((status, body))
     }
 
@@ -441,14 +531,6 @@ impl WhisperClient {
         debug!(provider = provider_name, status, outcome = ?check.outcome, "provider check");
         check
     }
-}
-
-fn refusal(status: reqwest::StatusCode, body: &[u8]) -> String {
-    format!(
-        "API request failed with status {}: {}",
-        status.as_u16(),
-        String::from_utf8_lossy(body)
-    )
 }
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);

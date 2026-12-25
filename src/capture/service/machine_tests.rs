@@ -1,7 +1,7 @@
 use Action::*;
 
 use super::*;
-use crate::capture::model::{Rect, TargetMode};
+use crate::capture::model::{Rect, Target, TargetMode};
 use crate::capture::protocol::TargetKind;
 
 const MS: u64 = 1_000_000;
@@ -15,17 +15,21 @@ fn at(ms: u64) -> Now {
     }
 }
 
-fn target() -> Target {
-    Target {
-        mode: TargetMode::Region,
-        output: "DP-1".into(),
-        frame: Rect {
-            width: 1280.0,
-            height: 720.0,
-            ..Rect::default()
+fn target() -> Picked {
+    let frame = Rect {
+        width: 1280.0,
+        height: 720.0,
+        ..Rect::default()
+    };
+    Picked {
+        target: Target {
+            mode: TargetMode::Region,
+            output: "DP-1".into(),
+            frame,
+            scale: 1.0,
+            ..Target::default()
         },
-        scale: 1.0,
-        ..Target::default()
+        output: frame,
     }
 }
 
@@ -374,7 +378,7 @@ fn no_order_of_events_makes_actions_lie() {
                 10 if random(4) == 0 => drop(machine.died(run, "unplugged".into(), now * MS)),
                 10 => drop(machine.set_locked(!ok, now * MS)),
                 _ if random(3) == 0 => drop(machine.set_asleep(!ok, now * MS)),
-                _ => drop(machine.set_drawing(ok)),
+                _ => machine.set_drawing(ok),
             }
             let state = machine.state(now * MS);
             seen.insert(format!("{:?}", state.phase));
@@ -450,17 +454,38 @@ fn a_stop_while_paused_counts_no_paused_time() {
 }
 
 #[test]
+fn only_a_client_turns_the_pen_on_in_the_overlay() {
+    let mut machine = recording(Preset::Annotate);
+    let draw = |on| Command::Draw { on };
+    assert_eq!(
+        machine.command(draw(None), at(1500)).unwrap(),
+        [Effect::Draw(true)]
+    );
+    assert!(machine.state(0).drawing);
+    machine.set_drawing(false);
+    assert!(!machine.state(0).drawing, "the overlay put it down");
+    assert_eq!(
+        machine.command(draw(None), at(1600)).unwrap(),
+        [Effect::Draw(true)]
+    );
+    // Said again although it is known, in case the two just crossed.
+    assert_eq!(
+        machine.command(draw(Some(true)), at(1700)).unwrap(),
+        [Effect::Draw(true)]
+    );
+}
+
+#[test]
 fn pausing_puts_the_pen_down() {
     let mut machine = recording(Preset::Annotate);
-    assert_eq!(machine.set_drawing(true), [Effect::Draw(true)]);
-    assert_eq!(machine.set_drawing(true), [], "an echo changes nothing");
+    machine.set_drawing(true);
     let effects = machine.command(Command::TogglePause, at(2000)).unwrap();
     assert_eq!(
         effects,
         [Effect::Pause { at_ns: 2000 * MS }, Effect::Draw(false)]
     );
-    assert_eq!(machine.set_drawing(true), [], "no drawing in a pause");
-    assert!(!machine.state(0).drawing);
+    machine.set_drawing(true);
+    assert!(!machine.state(0).drawing, "no drawing in a pause");
 }
 
 #[test]
