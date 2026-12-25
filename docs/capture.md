@@ -1,0 +1,153 @@
+# Screen capture and annotation
+
+`dictator-capture` records the screen, narration, ink, clicks and keys, and
+turns an annotated recording into a bundle a coding agent can read. It replaces
+omarecord, `stillsuit-recorder` and `gpu-screen-recorder`.
+
+The analysis and bundle code is ported from Scrawl (Hex's `crates/capture` and
+`crates/router`, MIT, revision `cf8a0e942ea6f0b1166094db5d47cf6817770601`).
+Ported files keep an attribution line and `LICENSE` keeps the notice.
+
+## Decisions
+
+- One separate process, `dictator-capture`, in this repository. It never needs
+  the dictation daemon, and neither process can block the other.
+- No external recorder. Dictator captures frames itself through
+  `ext-image-copy-capture-v1` and encodes with NVENC (sietch), VA-API
+  (jacurutu) or x264. FFmpeg's libraries do encoding and muxing.
+- Presets: `annotate` (bundle at the end), `record` (a movie), `meeting` (a
+  movie handed to the configured meeting command).
+- Targets: `region`, `window`, `monitor`. Full pixel size, never downscaled.
+- What the overlay draws (ink, click ripples, keys) is on screen, so it is in
+  the movie. The pipeline must not draw ink on keyframes again.
+- Tools: pen, arrow, rectangle, numbered pin, undo, clear, and colours on the
+  number keys: 1 red, 2 yellow, 3 green, 4 blue, 5 white. Every stroke records
+  its tool and colour. Shape guessing applies to pen strokes only.
+- Ink holds 650 ms after the pointer lifts, then fades over 650 ms. There is no
+  option to keep it. A pin's number keeps counting up through the recording.
+- Drawing: hold the draw key past 250 ms and move, or toggle the pen. The
+  overlay takes the pointer only while drawing.
+- Key display has three modes: `off`, `shortcuts` (chords and named keys, the
+  default) and `all` (typed text too). `all` can show passwords, so it is
+  chosen per recording, never remembered, and the capsule says it is on.
+- Key events the mode does not show are dropped in memory. They are never
+  logged or written to a bundle.
+- Niri only for windows and outputs.
+
+## Clock
+
+Every timestamp source reports `CLOCK_MONOTONIC` nanoseconds. "Capture time" is
+milliseconds since the first recorded frame with paused spans removed;
+`capture::clock::CaptureClock` is the only converter. The movie, the narration
+and every event in a bundle use capture time. Events inside a pause are dropped.
+
+## Socket
+
+`$XDG_RUNTIME_DIR/dictator/capture.sock`, mode 0600, newline-delimited JSON,
+any number of clients. Types are in `src/capture/protocol.rs`.
+
+The service sends a full `state` message on connect and after every change.
+Clients never derive state: `elapsed_ms` arrives once a second while recording,
+and `actions` lists exactly the commands that would be accepted now.
+
+```json
+{"type":"state","phase":"recording","preset":"annotate","title":"2026.12.24-19.30.00","label":"DP-1 1280×720","elapsed_ms":4000,"microphone":true,"desktop_audio":false,"keys":"shortcuts","drawing":false,"actions":["pause","stop","cancel","draw"]}
+```
+
+Phases: `idle`, `selecting`, `recording`, `paused`, `processing`, `done`,
+`error`. `processing` carries `progress` (`step`, optional `fraction`). `done`
+carries `result` (paths, size, duration, whether the clipboard was set) and any
+running or finished `job` (export, publish, meeting). A failed job never loses
+the recording.
+
+Commands are one object with an optional `id`, answered by
+`{"type":"reply","id":…,"ok":true}` or `"ok":false` with `error`:
+
+| `cmd` | Fields |
+|---|---|
+| `start` | `preset`, `target`, optional `output`, `title`, `microphone`, `desktop_audio`, `keys` |
+| `pause`, `resume`, `toggle_pause`, `stop`, `cancel`, `dismiss` | |
+| `draw` | optional `on` (toggles without it) |
+| `rename` | `title` |
+| `export` | `format`: `gif` or `webm` |
+| `publish`, `copy`, `open`, `open_folder` | |
+
+Audio defaults: `annotate` microphone on, desktop off; `record` both off;
+`meeting` both on. A missing `output` is the focused one.
+
+## CLI
+
+One binary, `dictator-capture`, built with the `gui` and `capture` features.
+`dictator capture …` runs it with the same arguments, so the dictation binary
+links neither FFmpeg nor Wayland.
+
+`dictator-capture serve` is the process. `start`, `pause`, `resume`, `stop`,
+`cancel`, `draw`, `status` and the other commands speak the socket. These work
+with no service running: `list`, `show`, `inspect [--marks] [--json]`,
+`zoom --at|--mark`, `frames --from --to`, `skill` and `mcp`.
+
+## Bundle
+
+`$XDG_DATA_HOME/dictator/captures/<unix-ms>-<random>.capture/`, mode 0700,
+files 0600:
+
+```text
+annotation.json     {"formatVersion":1,"annotation":{…}}, renamed into place last
+summary.md          what the clipboard text is built from
+contact-sheet.png   every keyframe in order, numbered
+frames/             keyframes, cropped when auto-crop applies
+frames-full/        uncropped keyframes, only when cropped
+recording.mp4
+audio.wav           16 kHz mono narration
+```
+
+Field names follow Hex's format so its readers and skill text carry over.
+Dictator adds `tool` and `color` to strokes and marks, and `keys` events.
+
+## What an agent gets
+
+Hex posts one prompt to OpenCode's HTTP API: the summary text, the contact
+sheet inline as an image, and the bundle path. Dictator must match that:
+
+- Clipboard: the summary, then where the contact sheet, frames and video are.
+- MCP over stdio (`dictator-capture mcp`): `list_captures`, `get_capture`
+  (summary and contact sheet as image content), `zoom_capture` (a sheet around
+  a time, phrase or mark, as image content), `get_capture_frames`.
+- A skill that says how to read a bundle, with a CLI fallback.
+
+## Configuration
+
+`capture` in `config.json`, every field optional. The desktop app stores
+changes under `capture` in `runtime.json`, as cleanup does.
+
+```json
+{"capture":{"directory":"~/media/recordings","draw_key":"rightctrl","keys":"shortcuts","fps":60,
+"meeting_command":["meeting-minutes","enqueue","--recording","{recording}","--started-at","{started_at}","--duration-seconds","{duration_seconds}","--audio-tracks","{audio_tracks}"],
+"publish_command":["publish-helper","{recording}"]}}
+```
+
+Commands are argument arrays, run without a shell, with placeholders replaced
+inside each argument. A meeting command may print `{"recording":…,"job_id":…}`.
+Transcription uses the active provider and asks for word timestamps, retrying
+without them if the provider refuses.
+
+## Audio
+
+Microphone and desktop audio are separate `parec` streams. PipeWire lets any
+number of clients read one source, so dictating during a capture works; both
+use the microphone `audio::devices` selects. Meeting movies keep three tracks:
+mix, desktop, microphone.
+
+## Ownership
+
+| Path | Slice |
+|---|---|
+| `src/capture/{model,protocol,clock}.rs` | lead; ask before changing |
+| `src/capture/recorder/` | recorder |
+| `src/capture/input/` | input |
+| `src/gui/capture/overlay/` | overlay |
+| `src/gui/capture/picker/` | picker |
+| `src/capture/service/`, `src/capture/config.rs`, CLI control commands, Nix module | service |
+| `src/capture/analysis/` | analysis |
+| `src/capture/bundle/`, `src/capture/agent/`, `skills/` | bundle |
+| `packages/stillsuit-shell` in dotfiles | panel |

@@ -2,6 +2,8 @@
 //! backend worker the daemon's history, statistics and settings come from.
 
 pub mod backend;
+#[cfg(feature = "capture")]
+pub mod capture;
 mod charts;
 mod controls;
 mod dictation;
