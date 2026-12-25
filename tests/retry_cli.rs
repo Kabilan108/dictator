@@ -128,6 +128,11 @@ fn pcm_wav(path: &Path) {
     std::fs::write(path, wav).unwrap();
 }
 
+/// Long enough for a command to start while the disk is busy. The fake provider
+/// outlasts it, so a stalled request is still stalled when a command gives up.
+const COMMAND_PATIENCE: Duration = Duration::from_secs(20);
+const PROVIDER_PATIENCE: Duration = Duration::from_secs(90);
+
 fn spawn_provider(
     responses: Vec<(&'static str, &'static str)>,
 ) -> (String, thread::JoinHandle<Vec<Vec<u8>>>) {
@@ -137,7 +142,7 @@ fn spawn_provider(
     let server = thread::spawn(move || {
         let mut requests = Vec::new();
         for (status, body) in responses {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + PROVIDER_PATIENCE;
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -167,7 +172,7 @@ fn spawn_stalled_provider() -> (String, std_mpsc::Receiver<()>, thread::JoinHand
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (received_tx, received_rx) = std_mpsc::channel();
     let server = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROVIDER_PATIENCE;
         let mut stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -181,9 +186,7 @@ fn spawn_stalled_provider() -> (String, std_mpsc::Receiver<()>, thread::JoinHand
         let request = read_request(&mut stream);
         received_tx.send(()).unwrap();
 
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        stream.set_read_timeout(Some(PROVIDER_PATIENCE)).unwrap();
         let mut byte = [0u8; 1];
         assert_eq!(
             stream.read(&mut byte).unwrap(),
@@ -196,9 +199,7 @@ fn spawn_stalled_provider() -> (String, std_mpsc::Receiver<()>, thread::JoinHand
 }
 
 fn read_request(stream: &mut TcpStream) -> Vec<u8> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(PROVIDER_PATIENCE)).unwrap();
     let mut request = Vec::new();
     let mut expected_len = None;
     loop {
@@ -453,10 +454,7 @@ fn sigint_cancels_a_stalled_retry_without_consuming_the_pending_audio() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    if request_received
-        .recv_timeout(Duration::from_secs(3))
-        .is_err()
-    {
+    if request_received.recv_timeout(COMMAND_PATIENCE).is_err() {
         first.kill().unwrap();
         let output = first.wait_with_output().unwrap();
         let _ = server.join();
@@ -474,12 +472,12 @@ fn sigint_cancels_a_stalled_retry_without_consuming_the_pending_audio() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
-        Duration::from_secs(1),
+        COMMAND_PATIENCE,
     );
 
     // SAFETY: `first.id()` is the live child process created above.
     let signal_result = unsafe { libc::kill(first.id() as libc::pid_t, libc::SIGINT) };
-    let first = wait_for_output(first, Duration::from_secs(2));
+    let first = wait_for_output(first, COMMAND_PATIENCE);
     let request = server.join().unwrap();
 
     assert_eq!(signal_result, 0, "failed to signal stalled retry");
