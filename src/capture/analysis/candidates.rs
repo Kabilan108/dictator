@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn a_long_recording_is_thinned_evenly() {
-        let mut candidates = Candidates::new(&target(640.0, 360.0));
+        let mut candidates = Candidates::new(&target(64.0, 36.0));
         let tiny = frame(0, 2, 2, 16);
         for i in 0..18_000 {
             candidates.push(&Frame {

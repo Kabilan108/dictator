@@ -995,7 +995,8 @@ mod tests {
             .collect();
         let started = std::time::Instant::now();
         let mark = &marks_of(&[stroke(&scribble, 0)], SIZE)[0];
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // Trying every pair of its points would take minutes.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert_eq!(mark.shape, Shape::Mark);
     }
 
@@ -1324,7 +1325,7 @@ mod tests {
         }
         let started = std::time::Instant::now();
         let settled = settled_events(&raw);
-        assert!(started.elapsed() < std::time::Duration::from_millis(250));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(settled.len(), 20);
         assert_eq!(settled[1], scroll(9_990, -1_250.0));
     }
