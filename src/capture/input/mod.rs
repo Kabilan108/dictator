@@ -1,1 +1,20 @@
 //! Pointer, buttons, keys and niri windows, on the monotonic clock.
+//!
+//! `Collector` runs all of it for one recording. `Desktop` answers questions
+//! about outputs and windows at any time.
+
+mod collector;
+mod cursor;
+mod devices;
+mod display;
+mod keys;
+mod live;
+mod niri;
+mod pointer;
+mod space;
+
+pub use collector::{Collected, Collector, Options};
+pub use display::{KeyItem, KeyItemKind};
+pub use keys::DrawKey;
+pub use live::{Live, LiveFeed, PointerPosition, Waker};
+pub use niri::{Desktop, DesktopWindow, Output};
