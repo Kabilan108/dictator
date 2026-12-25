@@ -18,6 +18,7 @@ use crate::capture::input::{Desktop, DesktopWindow, Live, LiveFeed};
 use crate::capture::model::{Rect, Stroke, Target, TargetMode};
 use crate::capture::parts::{Bundles, MovieExporter, ScreenRecorder};
 use crate::capture::protocol::{Command, TargetKind};
+use crate::capture::recorder;
 use crate::capture::service::desktop::SessionDesktop;
 use crate::capture::service::input::SessionInput;
 use crate::capture::service::ports::{Parts, PickRequest, Picked};
@@ -38,6 +39,9 @@ struct Picking {
 
 /// Runs the capture service until it is told to stop.
 pub fn serve(options: Options) -> Result<()> {
+    // The graphics driver cannot be opened from two threads at once, and Rune
+    // opens it on threads of its own.
+    recorder::prepare();
     rune::set_app_id(APP_ID);
     let (port, inbox) = ui_channel();
     let mut app = App::new(spec()).windowless();
@@ -81,7 +85,12 @@ pub fn serve(options: Options) -> Result<()> {
     bridge
         .join()
         .map_err(|_| anyhow!("the bridge to the overlay failed"))?;
-    ran.and(waited)
+    ran.and(waited)?;
+    // Rune may still be building pipelines on its threads, and the graphics
+    // driver crashes when its exit handlers run under them. Everything worth
+    // keeping is on disk by now.
+    // SAFETY: ends the process at once; nothing after it runs.
+    unsafe { libc::_exit(0) }
 }
 
 struct QuitOnDrop(AppHandle<()>);
