@@ -74,6 +74,10 @@ impl Library {
             .flatten()
             .flatten()
             .filter_map(|entry| {
+                // Doesn't follow links, which could lead out of the library.
+                if !entry.file_type().ok()?.is_dir() {
+                    return None;
+                }
                 let name = entry.file_name().into_string().ok()?;
                 let stem = name.strip_suffix(SUFFIX)?;
                 let created = stem.split('-').next()?.parse().unwrap_or(0);
@@ -91,8 +95,8 @@ impl Library {
             .with_context(|| format!("there are no captures in {}", self.root.display()))
     }
 
-    /// A capture by its id, or `latest`. Never takes a path, so an agent
-    /// cannot point it at another folder.
+    /// A capture by its id, or `latest`. Never takes a path and never follows
+    /// a link, so an agent cannot reach another folder.
     pub fn by_id(&self, id: &str) -> Result<Bundle> {
         let id = id.trim();
         if id == "latest" {
@@ -107,7 +111,7 @@ impl Library {
             "“{id}” is not a capture id"
         );
         let dir = self.root.join(format!("{id}{SUFFIX}"));
-        if dir.is_dir() {
+        if fs::symlink_metadata(&dir).is_ok_and(|entry| entry.is_dir()) {
             return Bundle::open(&dir);
         }
         self.captures()
@@ -140,6 +144,8 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    /// Opens a bundle anywhere. One whose manifest names a file outside its
+    /// folder, or through a link, is refused.
     pub fn open(dir: &Path) -> Result<Self> {
         let dir = dir
             .canonicalize()
@@ -151,6 +157,15 @@ impl Bundle {
             .with_context(|| format!("{} is not valid JSON", path.display()))?;
         let annotation =
             parse(&manifest).with_context(|| format!("could not read {}", path.display()))?;
+        let named = [&annotation.contact_sheet]
+            .into_iter()
+            .chain(&annotation.video)
+            .chain(&annotation.audio)
+            .chain(annotation.keyframes.iter().map(|keyframe| &keyframe.file))
+            .chain(annotation.marks.iter().filter_map(|m| m.frame.as_ref()));
+        for name in named.filter(|name| !name.is_empty()) {
+            inside(&dir, name)?;
+        }
         Ok(Self {
             dir,
             annotation,
@@ -160,23 +175,8 @@ impl Bundle {
 
     /// The path of a file the manifest names, if it is inside the bundle.
     pub fn file(&self, name: &str) -> Result<PathBuf> {
-        let relative = Path::new(name);
-        ensure!(
-            !name.is_empty()
-                && relative
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_))),
-            "“{name}” is not a file in this capture"
-        );
-        let path = self
-            .dir
-            .join(relative)
-            .canonicalize()
-            .with_context(|| format!("this capture has no {name}"))?;
-        ensure!(
-            path.starts_with(&self.dir) && path.is_file(),
-            "“{name}” is not a file in this capture"
-        );
+        let path = inside(&self.dir, name)?;
+        ensure!(path.is_file(), "this capture has no {name}");
         Ok(path)
     }
 
@@ -206,11 +206,27 @@ impl Bundle {
             .get_mut("annotation")
             .context("the manifest has no annotation")?;
         *slot = merge(slot.take(), &before, after);
-        write_private(
-            &self.dir.join(SUMMARY),
-            summary_markdown(&annotation, &self.dir).as_bytes(),
-        )?;
-        write_manifest(&self.dir, &manifest)?;
+        let path = self.dir.join(SUMMARY);
+        // Everything is on disk before anything is replaced, so running out
+        // of space changes nothing.
+        let previous = fs::symlink_metadata(&path)
+            .is_ok()
+            .then(|| stage(&path, &read_limited(&path, MAX_MANIFEST_BYTES)?))
+            .transpose()?;
+        let summary = stage(&path, summary_markdown(&annotation, &self.dir).as_bytes())?;
+        let staged = stage(&self.dir.join(MANIFEST), &manifest_bytes(&manifest)?)?;
+        summary.replace()?;
+        if let Err(error) = staged.replace() {
+            let restored = match previous {
+                Some(previous) => previous.replace(),
+                None => fs::remove_file(&path).map_err(Into::into),
+            };
+            return Err(match restored {
+                Ok(()) => error,
+                Err(also) => error.context(format!("the summary was not restored: {also:#}")),
+            });
+        }
+        File::open(&self.dir)?.sync_all()?;
         self.annotation = annotation;
         self.manifest = manifest;
         Ok(())
@@ -273,6 +289,23 @@ fn merge(raw: Value, before: &Value, after: Value) -> Value {
         }
         (_, _, after) => after,
     }
+}
+
+/// The path of `name` in `dir`, reached without going up or through a link.
+/// It need not exist.
+fn inside(dir: &Path, name: &str) -> Result<PathBuf> {
+    let refuse = || anyhow!("“{name}” is not a file in this capture");
+    let mut path = dir.to_owned();
+    for part in Path::new(name).components() {
+        let Component::Normal(part) = part else {
+            return Err(refuse());
+        };
+        path.push(part);
+        if fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_symlink()) {
+            return Err(refuse());
+        }
+    }
+    Ok(path)
 }
 
 fn parse(manifest: &Value) -> Result<Annotation> {
@@ -357,39 +390,66 @@ pub fn publish(dir: &Path, annotation: &Annotation) -> Result<()> {
 }
 
 fn write_manifest(dir: &Path, manifest: &Value) -> Result<()> {
+    write_private(&dir.join(MANIFEST), &manifest_bytes(manifest)?)
+}
+
+fn manifest_bytes(manifest: &Value) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(manifest)?;
     ensure!(
         bytes.len() as u64 <= MAX_MANIFEST_BYTES,
         "the capture's data is larger than {} MB",
         MAX_MANIFEST_BYTES >> 20
     );
-    write_private(&dir.join(MANIFEST), &bytes)
+    Ok(bytes)
 }
 
 /// Replaces `path` in one step with a file only the user can read.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    stage(path, bytes)?.replace()?;
     let parent = path.parent().context("the file has no folder")?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// A finished file waiting to take its name; removed if it never does.
+struct Staged {
+    temporary: PathBuf,
+    path: PathBuf,
+}
+
+fn stage(path: &Path, bytes: &[u8]) -> Result<Staged> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .context("the file has no name")?;
-    let temporary = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    let staged = Staged {
+        temporary: path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple())),
+        path: path.to_owned(),
+    };
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged.temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .with_context(|| format!("could not write {}", path.display()))?;
+    Ok(staged)
+}
+
+impl Staged {
+    fn replace(self) -> Result<()> {
+        fs::rename(&self.temporary, &self.path)
+            .with_context(|| format!("could not write {}", self.path.display()))
     }
-    result.with_context(|| format!("could not write {}", path.display()))
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temporary);
+    }
 }
 
 /// Puts `source` into the bundle as `name` without touching the original.
@@ -399,10 +459,9 @@ pub fn adopt(source: &Path, dir: &Path, name: &str) -> Result<()> {
         .canonicalize()
         .with_context(|| format!("could not find {}", source.display()))?;
     let target = dir.join(name);
-    if target.canonicalize().is_ok_and(|target| target == source) {
-        return Ok(());
-    }
-    if fs::hard_link(&source, &target).is_err() {
+    let in_place = fs::symlink_metadata(&target).is_ok_and(|entry| entry.is_file())
+        && target.canonicalize().is_ok_and(|target| target == source);
+    if !in_place && fs::hard_link(&source, &target).is_err() {
         let mut from =
             File::open(&source).with_context(|| format!("could not open {}", source.display()))?;
         let mut to = OpenOptions::new()
@@ -421,6 +480,8 @@ pub fn adopt(source: &Path, dir: &Path, name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
+
     use super::*;
 
     fn manifest() -> Value {
@@ -441,7 +502,7 @@ mod tests {
                     {"id": "m2", "strokes": [], "t0": 5, "t1": 9, "boxNorm": [0.0, 0.0, 1.0, 1.0],
                      "shape": "spiral", "description": "?"}],
                 "events": [{"kind": "telepathy", "t": 3}, {"kind": "keys", "t": 1, "t1": 2, "text": "Esc"}],
-                "contactSheet": "contact-sheet.png", "video": "../../secret.mp4"
+                "contactSheet": "contact-sheet.png", "video": "recording.mp4"
             }
         })
     }
@@ -548,6 +609,79 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_folder_is_not_in_the_library() {
+        let (root, library, dir) = on_disk(&manifest());
+        let outside = root.path().join("outside.capture");
+        fs::rename(&dir, &outside).unwrap();
+        let link = root.path().join("captures/99-link.capture");
+        symlink(&outside, &link).unwrap();
+        assert_eq!(library.captures().count(), 0);
+        for id in ["99-link", "17-abc", "latest"] {
+            assert!(library.by_id(id).is_err(), "{id}");
+        }
+        // Someone typing a path means that bundle, wherever it is.
+        for path in [&outside, &link] {
+            assert!(library.resolve(path.to_str().unwrap()).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_linked_file_inside_a_bundle_is_refused_even_when_it_stays_inside() {
+        let (_root, library, dir) = on_disk(&manifest());
+        fs::write(dir.join("other.png"), b"x").unwrap();
+        symlink("other.png", dir.join("contact-sheet.png")).unwrap();
+        assert!(library.latest().is_err());
+        fs::remove_file(dir.join("contact-sheet.png")).unwrap();
+        let bundle = library.latest().unwrap();
+        fs::create_dir(dir.join("real")).unwrap();
+        fs::write(dir.join("real/a.png"), b"x").unwrap();
+        symlink("real", dir.join("frames")).unwrap();
+        assert!(bundle.file("real/a.png").is_ok());
+        assert!(bundle.file("frames/a.png").is_err());
+    }
+
+    #[test]
+    fn a_manifest_that_leads_outside_its_bundle_is_not_opened() {
+        for (field, value) in [
+            ("video", json!("../../secret.mp4")),
+            ("audio", json!("/etc/passwd")),
+            ("contactSheet", json!("a/../../b.png")),
+            (
+                "keyframes",
+                json!([{"index": 1, "t": 1, "reason": "click", "event": "", "file": "../x.png"}]),
+            ),
+        ] {
+            let mut manifest = manifest();
+            manifest["annotation"][field] = value;
+            let (_root, library, dir) = on_disk(&manifest);
+            assert_eq!(library.captures().count(), 0, "{field}");
+            let error = library.resolve(dir.to_str().unwrap()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("is not a file in"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_update_leaves_the_summary_and_manifest_as_they_were() {
+        let (_root, _, dir) = on_disk(&manifest());
+        fs::write(dir.join(SUMMARY), b"old summary").unwrap();
+        let mut bundle = Bundle::open(&dir).unwrap();
+        // A folder in the manifest's place cannot be replaced by a file.
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        fs::create_dir_all(dir.join(MANIFEST).join("full")).unwrap();
+        assert!(bundle.update(|a| a.title = "New".into()).is_err());
+        assert_eq!(fs::read(dir.join(SUMMARY)).unwrap(), b"old summary");
+        assert_eq!(bundle.annotation.title, "");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no stray files");
+
+        fs::remove_file(dir.join(SUMMARY)).unwrap();
+        assert!(bundle.update(|a| a.title = "New".into()).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no new summary");
+    }
+
+    #[test]
     fn unusable_manifests_say_why() {
         let (_root, library, dir) = on_disk(&manifest());
         for (bytes, why) in [
@@ -595,6 +729,9 @@ mod tests {
         assert_eq!(fs::read(dir.join("recording.mp4")).unwrap(), b"frames");
         assert_eq!(mode(&dir.join("recording.mp4")), 0o600);
         assert!(movie.exists());
+        fs::set_permissions(dir.join("recording.mp4"), fs::Permissions::from_mode(0o644)).unwrap();
+        adopt(&dir.join("recording.mp4"), &dir, "recording.mp4").unwrap();
+        assert_eq!(mode(&dir.join("recording.mp4")), 0o600, "already in place");
         assert!(adopt(&root.path().join("gone"), &dir, "x.mp4").is_err());
     }
 }
