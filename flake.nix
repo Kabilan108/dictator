@@ -49,6 +49,7 @@
               ./build.rs
               ./src
               ./assets
+              ./skills
             ];
           };
 
