@@ -96,8 +96,10 @@ pub(super) struct Settings {
     /// distance, plus `content_extra` of it.
     content_reach: f32,
     content_extra: f32,
-    /// Ink is in the pixels, so its width, arrowheads and badges need room inside the crop.
+    /// Ink is in the pixels, so its width and arrowheads need room inside the crop.
     ink_margin: f32,
+    /// A pin's disc sits beside its point, on whichever side has room.
+    pin_margin: f32,
 }
 
 impl Default for Settings {
@@ -131,6 +133,7 @@ impl Default for Settings {
             content_reach: 360.0,
             content_extra: 160.0,
             ink_margin: 24.0,
+            pin_margin: 44.0,
         }
     }
 }
@@ -308,7 +311,7 @@ fn activity(event: &Event) -> Option<(Kind, u64, Vec<PointAt>)> {
 
 impl Input {
     /// `events` are the ones that count as activity.
-    fn new(session: &Session, events: &[Event], keyframes: &[u64], ink_margin: f32) -> Self {
+    fn new(session: &Session, events: &[Event], keyframes: &[u64], settings: &Settings) -> Self {
         let screen = super::area_size(&session.target);
         let mut input = Self {
             screen,
@@ -320,7 +323,11 @@ impl Input {
         // One item per stroke, first and in order: `pin_ink` relies on it.
         for stroke in &session.strokes {
             let b = bbox(stroke.points.iter().map(|p| (p.x, p.y))).unwrap_or_default();
-            let (mx, my) = (ink_margin / screen[0], ink_margin / screen[1]);
+            let margin = match stroke.tool {
+                Tool::Pin => settings.pin_margin,
+                Tool::Pen | Tool::Arrow | Tool::Rectangle => settings.ink_margin,
+            };
+            let (mx, my) = (margin / screen[0], margin / screen[1]);
             input.items.push(Item {
                 kind: Kind::Stroke,
                 t0: stroke.t0,
@@ -1225,7 +1232,7 @@ pub(super) fn crops_for(
     let mut activity = settled_events(events);
     activity.retain(|event| !is_scroll(event));
     activity.extend(events.iter().filter(|event| is_scroll(event)).cloned());
-    let mut input = Input::new(session, &activity, &times, settings.ink_margin);
+    let mut input = Input::new(session, &activity, &times, &settings);
     let changes: Vec<Vec<Rect>> = views
         .iter()
         .enumerate()
@@ -1334,7 +1341,7 @@ mod tests {
     }
 
     fn input(session: &Session, keyframes: &[u64]) -> Input {
-        Input::new(session, &session.events, keyframes, 24.0)
+        Input::new(session, &session.events, keyframes, &Settings::default())
     }
 
     fn crops(session: &Session, keyframes: &[u64], changes: &[Vec<Rect>]) -> Vec<Crop> {
@@ -1427,6 +1434,24 @@ mod tests {
         let left = crop.rect[0] * 1728.0;
         assert!((left - (0.4 * 1728.0 - 24.0)).abs() < 1.0, "{left}");
         assert!(crop.rect[2] > 0.99);
+    }
+
+    #[test]
+    fn a_pins_whole_disc_is_inside_the_crop() {
+        let windows = at(
+            0,
+            vec![
+                window(1, "Left", [0.0, 0.0, 864.0, 1117.0], false),
+                window(2, "Right", [864.0, 0.0, 864.0, 1117.0], true),
+            ],
+        );
+        let mut session = session(&[], &windows);
+        let point = [870.0 / 1728.0, 0.5];
+        session.strokes = vec![stroke(Tool::Pin, 900, 1_000, &[point])];
+        let crop = crops(&session, &[1_100], &[]).remove(0);
+        let [left, top, ..] = units(crop.rect);
+        assert!(left <= 870 - 35, "{crop:?}");
+        assert!(top <= 1117 / 2 - 35, "{crop:?}");
     }
 
     #[test]

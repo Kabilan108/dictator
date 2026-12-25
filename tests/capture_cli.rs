@@ -3,6 +3,11 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::{Mutex, PoisonError};
+
+/// A process started by one test while another still has a program open for
+/// writing makes that program "busy", so the tests take turns.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn dictator(folder: &Path, path: &Path, args: &[&str]) -> Output {
     let program = folder.join("dictator");
@@ -26,6 +31,7 @@ fn fake_capture(folder: &Path, name: &str) {
 
 #[test]
 fn every_argument_reaches_the_capture_program() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let beside = tempfile::tempdir().unwrap();
     let in_path = tempfile::tempdir().unwrap();
     fake_capture(in_path.path(), "path");
@@ -52,6 +58,7 @@ fn every_argument_reaches_the_capture_program() {
 
 #[test]
 fn a_missing_capture_program_is_explained() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let folder = tempfile::tempdir().unwrap();
     let nowhere = folder.path().join("empty");
     let output = dictator(folder.path(), &nowhere, &["capture", "status"]);
