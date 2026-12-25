@@ -21,6 +21,7 @@ use super::drawing::Drawing;
 use super::geometry::Area;
 use super::keys::{Fit, Keys};
 use super::marks;
+use super::opening::{Opened, Opening};
 use super::spring::MAX_STEP;
 use super::{Input, Link, Output, Setup};
 
@@ -80,6 +81,7 @@ struct Finishing {
 #[derive(Default)]
 pub struct Stage {
     pub(super) link: Option<Link>,
+    opening: Opening,
     session: Option<Session>,
     drawing: Drawing,
     pub(super) board: Board,
@@ -184,8 +186,10 @@ impl Stage {
         }
     }
 
-    /// Starts a recording's overlay from nothing.
-    pub(super) fn open(&mut self, setup: &Setup) {
+    /// Starts a recording's overlay from nothing. Returns the number that
+    /// [`Self::presented`] and [`Self::unopened`] know this show by.
+    pub(super) fn open(&mut self, setup: &Setup, opened: Opened) -> u64 {
+        let show = self.opening.begin(opened);
         let area = Area::new(&setup.target, setup.output);
         let reading = Reading {
             can_draw: setup.can_draw,
@@ -220,6 +224,7 @@ impl Stage {
                 ending: None,
             }),
             link: self.link.take(),
+            opening: std::mem::take(&mut self.opening),
             dark: self.dark,
             backdrop: self.backdrop,
             out: std::mem::take(&mut self.out),
@@ -227,6 +232,44 @@ impl Stage {
             now: self.now,
             ..Self::default()
         };
+        show
+    }
+
+    pub(super) fn waits_for(&self, show: u64) -> bool {
+        self.opening.waits_for(show)
+    }
+
+    /// The surface has shown this show's first frame.
+    pub(super) fn presented(&mut self, show: u64) {
+        if self.opening.waits_for(show) {
+            self.opening.end(Ok(()));
+        }
+    }
+
+    /// This show will not come to anything, so nothing of it stays to appear
+    /// later. Says whether it was still waited for.
+    pub(super) fn unopened(&mut self, show: u64, why: String, now_ns: u64) -> bool {
+        if !self.opening.waits_for(show) {
+            return false;
+        }
+        self.finish(now_ns);
+        self.session = None;
+        self.surface.push(Surface::Hide);
+        self.opening.end(Err(why));
+        true
+    }
+
+    /// Leaves nothing to draw.
+    pub(super) fn clear(&mut self, now_ns: u64) {
+        self.finish(now_ns);
+        self.closed_early();
+        self.session = None;
+    }
+
+    fn closed_early(&mut self) {
+        self.opening.end(Err(
+            "The recording ended before its overlay opened".to_owned()
+        ));
     }
 
     /// Applies one input and says whether the picture may have changed.
@@ -281,6 +324,7 @@ impl Stage {
             }
             Input::Hide => {
                 self.finish(now_ns);
+                self.closed_early();
                 if let Some(session) = &mut self.session {
                     session.capsule.leave();
                 }
@@ -326,6 +370,7 @@ impl Stage {
             Phase::Idle | Phase::Selecting => {
                 session.capsule.leave();
                 self.finish(now_ns);
+                self.closed_early();
                 return;
             }
             Phase::Processing => {}
@@ -663,6 +708,7 @@ impl Stage {
         if session.capsule.gone() {
             self.session = None;
             self.surface.push(Surface::Hide);
+            self.closed_early();
             return (false, None);
         }
         let second = (session.capsule.tells_time() && !reading.paused)
@@ -815,9 +861,10 @@ fn recorded(stage: &Stage, session: &Session, p: Paint, reading: &Reading) -> El
     let strokes = stage
         .board
         .visible(now)
-        .filter_map(|(drawn, opacity)| marks::view(p, drawn, opacity, now, scale));
+        .filter_map(|(drawn, opacity)| marks::view(p, drawn, opacity, now, scale, area.size));
     let waiting = stage.waiting_pin(reading).map(|at| {
-        marks::pin(p, at, stage.board.next_pin(), reading.color, None)
+        let centre = marks::pin_centre(at, area.size);
+        marks::pin(p, centre, stage.board.next_pin(), reading.color, None)
             .key("waiting")
             .opacity(marks::PIN_WAITING)
             .a11y_hidden()
@@ -951,9 +998,13 @@ mod tests {
     /// A recording of `frame` on a monitor away from the origin at 150 %.
     fn recording(frame: [f64; 4]) -> Stage {
         let mut stage = Stage::new(Some(true));
-        stage.open(&setup(frame));
+        stage.open(&setup(frame), unheard());
         rest(&mut stage, 0, 1_000);
         stage
+    }
+
+    fn unheard() -> Opened {
+        Opened::new(|_| {})
     }
 
     fn setup([x, y, width, height]: [f64; 4]) -> Setup {
@@ -1525,7 +1576,7 @@ mod tests {
     fn a_recording_that_replaces_a_drawing_one_reports_drawing_off() {
         let mut stage = recording(REGION);
         stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
-        stage.open(&setup(REGION));
+        stage.open(&setup(REGION), unheard());
         let off = Output::Drawing {
             active: false,
             pen: false,
@@ -1672,7 +1723,7 @@ mod tests {
         let mut setup = setup(REGION);
         setup.clock.pause(START + 500 * MS);
         let mut stage = Stage::new(Some(true));
-        stage.open(&setup);
+        stage.open(&setup, unheard());
         rest(&mut stage, 1_000, 2_000);
         let reading = stage.reading(START + 2_000 * MS);
         assert!(reading.paused);
@@ -1689,5 +1740,219 @@ mod tests {
         stage.input(Input::Draw(Some(true)), at_ns);
         assert!(stage.drawing.active(at_ns));
         assert!(!stage.reading(at_ns).paused);
+    }
+
+    /// Runs `act` a second into a recording and what follows for another, at
+    /// 240 Hz. Returns the most frames in a row that a step called changed and
+    /// that drew the same.
+    fn idle_run(frame: [f64; 4], act: impl FnOnce(&mut Stage, u64)) -> usize {
+        const TICK: u64 = 1_000_000_000 / 240;
+        let env = Env::new(true, 1.25);
+        let mut stage = Stage::new(Some(true));
+        stage.open(&setup(frame), unheard());
+        let mut runtime = Runtime::new(stage, view, (1280.0, 720.0), env);
+        let mut act = Some(act);
+        let (mut run, mut most) = (0, 0);
+        let mut drawn = String::new();
+        for tick in 0..480 {
+            let now = START + tick * TICK;
+            if tick == 240
+                && let Some(act) = act.take()
+            {
+                act(&mut runtime.state, now);
+            }
+            if !runtime.state.step(now).changed {
+                run = 0;
+                continue;
+            }
+            runtime.update(|_, _| {});
+            runtime.frame(0.0);
+            let picture = format!("{:?}", runtime.instances());
+            run = if picture == drawn { run + 1 } else { 0 };
+            most = most.max(run);
+            drawn = picture;
+        }
+        most
+    }
+
+    /// Rune warns at 30. A few are fine: a slow end of a motion can stay
+    /// within one pixel for some frames.
+    const FEW: usize = 12;
+
+    #[test]
+    fn nothing_asks_for_frames_that_look_the_same() {
+        let global = (3000.0, 400.0);
+        type Act = Box<dyn FnOnce(&mut Stage, u64)>;
+        let click = |button: Button| -> Act {
+            Box::new(move |stage, now| {
+                for pressed in [true, false] {
+                    let input = Input::Button {
+                        button,
+                        pressed,
+                        at: global,
+                    };
+                    stage.input(input, now);
+                }
+            })
+        };
+        let cases: Vec<(&str, [f64; 4], Act)> = vec![
+            ("opening", REGION, Box::new(|_, _| {})),
+            ("opening tucked", WHOLE, Box::new(|_, _| {})),
+            ("left click", REGION, click(Button::Left)),
+            ("right click", REGION, click(Button::Right)),
+            ("hover", WHOLE, Box::new(|stage, _| stage.hover(true))),
+            (
+                "tools",
+                REGION,
+                Box::new(|stage, now| {
+                    stage.input(Input::Draw(Some(true)), now);
+                }),
+            ),
+            (
+                "keys",
+                REGION,
+                Box::new(|stage, now| {
+                    for id in 1..=2 {
+                        let label = KeyLabel {
+                            id,
+                            text: "Ctrl+K".into(),
+                            count: 1,
+                        };
+                        stage.input(Input::Key(label), now);
+                    }
+                }),
+            ),
+            (
+                "ink",
+                REGION,
+                Box::new(|stage, now| {
+                    stage.input(Input::Draw(Some(true)), now);
+                    stage.press([10.0, 10.0], now);
+                    stage.pointer([200.0, 90.0], now + MS);
+                    stage.release([300.0, 90.0], now + 2 * MS);
+                }),
+            ),
+        ];
+        let runs: Vec<_> = cases
+            .into_iter()
+            .map(|(name, frame, act)| (name, idle_run(frame, act)))
+            .collect();
+        assert!(runs.iter().all(|(_, run)| *run <= FEW), "{runs:?}");
+    }
+
+    /// Someone to tell, and everything they were told.
+    fn listener() -> (Opened, std::sync::mpsc::Receiver<Result<(), String>>) {
+        let (tell, told) = std::sync::mpsc::channel();
+        (Opened::new(move |answer| tell.send(answer).unwrap()), told)
+    }
+
+    #[test]
+    fn a_show_is_answered_once_its_first_frame_is_up() {
+        let mut stage = Stage::new(None);
+        let (opened, told) = listener();
+        let show = stage.open(&setup(REGION), opened);
+        rest(&mut stage, 0, 100);
+        assert!(told.try_recv().is_err(), "nothing is on screen yet");
+        stage.presented(show);
+        assert_eq!(told.try_recv(), Ok(Ok(())));
+        // Late news and the end of the recording say nothing more.
+        assert!(!stage.unopened(show, "late".into(), START + 200 * MS));
+        stage.input(Input::Hide, START + 300 * MS);
+        rest(&mut stage, 300, 2_000);
+        drop(stage);
+        assert!(told.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_show_that_never_appears_says_why_and_leaves_nothing_behind() {
+        let mut stage = Stage::new(None);
+        let (opened, told) = listener();
+        let show = stage.open(&setup(REGION), opened);
+        stage.input(Input::Draw(Some(true)), START + 50 * MS);
+        assert!(stage.unopened(show, "asleep".into(), START + 100 * MS));
+        assert_eq!(told.try_recv(), Ok(Err("asleep".to_owned())));
+        assert!(stage.capsule_rect().is_none());
+        assert_eq!(stage.surface.last(), Some(&Surface::Hide));
+        assert!(!stage.drawing.active(START + 100 * MS));
+        assert!(!takes(&regions(stage), MIDDLE));
+    }
+
+    #[test]
+    fn replacing_hiding_or_ending_a_show_before_it_opened_answers_it() {
+        let ends: [fn(&mut Stage); 3] = [
+            |stage| {
+                stage.input(Input::Hide, START + 50 * MS);
+            },
+            |stage| state(stage, Phase::Idle, 50),
+            |stage| {
+                stage.open(&setup(WHOLE), unheard());
+            },
+        ];
+        for (index, end) in ends.into_iter().enumerate() {
+            let mut stage = Stage::new(None);
+            let (opened, told) = listener();
+            let show = stage.open(&setup(REGION), opened);
+            end(&mut stage);
+            assert!(matches!(told.try_recv(), Ok(Err(_))), "end {index}");
+            stage.presented(show);
+            assert!(told.try_recv().is_err(), "end {index}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_shows_first_frame_does_not_answer_the_next() {
+        let mut stage = Stage::new(None);
+        let first = stage.open(&setup(REGION), unheard());
+        let (opened, told) = listener();
+        let second = stage.open(&setup(REGION), opened);
+        stage.presented(first);
+        assert!(!stage.unopened(first, "late".into(), START));
+        assert!(told.try_recv().is_err());
+        stage.presented(second);
+        assert_eq!(told.try_recv(), Ok(Ok(())));
+    }
+
+    #[test]
+    fn an_app_that_ends_still_answers() {
+        let mut stage = Stage::new(None);
+        let (opened, told) = listener();
+        stage.open(&setup(REGION), opened);
+        drop(stage);
+        assert!(matches!(told.try_recv(), Ok(Err(_))));
+    }
+
+    #[test]
+    fn clearing_leaves_nothing_on_screen_at_once() {
+        let mut stage = recording(REGION);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        stage.press([0.0, 0.0], START + 1_100 * MS);
+        glide(&mut stage, [0.0, 0.0], [90.0, 90.0], 1_100);
+        stage.clear(START + 1_400 * MS);
+        assert!(stage.capsule_rect().is_none(), "no ending and no fade");
+        assert_eq!(stage.finish(START + 1_500 * MS).len(), 1);
+        let off = Output::Drawing {
+            active: false,
+            pen: false,
+        };
+        assert_eq!(stage.out.last(), Some(&off));
+        let mut runtime = hosted(stage);
+        runtime.frame(0.016);
+        assert!(runtime.instances().is_empty());
+        assert!(runtime.hit_regions().is_empty());
+    }
+
+    #[test]
+    fn a_clear_during_an_ending_takes_the_message_away() {
+        let mut stage = recording(REGION);
+        state(&mut stage, Phase::Done, 1_000);
+        rest(&mut stage, 1_000, 1_500);
+        assert!(stage.capsule_rect().is_some());
+        stage.clear(START + 1_500 * MS);
+        assert!(stage.capsule_rect().is_none());
+        // Nothing is left that could still be waiting to hide the next show.
+        stage.open(&setup(REGION), unheard());
+        rest(&mut stage, 1_600, 6_000);
+        assert!(stage.capsule_rect().is_some());
+        assert!(!stage.surface.contains(&Surface::Hide));
     }
 }

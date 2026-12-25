@@ -12,6 +12,7 @@ use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::model::{Button, InkColor, Rect, Target, Tool};
 use crate::capture::protocol::{CaptureResult, KeyDisplay, Phase, Progress, State};
 
+use super::opening::Opened;
 use super::stage::{self, Backdrop, Stage};
 use super::{CaptureOverlay, Input, KeyLabel, Setup, install};
 
@@ -79,28 +80,34 @@ fn obey(overlay: &CaptureOverlay, line: &str) -> Result<()> {
     };
     match words.first().copied().unwrap_or_default() {
         // show OUTPUT x y w h  ox oy ow oh scale
-        "show" => overlay.show(Setup {
-            target: Target {
-                output: (*words.get(1).context("no output")?).to_owned(),
-                frame: Rect {
-                    x: number(2)?,
-                    y: number(3)?,
-                    width: number(4)?,
-                    height: number(5)?,
+        "show" => overlay.show(
+            Setup {
+                target: Target {
+                    output: (*words.get(1).context("no output")?).to_owned(),
+                    frame: Rect {
+                        x: number(2)?,
+                        y: number(3)?,
+                        width: number(4)?,
+                        height: number(5)?,
+                    },
+                    scale: number(10)?,
+                    ..Target::default()
                 },
-                scale: number(10)?,
-                ..Target::default()
+                output: Rect {
+                    x: number(6)?,
+                    y: number(7)?,
+                    width: number(8)?,
+                    height: number(9)?,
+                },
+                clock: CaptureClock::new(at_ns),
+                keys: KeyDisplay::Shortcuts,
+                can_draw: true,
             },
-            output: Rect {
-                x: number(6)?,
-                y: number(7)?,
-                width: number(8)?,
-                height: number(9)?,
+            move |opened| {
+                let after = (monotonic_ns() - at_ns) / MS;
+                println!("opened after {after} ms: {opened:?}");
             },
-            clock: CaptureClock::new(at_ns),
-            keys: KeyDisplay::Shortcuts,
-            can_draw: true,
-        }),
+        ),
         "keydown" => overlay.send(Input::DrawKey {
             pressed: true,
             at_ns,
@@ -130,6 +137,9 @@ fn obey(overlay: &CaptureOverlay, line: &str) -> Result<()> {
         }
         "finish" => println!("finished {:?}", overlay.finish()),
         "done" => overlay.send(phase(Phase::Done)),
+        "clear" => overlay.clear(move || {
+            println!("gone after {} ms", (monotonic_ns() - at_ns) / MS);
+        }),
         "hide" => overlay.send(Input::Hide),
         "presents" => println!("presents {}", overlay.presents()),
         "" => {}
@@ -167,7 +177,7 @@ impl<'a> Play<'a> {
         const OUTPUT: (f64, f64) = (2560.0, 180.0);
         stage.backdrop = Some(backdrop);
         stage.dark = Some(backdrop != Backdrop::Light);
-        stage.open(&Setup {
+        let setup = Setup {
             target: Target {
                 frame: Rect {
                     x: OUTPUT.0 + x,
@@ -187,7 +197,8 @@ impl<'a> Play<'a> {
             clock: CaptureClock::new(START_NS),
             keys,
             can_draw: true,
-        });
+        };
+        stage.open(&setup, Opened::new(|_| {}));
         let mut play = Self {
             stage,
             now_ns: START_NS,
@@ -490,6 +501,22 @@ const SCENES: &[Scene] = &[
     }),
     ("pin", |s| {
         one_tool(s, Tool::Pin, InkColor::Blue, REGION, true)
+    }),
+    ("pin-edges", |s| {
+        let mut play = Play::new(s, REGION, Backdrop::Light);
+        play.pen();
+        play.use_tool(Tool::Pin, InkColor::Red);
+        for spot in [
+            [1.0, 1.0],
+            [480.0, 1.0],
+            [1.0, 280.0],
+            [958.0, 1.0],
+            [480.0, 280.0],
+            [958.0, 558.0],
+        ] {
+            play.draw([spot], false);
+        }
+        play.wait(300);
     }),
     ("pen-whole", |s| {
         one_tool(s, Tool::Pen, InkColor::Red, WHOLE, true)
