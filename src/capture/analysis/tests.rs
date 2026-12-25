@@ -139,6 +139,36 @@ fn each_mark_and_the_scroll_get_a_keyframe_cropped_to_their_window() {
     assert_eq!(label.as_deref(), Some("Editor + Browser"));
 }
 
+/// Both clicks come before the midpoint between their keyframes.
+#[test]
+fn each_click_is_cropped_in_its_own_keyframe() {
+    let session = Session {
+        duration_ms: 3_000,
+        target: target(TargetMode::Display, 1920.0, 1080.0),
+        events: vec![click(900, 0.1, 0.1), click(1_300, 0.9, 0.9)],
+        ..Session::default()
+    };
+    let mut candidates = Candidates::new(&session.target);
+    for i in 0..=15 {
+        let t = i * CANDIDATE_INTERVAL_MS;
+        let mut frame = solid(t, 640, 360, 245);
+        if t >= 1_000 {
+            fill(&mut frame, [0.02, 0.02, 0.32, 0.32], [20; 3], 1.0);
+        }
+        if t >= 1_400 {
+            fill(&mut frame, [0.68, 0.68, 0.98, 0.98], [20; 3], 1.0);
+        }
+        candidates.push(&frame);
+    }
+    let options = Options::default();
+    let analysis = analyse(&session, &Transcript::default(), &candidates, &options);
+    let times: Vec<_> = analysis.keyframes.iter().map(|k| k.t).collect();
+    assert_eq!(times, [1_200, 1_600]);
+    let crops: Vec<_> = analysis.crops.iter().map(|c| c.rect).collect();
+    assert!(crops[0][0] < 0.1 && crops[0][2] < 0.6, "{crops:?}");
+    assert!(crops[1][2] > 0.9 && crops[1][0] > 0.4, "{crops:?}");
+}
+
 #[test]
 fn auto_crop_can_be_off_and_leaves_window_recordings_alone() {
     let mut session = session();

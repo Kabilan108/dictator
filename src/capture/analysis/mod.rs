@@ -88,6 +88,7 @@ pub fn analyse(
             marks: (0..marks.len())
                 .filter(|&i| mark_on_keyframe(&marks[i], &s.keyframe))
                 .collect(),
+            action: s.action.clone(),
         })
         .collect();
     // A crop bug must never cost the recording: fall back to the full frames.
