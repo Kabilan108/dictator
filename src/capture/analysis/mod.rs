@@ -24,7 +24,8 @@ pub use candidates::{CANDIDATE_EDGE, CANDIDATE_INTERVAL_MS, Candidates};
 pub use ink::{INK_FADE_MS, INK_HOLD_MS, OverlayLook};
 pub use keyframes::{MAX_KEYFRAMES, keyframe_budget, said_per_keyframe};
 pub use sketch::{
-    describe_event, describe_mark, mark_on_keyframe, marks_of, marks_on, settled_events,
+    COALESCE_MS, describe_event, describe_mark, mark_on_keyframe, marks_of, marks_on,
+    settled_events,
 };
 
 #[derive(Clone, Debug, PartialEq)]

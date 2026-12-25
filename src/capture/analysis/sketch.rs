@@ -547,7 +547,8 @@ pub fn marks_on<'a>(keyframe: &Keyframe, marks: &'a [Mark]) -> Vec<&'a Mark> {
     shown
 }
 
-const SCROLL_COALESCE_MS: u64 = 1_500;
+/// Events further apart than this are never joined.
+pub const COALESCE_MS: u64 = 1_500;
 const CLICK_COALESCE_MS: u64 = 650;
 
 fn coalesces_with(previous: &Event, event: &Event) -> bool {
@@ -571,7 +572,7 @@ fn coalesces_with(previous: &Event, event: &Event) -> bool {
                 && (x1 - x0).hypot(y1 - y0) <= 0.03
         }
         (Event::Scroll { t: a, .. }, Event::Scroll { t: b, .. }) => {
-            b.saturating_sub(*a) < SCROLL_COALESCE_MS
+            b.saturating_sub(*a) < COALESCE_MS
         }
         _ => false,
     }
@@ -586,8 +587,7 @@ pub fn settled_events(events: &[Event]) -> Vec<Event> {
     for mut event in sorted {
         let now = event.time();
         // A burst collapses as it grows, so few events are ever this recent.
-        let recent =
-            settled.partition_point(|e| now.saturating_sub(e.time()) >= SCROLL_COALESCE_MS);
+        let recent = settled.partition_point(|e| now.saturating_sub(e.time()) >= COALESCE_MS);
         if let Some(i) = settled[recent..]
             .iter()
             .rposition(|previous| coalesces_with(previous, &event))
@@ -1438,6 +1438,7 @@ mod tests {
             reason: crate::capture::model::KeyframeReason::Mark,
             file: "frames/frame-01.png".into(),
             event: String::new(),
+            action_t: None,
             said: None,
             mark_id: Some("m2".into()),
             crop: None,

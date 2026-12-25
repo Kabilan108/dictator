@@ -306,6 +306,10 @@ pub struct Keyframe {
     pub reason: KeyframeReason,
     pub file: String,
     pub event: String,
+    /// The time of the event it was picked to show: a click, drag, key press
+    /// or app switch. For a double click, that of the last press.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_t: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

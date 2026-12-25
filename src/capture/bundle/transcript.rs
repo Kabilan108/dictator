@@ -17,6 +17,12 @@ use crate::capture::model::{TimedText, Transcript};
 /// every further piece would wait out the same timeout.
 const GIVE_UP_AFTER: usize = 2;
 
+const SEGMENT_DRIFT_MS: u64 = 300;
+
+/// Bounds the memory a reply can ask for. Five minutes of fast speech is a
+/// tenth of it.
+const MAX_ALIGNMENT: usize = 10_000_000;
+
 /// The speech-to-text provider a capture uses.
 pub struct Narrator {
     client: WhisperClient,
@@ -138,40 +144,33 @@ fn clip(speech: &[(u64, u64)], (from, to): (u64, u64)) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// A provider's reply for one chunk, on the capture's clock. Words are spread
-/// over any segment that came without their times.
+/// A provider's reply for one chunk, on the capture's clock.
 fn timed(reply: TimedTranscription, chunk: (u64, u64), speech: &[(u64, u64)]) -> Transcript {
     let text = reply.text.trim().to_owned();
     let listed = on_clock(&reply.words, chunk);
-    let heard = normalized(&join_words(&listed));
-    let mut estimated = false;
-    let mut words = listed.clone();
-    for segment in &reply.segments {
-        let nested = on_clock(&segment.words, chunk);
-        if !nested.is_empty() {
-            if listed.is_empty() {
-                words.extend(nested);
-            }
-            continue;
+    let mut tokens = Vec::new();
+    let mut heard: Vec<Heard> = Vec::new();
+    for (index, segment) in reply.segments.iter().enumerate() {
+        if let Some(span) = on_clock(std::slice::from_ref(&segment.span), chunk).pop() {
+            tokens.extend(tokens_of(&span.text, index, (span.t0, span.t1)));
         }
-        let Some(span) = on_clock(std::slice::from_ref(&segment.span), chunk).pop() else {
-            continue;
-        };
-        let has_words = listed
-            .iter()
-            .any(|word| (span.t0..=span.t1).contains(&((word.t0 + word.t1) / 2)));
-        if has_words || heard.contains(&normalized(&span.text)) {
-            continue;
+        if listed.is_empty() {
+            let nested = on_clock(&segment.words, chunk);
+            heard.extend(nested.into_iter().map(|word| Heard::new(word, Some(index))));
         }
-        words.extend(spread_words(&span.text, &[(span.t0, span.t1)]));
-        estimated = true;
     }
-    if words.is_empty() {
-        words = spread_words(&text, speech);
-        estimated = !words.is_empty();
-    }
-    words.sort_by_key(|word| word.t0);
-    let words = restore_punctuation(&text, words);
+    heard.extend(listed.into_iter().map(|word| Heard::new(word, None)));
+    let (words, estimated) = if heard.is_empty() && tokens.is_empty() {
+        let words = spread_words(&text, speech);
+        let estimated = !words.is_empty();
+        (words, estimated)
+    } else {
+        let (words, missing) = align(&tokens, heard);
+        // The whole text may say more than the segments, or there are none.
+        let heard = words.into_iter().map(|word| Heard::new(word, None));
+        let (words, more) = align(&tokens_of(&text, 0, chunk), heard.collect());
+        (words, missing || more)
+    };
     Transcript {
         text: if text.is_empty() {
             join_words(&words)
@@ -183,6 +182,168 @@ fn timed(reply: TimedTranscription, chunk: (u64, u64), speech: &[(u64, u64)]) ->
         words,
         ..Transcript::default()
     }
+}
+
+/// A word of the text, with the segment it is in.
+struct Token {
+    text: String,
+    normalized: String,
+    segment: usize,
+    span: (u64, u64),
+}
+
+/// A word with its time, and the segment it came in if the provider said.
+struct Heard {
+    word: TimedText,
+    normalized: String,
+    segment: Option<usize>,
+}
+
+impl Heard {
+    fn new(word: TimedText, segment: Option<usize>) -> Self {
+        Self {
+            normalized: normalized(&word.text),
+            word,
+            segment,
+        }
+    }
+
+    fn middle(&self) -> u64 {
+        (self.word.t0 + self.word.t1) / 2
+    }
+
+    /// Whether this can be a word of the token's segment. Word and segment
+    /// times drift apart a little.
+    fn fits(&self, token: &Token) -> bool {
+        let (from, to) = token.span;
+        self.segment.map_or_else(
+            || {
+                (from.saturating_sub(SEGMENT_DRIFT_MS)..=to + SEGMENT_DRIFT_MS)
+                    .contains(&self.middle())
+            },
+            |segment| segment == token.segment,
+        )
+    }
+
+    fn is(&self, token: &Token) -> bool {
+        self.normalized == token.normalized && self.fits(token)
+    }
+}
+
+/// Punctuation on its own stays with the word before it.
+fn tokens_of(text: &str, segment: usize, span: (u64, u64)) -> Vec<Token> {
+    let mut tokens: Vec<Token> = Vec::new();
+    for word in text.split_whitespace() {
+        let normalized = normalized(word);
+        match tokens.last_mut() {
+            Some(last) if normalized.is_empty() => {
+                last.text.push(' ');
+                last.text.push_str(word);
+            }
+            _ => tokens.push(Token {
+                text: word.to_owned(),
+                normalized,
+                segment,
+                span,
+            }),
+        }
+    }
+    tokens
+}
+
+/// Gives every word of the text a time, and says whether some had to be
+/// estimated. The text is what the provider means: its words drop punctuation
+/// and glossary spellings, and sometimes whole words, and an instruction
+/// without its "not" is the opposite one. Words only the times have are kept.
+fn align(tokens: &[Token], mut heard: Vec<Heard>) -> (Vec<TimedText>, bool) {
+    heard.sort_by_key(|heard| heard.word.t0);
+    let (rows, columns) = (heard.len() + 1, tokens.len() + 1);
+    if tokens.is_empty() || rows.saturating_mul(columns) > MAX_ALIGNMENT {
+        return (heard.into_iter().map(|heard| heard.word).collect(), false);
+    }
+    // The most words in common from each pair of places to the end.
+    let mut common = vec![0_u32; rows * columns];
+    for row in (0..heard.len()).rev() {
+        for column in (0..tokens.len()).rev() {
+            let at = row * columns + column;
+            common[at] = if heard[row].is(&tokens[column]) {
+                common[at + columns + 1] + 1
+            } else {
+                common[at + columns].max(common[at + 1])
+            };
+        }
+    }
+
+    let mut out: Vec<TimedText> = Vec::new();
+    let mut estimated = false;
+    let (mut row, mut column) = (0, 0);
+    loop {
+        let (from_row, from_column) = (row, column);
+        while row < heard.len() && column < tokens.len() && !heard[row].is(&tokens[column]) {
+            let at = row * columns + column;
+            if common[at + columns] >= common[at + 1] {
+                row += 1;
+            } else {
+                column += 1;
+            }
+        }
+        let matched = row < heard.len() && column < tokens.len();
+        if !matched {
+            (row, column) = (heard.len(), tokens.len());
+        }
+        let next = heard.get(row).map(|heard| heard.word.t0);
+        estimated |= fill(
+            &tokens[from_column..column],
+            &heard[from_row..row],
+            next,
+            &mut out,
+        );
+        if !matched {
+            return (out, estimated);
+        }
+        out.push(TimedText {
+            text: tokens[column].text.clone(),
+            ..heard[row].word
+        });
+        (row, column) = (row + 1, column + 1);
+    }
+}
+
+/// Adds what lies between two words that match. Where text and times say
+/// different things, the text takes those times; where there are no times, it
+/// is spread over what is left of its segment, which gives `true`.
+fn fill(tokens: &[Token], heard: &[Heard], next: Option<u64>, out: &mut Vec<TimedText>) -> bool {
+    let previous = out.last().map_or(0, |word| word.t1);
+    let mut used = vec![false; heard.len()];
+    let mut between: Vec<TimedText> = Vec::new();
+    let mut estimated = false;
+    for run in tokens.chunk_by(|a, b| a.segment == b.segment) {
+        let text = run
+            .iter()
+            .map(|token| token.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut times: Option<(u64, u64)> = None;
+        for (heard, used) in heard.iter().zip(&mut used) {
+            if !*used && heard.fits(&run[0]) {
+                *used = true;
+                let (from, to) = times.unwrap_or((heard.word.t0, heard.word.t1));
+                times = Some((from, to.max(heard.word.t1)));
+            }
+        }
+        let span = times.unwrap_or_else(|| {
+            estimated = true;
+            let (from, to) = run[0].span;
+            let from = from.max(previous);
+            (from, to.min(next.unwrap_or(to)).max(from))
+        });
+        between.extend(spread_words(&text, &[span]));
+    }
+    let extra = heard.iter().zip(used).filter(|(_, used)| !used);
+    between.extend(extra.map(|(heard, _)| heard.word.clone()));
+    between.sort_by_key(|word| word.t0);
+    out.extend(between);
+    estimated
 }
 
 /// Spans in seconds from the chunk's start, as capture time inside the chunk.
@@ -199,45 +360,6 @@ fn on_clock(spans: &[TimedSpan], (from, to): (u64, u64)) -> Vec<TimedText> {
         })
         .collect();
     out.sort_by_key(|span| span.t0);
-    out
-}
-
-/// Whisper's word list drops punctuation that its text has, and the summary
-/// breaks speech at punctuation. Takes the words from the text when both say
-/// the same thing, and leaves them alone when they don't.
-fn restore_punctuation(text: &str, words: Vec<TimedText>) -> Vec<TimedText> {
-    let mut out: Vec<TimedText> = Vec::with_capacity(words.len());
-    let mut rest = words.iter().peekable();
-    for token in text.split_whitespace() {
-        let target = normalized(token);
-        if target.is_empty() {
-            if let Some(last) = out.last_mut() {
-                last.text.push(' ');
-                last.text.push_str(token);
-            }
-            continue;
-        }
-        let mut heard = String::new();
-        let mut span: Option<(u64, u64)> = None;
-        while heard.len() < target.len() {
-            let Some(word) = rest.next() else {
-                return words;
-            };
-            heard.push_str(&normalized(&word.text));
-            span = Some((span.map_or(word.t0, |(t0, _)| t0), word.t1));
-        }
-        let (true, Some((t0, t1))) = (heard == target, span) else {
-            return words;
-        };
-        out.push(TimedText {
-            t0,
-            t1,
-            text: token.to_owned(),
-        });
-    }
-    if rest.any(|word| !normalized(&word.text).is_empty()) {
-        return words;
-    }
     out
 }
 
@@ -376,13 +498,30 @@ mod tests {
     }
 
     #[test]
-    fn words_that_disagree_with_the_text_are_kept_as_heard() {
-        let words = spread_words("open dictator now", &[(0, 300)]);
-        assert_eq!(
-            restore_punctuation("Open Dictaphone now.", words.clone()),
-            words
-        );
-        assert_eq!(restore_punctuation("Open dictator", words.clone()), words);
+    fn the_text_corrects_words_and_words_it_lacks_are_kept() {
+        let said = |text: &str, words: &str| {
+            let heard = spread_words(words, &[(0, 1_000)])
+                .into_iter()
+                .map(|word| Heard::new(word, None))
+                .collect();
+            let (words, estimated) = align(&tokens_of(text, 0, (0, 1_000)), heard);
+            assert!(words.is_sorted_by_key(|word| word.t0), "{words:?}");
+            (join_words(&words), estimated)
+        };
+        for (text, words, expected) in [
+            (
+                "Open Dictator now.",
+                "open dictate her now",
+                "Open Dictator now.",
+            ),
+            ("Delete it.", "do not delete it", "do not Delete it."),
+            ("Wait — stop.", "wait stop", "Wait — stop."),
+            ("", "as heard", "as heard"),
+        ] {
+            assert_eq!(said(text, words), (expected.to_owned(), false), "{text}");
+        }
+        assert_eq!(said("Never do it.", "do it"), ("Never do it.".into(), true));
+        assert_eq!(said("Do it, not.", "do it"), ("Do it, not.".into(), true));
     }
 
     #[tokio::test]
@@ -527,6 +666,69 @@ mod tests {
                 expected
             );
             assert!(transcript.estimated);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_word_missing_from_the_times_is_never_lost() {
+        let nested = r#"{"text":"Do not delete it.","segments":[
+            {"start":0.0,"end":2.0,"text":"Do not delete it.","words":[
+              {"start":0.1,"end":0.3,"word":"Do"},{"start":0.9,"end":1.3,"word":"delete"},
+              {"start":1.4,"end":1.6,"word":"it."}]}]}"#;
+        let listed = r#"{"text":"Do not delete it.","words":[
+            {"start":0.1,"end":0.3,"word":"Do"},{"start":0.9,"end":1.3,"word":"delete"},
+            {"start":1.4,"end":1.6,"word":"it"}],
+            "segments":[{"start":0.0,"end":2.0,"text":"Do not delete it."}]}"#;
+        let no_segments = r#"{"text":"Do not delete it.","words":[
+            {"start":0.1,"end":0.3,"word":"Do"},{"start":0.9,"end":1.3,"word":"delete"},
+            {"start":1.4,"end":1.6,"word":"it"}]}"#;
+        for reply in [nested, listed, no_segments] {
+            let provider = Provider::start(vec![Reply::ok(reply)]);
+            let transcript = transcribe(&provider, &wav(2_000, &[(0, 2_000)])).await;
+            assert_eq!(
+                spans(&transcript.words),
+                [
+                    (100, 300, "Do"),
+                    (300, 900, "not"),
+                    (900, 1_300, "delete"),
+                    (1_400, 1_600, "it.")
+                ]
+            );
+            assert!(transcript.estimated);
+            assert_eq!(transcript.segments[0].text, "Do not delete it.");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_word_keeps_its_place_when_there_is_no_gap_for_it() {
+        let provider = Provider::start(vec![Reply::ok(
+            r#"{"text":"Do not delete.","segments":[{"start":0.0,"end":1.0,"text":"Do not delete.",
+            "words":[{"start":0.0,"end":0.4,"word":"Do"},{"start":0.4,"end":1.0,"word":"delete."}]}]}"#,
+        )]);
+        let transcript = transcribe(&provider, &wav(1_000, &[(0, 1_000)])).await;
+        assert_eq!(join_words(&transcript.words), "Do not delete.");
+    }
+
+    #[tokio::test]
+    async fn a_phrase_said_twice_is_kept_twice_where_it_was_said() {
+        for words in [
+            r#""words":[{"start":2.0,"end":2.4,"word":"Stop"},{"start":2.5,"end":2.8,"word":"it"}],"segments":[
+              {"start":0.0,"end":0.7,"text":"Stop it."},{"start":2.0,"end":3.0,"text":"Stop it."}]"#,
+            r#""segments":[{"start":0.0,"end":0.7,"text":"Stop it."},{"start":2.0,"end":3.0,"text":"Stop it.",
+              "words":[{"start":2.0,"end":2.4,"word":"Stop"},{"start":2.5,"end":2.8,"word":"it."}]}]"#,
+        ] {
+            let reply = format!(r#"{{"text":"Stop it. Stop it.",{words}}}"#);
+            let provider = Provider::start(vec![Reply::ok(&reply)]);
+            let transcript = transcribe(&provider, &wav(3_000, &[(0, 3_000)])).await;
+            assert_eq!(
+                spans(&transcript.words),
+                [
+                    (0, 400, "Stop"),
+                    (400, 700, "it."),
+                    (2_000, 2_400, "Stop"),
+                    (2_500, 2_800, "it.")
+                ]
+            );
         }
     }
 
