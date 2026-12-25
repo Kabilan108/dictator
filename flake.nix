@@ -62,8 +62,8 @@
             # its `source` in Cargo.lock. Bump both with the `rev` in
             # Cargo.toml: copy the new source, set the hash to lib.fakeHash,
             # build, and take the hash the error prints.
-            outputHashes."git+https://github.com/anomalyco/rune.git?rev=4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00#4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00" =
-              "sha256-7XrJm3glNR9hrp4VfBL1w93lOuCk9sT5wlCIJ5wIQm0=";
+            outputHashes."git+https://github.com/anomalyco/rune.git?rev=e63ebe867d439027cacc81372c9931802c8ef512#e63ebe867d439027cacc81372c9931802c8ef512" =
+              "sha256-FYfNc7B1JPNjSvM4Ars/Hkoz1ysXtpIydR6kRg/oCEE=";
             # Rune vendors patched crates with cargo's Cargo.toml.orig beside
             # their manifests, and crane lists every crate in the checkout with
             # `cargo package`, which refuses that file name.

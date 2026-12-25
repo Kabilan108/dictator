@@ -121,24 +121,17 @@ pub fn run(options: OsdOptions) -> Result<()> {
         .windowless();
     let island = Island::new(dark, placement, Feed::start(options.socket));
     let overlay = app.overlay(
-        OverlaySpec {
-            name: "dictator-osd",
-            size: view::SURFACE,
-            edge: placement.edge(),
-            margin: 0.0,
-            align: Align::Center,
-            inset: 0.0,
-            interactive: false,
-            view: view::view,
-        }
-        .options(OverlayOptions {
-            input: OverlayInput::None,
-            prewarm: true,
-            ..OverlayOptions::default()
-        })
-        .poll(poll)
-        .setup(setup)
-        .release_gpu_after(GPU_IDLE),
+        OverlaySpec::new("dictator-osd", view::SURFACE, view::view)
+            .edge(placement.edge())
+            .align(Align::Center)
+            .options(OverlayOptions {
+                input: OverlayInput::None,
+                prewarm: true,
+                ..OverlayOptions::default()
+            })
+            .poll(poll)
+            .setup(setup)
+            .release_gpu_after(GPU_IDLE),
         island,
     );
     let this = overlay.clone();
@@ -148,7 +141,7 @@ pub fn run(options: OsdOptions) -> Result<()> {
 
 fn spec() -> AppSpec<Island> {
     AppSpec {
-        title: "Dictator OSD",
+        title: "Dictator OSD".into(),
         size: view::SURFACE,
         min_size: None,
         init: || demo(None, Placement::default()),

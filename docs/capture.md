@@ -31,7 +31,10 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
   default) and `all` (typed text too). `all` can show passwords, so it is
   chosen per recording, never remembered, and the capsule says it is on.
 - Key events the mode does not show are dropped in memory. They are never
-  logged or written to a bundle.
+  logged or written to a bundle. `Event` and `Session` can hold shown text, so
+  never print them with `{:?}`.
+- Locking the session or suspending pauses the recording, so nothing typed at a
+  lock screen is ever read into a capture.
 - Niri only for windows and outputs.
 
 ## Clock

@@ -37,12 +37,15 @@ tract-onnx = { version = "=0.23.11", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["json", "fmt", "std", "registry"] }
 uuid = { version = "1", features = ["v4"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-rune = { git = "https://github.com/anomalyco/rune.git", rev = "4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00", optional = true }
-rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00", optional = true }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00", optional = true }
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "e63ebe867d439027cacc81372c9931802c8ef512", optional = true }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "e63ebe867d439027cacc81372c9931802c8ef512", optional = true }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "e63ebe867d439027cacc81372c9931802c8ef512", optional = true }
 futures-util = { version = "0.3", default-features = false }
 unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
+xkbcommon = { version = "0.9", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -58,7 +61,7 @@ lto = "thin"
 default = []
 gui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode"]
 # Screen capture without its on-screen parts; `dictator-capture` needs both.
-capture = []
+capture = ["dep:wayland-client", "dep:wayland-protocols", "dep:xkbcommon"]
 
 [[bin]]
 name = "dictator-gui"
@@ -73,4 +76,10 @@ required-features = ["gui"]
 [[bin]]
 name = "dictator-capture"
 path = "src/bin/dictator-capture.rs"
+required-features = ["gui", "capture"]
+
+# The picker alone: `--snap out.png --scene <name>` draws a still.
+[[example]]
+name = "capture-picker"
+path = "src/gui/capture/picker/example.rs"
 required-features = ["gui", "capture"]

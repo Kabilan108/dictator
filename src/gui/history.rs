@@ -179,7 +179,7 @@ fn list_row(p: Paint, recording: &Recording, selected: bool) -> El {
     } else {
         item.hover(p.k.c.hover)
     };
-    item.on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+    item.on_press(move |ui: &mut Ui, tx: &mut Tx| {
         if !selected {
             tx.instant();
             ui.select_recording(id);
