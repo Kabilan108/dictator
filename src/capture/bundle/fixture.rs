@@ -515,7 +515,7 @@ pub fn build_in(library: &Library) -> Built {
         },
         &Tools {
             movie: &Screen,
-            narrator: Some(&provider.narrator()),
+            narrator: Ok(&provider.narrator()),
         },
         &CancellationToken::new(),
         &|_| {},

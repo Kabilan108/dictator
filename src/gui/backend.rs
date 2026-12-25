@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -279,6 +280,8 @@ pub enum Reply {
 pub struct Backend {
     request_tx: Sender<Request>,
     reply_rx: Receiver<Reply>,
+    /// Requests the worker has not answered; each gets one reply.
+    unanswered: Cell<usize>,
     pub managed_settings: ManagedSettings,
 }
 
@@ -305,12 +308,19 @@ impl Backend {
         Self {
             request_tx,
             reply_rx,
+            unanswered: Cell::new(0),
             managed_settings,
         }
     }
 
     pub fn send(&self, request: Request) {
-        let _ = self.request_tx.send(request);
+        if self.request_tx.send(request).is_ok() {
+            self.unanswered.set(self.unanswered.get() + 1);
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.unanswered.get() == 0
     }
 
     pub fn drain(&self) -> Vec<Reply> {
@@ -318,6 +328,8 @@ impl Backend {
         while let Ok(reply) = self.reply_rx.try_recv() {
             replies.push(reply);
         }
+        let left = self.unanswered.get().saturating_sub(replies.len());
+        self.unanswered.set(left);
         replies
     }
 }

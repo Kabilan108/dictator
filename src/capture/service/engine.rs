@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::jobs::{self, Failure};
-use super::journal::{Entry, Journals, Reached};
+use super::journal::{Content, Entry, Journals, Reached};
 use super::machine::{
     After, Effect, Info, JobContext, JobId, JobOutput, Machine, Now, Recovered, Run, sentences,
 };
@@ -39,12 +39,44 @@ const CHECKPOINT: Duration = if cfg!(test) {
 };
 /// How often the settings, and a finished recording's file, are checked.
 const REVIEW: Duration = Duration::from_secs(2);
-/// Finishing the movie comes first in a shutdown, but not at any price.
-const SHUTDOWN_LIMIT: Duration = Duration::from_secs(45);
 const MAX_RECOVERIES: u32 = 2;
 
+/// How long work that nothing can interrupt may take.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Finishing a movie, which copies all of it at worst.
+    pub stop: Duration,
+    /// Without any progress on a bundle.
+    pub analysis: Duration,
+    /// Finishing up in a shutdown.
+    pub shut_down: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            stop: Duration::from_secs(5 * 60),
+            analysis: Duration::from_secs(10 * 60),
+            shut_down: Duration::from_secs(45),
+        }
+    }
+}
+
 pub(super) type Answer = Box<dyn FnOnce(Result<(), String>) + Send>;
-type Stopped = (Collected, Result<(Movie, PathBuf, u64), String>);
+type Finish = Result<(Movie, PathBuf, u64), NotFinished>;
+type Stopped = (Collected, Finish);
+
+pub(super) enum NotFinished {
+    /// It was paused from its first picture to its last.
+    Empty,
+    Failed(String),
+}
+
+impl From<String> for NotFinished {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
 
 pub(super) enum Msg {
     Command(Command, Answer),
@@ -106,6 +138,9 @@ pub(super) struct Engine {
     pub journals: Journals,
     pub tx: Sender<Msg>,
     pub publish: Box<dyn Fn(&State) + Send>,
+    limits: Limits,
+    /// When finishing or analysing last got anywhere.
+    moved: Instant,
     machine: Machine,
     last: Option<State>,
     active: Option<Active>,
@@ -134,6 +169,7 @@ impl Engine {
         journals: Journals,
         tx: Sender<Msg>,
         publish: Box<dyn Fn(&State) + Send>,
+        limits: Limits,
     ) -> Self {
         let settings_stamp = sources.stamp();
         let loaded = sources.load();
@@ -146,6 +182,8 @@ impl Engine {
             journals,
             tx,
             publish,
+            limits,
+            moved: Instant::now(),
             machine: Machine::new(loaded.settings),
             last: None,
             active: None,
@@ -162,13 +200,20 @@ impl Engine {
         }
     }
 
-    pub fn run(mut self, rx: &Receiver<Msg>) {
+    /// Fails when something got stuck for good. What it was working on is in
+    /// the journal, so ending the process and starting again is the way out.
+    pub fn run(mut self, rx: &Receiver<Msg>) -> Result<(), String> {
         self.announce();
         self.recover();
         loop {
             let msg = match rx.recv_timeout(self.wait()) {
                 Ok(msg) => Some(msg),
                 Err(RecvTimeoutError::Timeout) => {
+                    if let Some(stuck) = self.stuck() {
+                        warn!("{stuck}");
+                        self.shut_down(rx);
+                        return Err(stuck);
+                    }
                     self.tick();
                     self.announce();
                     continue;
@@ -182,6 +227,23 @@ impl Engine {
             self.announce();
         }
         self.shut_down(rx);
+        Ok(())
+    }
+
+    fn stuck(&self) -> Option<String> {
+        if self.machine.phase() != Phase::Processing {
+            return None;
+        }
+        let (what, limit) = match self.machine.pending() {
+            Some(_) => ("Finishing the recording", self.limits.stop),
+            None => ("Building the bundle", self.limits.analysis),
+        };
+        (self.moved.elapsed() > limit).then(|| {
+            format!(
+                "{what} got stuck for {} seconds, so the service starts again",
+                limit.as_secs()
+            )
+        })
     }
 
     fn now() -> Now {
@@ -320,10 +382,17 @@ impl Engine {
             }
             Msg::Stopped(run, stopped) => {
                 self.workers -= 1;
-                let stopped = self.keep(stopped);
-                self.machine.stopped(run, stopped)
+                match self.keep(stopped) {
+                    Ok(finished) => self.machine.stopped(run, Ok(finished)),
+                    Err(NotFinished::Failed(error)) => self.machine.stopped(run, Err(error)),
+                    Err(NotFinished::Empty) => {
+                        self.machine.nothing_recorded(run);
+                        Vec::new()
+                    }
+                }
             }
             Msg::Progress(run, progress) => {
+                self.moved = Instant::now();
                 self.machine.progress(run, progress);
                 Vec::new()
             }
@@ -450,7 +519,15 @@ impl Engine {
                 clock,
             } => self.finish(run, after, at_ns, clock),
             Effect::Discard => self.discard()?,
-            Effect::Analyse => self.analyse(run),
+            Effect::Analyse => return Ok(self.analyse(run)),
+            Effect::SkipBundle => {
+                if let Some(entry) = &mut self.entry {
+                    entry.journal.after = After::Keep;
+                    entry.save().map_err(|error| {
+                        format!("The bundle may still be built after a restart: {error:#}")
+                    })?;
+                }
+            }
             Effect::Settle => {
                 if let Some(entry) = self.entry.take() {
                     entry.remove();
@@ -609,6 +686,7 @@ impl Engine {
         }
         let start = started.map(|recording| {
             let start_ns = recording.start_ns();
+            self.began(start_ns);
             self.active = Some(Active {
                 recording,
                 input: None,
@@ -625,6 +703,18 @@ impl Engine {
             effects.extend(self.machine.died(run, reason, monotonic_ns()));
         }
         effects
+    }
+
+    fn began(&mut self, start_ns: u64) {
+        let now = Self::now();
+        let ago_ms = now.monotonic_ns.saturating_sub(start_ns) / 1_000_000;
+        let now_ms = u64::try_from(now.local.timestamp_millis()).unwrap_or_default();
+        let began = now_ms.saturating_sub(ago_ms);
+        self.machine.set_began(began);
+        if let Some(entry) = &mut self.entry {
+            entry.journal.spec.created_at_ms = began;
+            entry.save_or_warn();
+        }
     }
 
     /// Clears up after a start that was cancelled while it was starting.
@@ -649,6 +739,11 @@ impl Engine {
     }
 
     fn show(&mut self, run: Run, start_ns: u64) -> Vec<Effect> {
+        // Before anything that waits for the screen: pictures are held in
+        // memory until then. A lock during the start has paused it by now.
+        if let Some(active) = &mut self.active {
+            active.recording.begin();
+        }
         let Some(spec) = self.entry.as_ref().map(|entry| entry.journal.spec.clone()) else {
             return Vec::new();
         };
@@ -720,6 +815,7 @@ impl Engine {
     }
 
     fn finish(&mut self, run: Run, after: After, at_ns: u64, clock: CaptureClock) {
+        self.moved = Instant::now();
         let (Some(mut active), Some(entry)) = (self.active.take(), &mut self.entry) else {
             self.work(
                 "capture-stop",
@@ -748,26 +844,47 @@ impl Engine {
                 let finished = catch_unwind(AssertUnwindSafe(|| recording.stop()))
                     .unwrap_or_else(|_| Err("The recorder failed".to_string()));
                 let movie = finished.or_else(|error| {
-                    if !has_content(&spec) {
+                    if !std::fs::metadata(&spec.movie).is_ok_and(|file| file.len() > 0) {
                         return Err(error);
                     }
                     warn!("repairing a recording that did not finish: {error}");
                     recorder.recover(&spec).map_err(|_| {
                         sentences(&[
                             error,
-                            format!("What was recorded is in {}", spec.movie.display()),
+                            format!(
+                                "What was recorded is in {}, and the next start of the service \
+                                 tries to repair it",
+                                spec.movie.display()
+                            ),
                         ])
                     })
                 });
-                Ok((collected, movie.and_then(|movie| located(&spec, movie))))
+                let movie = movie.and_then(|movie| located(&spec, movie));
+                let empty = clock.elapsed_ms(at_ns) == 0 && !spec.movie.exists();
+                Ok((
+                    collected,
+                    movie.map_err(|error| match empty {
+                        true => NotFinished::Empty,
+                        false => NotFinished::Failed(error),
+                    }),
+                ))
             },
             move |stopped| Msg::Stopped(run, stopped),
         );
     }
 
     /// Puts a finished movie on record before anything else is tried.
-    fn keep(&mut self, stopped: Result<Stopped, String>) -> Result<(Movie, PathBuf, u64), String> {
-        let (collected, movie) = stopped?;
+    fn keep(&mut self, stopped: Result<Stopped, String>) -> Finish {
+        let (collected, movie) = match stopped {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                self.leave_for_later();
+                return Err(error.into());
+            }
+        };
+        if movie.is_err() {
+            self.leave_for_later();
+        }
         if let (Some(entry), Ok((movie, ..))) = (&mut self.entry, &movie) {
             entry.journal.reached = Reached::Finished;
             entry.journal.movie = Some(movie.clone());
@@ -779,6 +896,16 @@ impl Engine {
             });
         }
         movie
+    }
+
+    /// Keeps the journal of a movie that could not be finished, if there is
+    /// anything in it. The disk may have been full.
+    fn leave_for_later(&mut self) {
+        match self.entry.take() {
+            Some(entry) if entry.journal.content() == Content::None => entry.remove(),
+            Some(entry) => entry.save_or_warn(),
+            None => {}
+        }
     }
 
     /// Marks the recording as gone and leaves deleting it to a worker. Fails
@@ -817,12 +944,18 @@ impl Engine {
         );
     }
 
-    fn analyse(&mut self, run: Run) {
-        let Some(entry) = &self.entry else {
-            return;
-        };
+    fn analyse(&mut self, run: Run) -> Vec<Effect> {
+        self.moved = Instant::now();
         let provider = self.sources.narration();
-        let input = pipeline_input(entry, provider);
+        let Some(entry) = &mut self.entry else {
+            return self
+                .machine
+                .analysed(run, Err("the recording is gone".to_string()));
+        };
+        let input = match pipeline_input(entry, self.parts.pipeline.as_ref(), provider) {
+            Ok(input) => input,
+            Err(error) => return self.machine.analysed(run, Err(error)),
+        };
         if let Some(warning) = missing_transcript(&input) {
             self.machine.warn(warning);
         }
@@ -839,6 +972,7 @@ impl Engine {
             },
             move |analysed| Msg::Analysed(run, analysed),
         );
+        Vec::new()
     }
 
     fn job(&mut self, id: JobId, kind: JobKind, format: Option<ExportFormat>, context: JobContext) {
@@ -865,7 +999,7 @@ impl Engine {
         self.work(
             "capture-job",
             move || {
-                Ok(match kind {
+                let finished = match kind {
                     JobKind::Export => jobs::export(
                         exporter.as_ref(),
                         &context,
@@ -875,23 +1009,27 @@ impl Engine {
                     JobKind::Publish => {
                         jobs::publish(&settings.publish_command, &context, jobs::PUBLISH_LIMIT)
                     }
-                    JobKind::Meeting => {
-                        jobs::meeting(&settings.meeting_command, &context, jobs::MEETING_LIMIT)
-                    }
-                })
+                    // Handing a meeting over twice is worth a wait for the disk.
+                    JobKind::Meeting => entry
+                        .as_ref()
+                        .map_or(Ok(()), Entry::sync)
+                        .map_err(|error| not_noted(&error).into())
+                        .and_then(|()| {
+                            jobs::meeting(&settings.meeting_command, &context, jobs::MEETING_LIMIT)
+                        }),
+                };
+                Ok((entry.map(Box::new), finished))
             },
-            move |finished: Result<Result<JobOutput, Failure>, String>| {
-                let finished = finished.unwrap_or_else(|error| Err(Failure::uncertain(error)));
-                Msg::JobFinished(id, entry.map(Box::new), recording, finished)
+            move |worked| {
+                let (entry, finished) =
+                    worked.unwrap_or_else(|error| (None, Err(Failure::uncertain(error))));
+                Msg::JobFinished(id, entry, recording, finished)
             },
         );
     }
 
     /// On an error the journal stays where it was, for another try.
     fn record_hand_off(&mut self, context: &JobContext) -> Result<Entry, String> {
-        let not_recorded = |error| {
-            format!("The recording was not handed over, because that could not be noted: {error:#}")
-        };
         let mut entry = match self.entry.take() {
             Some(entry) => entry,
             None => {
@@ -902,7 +1040,7 @@ impl Engine {
                 let mut entry = self
                     .journals
                     .create(finished.spec, After::Keep)
-                    .map_err(not_recorded)?;
+                    .map_err(|error| not_noted(&error))?;
                 entry.journal.movie = Some(finished.movie);
                 entry
             }
@@ -913,7 +1051,7 @@ impl Engine {
         if let Err(error) = entry.save() {
             entry.journal.reached = before;
             self.entry = Some(entry);
-            return Err(not_recorded(error));
+            return Err(not_noted(&error));
         }
         Ok(entry)
     }
@@ -982,7 +1120,7 @@ impl Engine {
             warn!("{error}");
         }
         self.announce();
-        let deadline = Instant::now() + SHUTDOWN_LIMIT;
+        let deadline = Instant::now() + self.limits.shut_down;
         while self.workers > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             let Ok(msg) = rx.recv_timeout(left) else {
@@ -1042,7 +1180,12 @@ impl Engine {
             }
         }
         if let Some(mut entry) = self.entry.take() {
-            if entry.journal.reached == Reached::Recording && !has_content(&entry.journal.spec) {
+            let nothing_left = match entry.journal.reached {
+                Reached::Recording => entry.journal.content() == Content::None,
+                Reached::Finished => entry.journal.after == After::Keep,
+                Reached::HandingOff | Reached::Discarded => false,
+            };
+            if nothing_left {
                 entry.remove();
             } else {
                 entry.journal.clean = true;
@@ -1058,12 +1201,12 @@ impl Engine {
     }
 }
 
-fn not_deleted(error: anyhow::Error) -> String {
-    format!("The recording is being deleted, but would come back after a crash: {error:#}")
+fn not_noted(error: &anyhow::Error) -> String {
+    format!("The recording was not handed over, because that could not be noted: {error:#}")
 }
 
-fn has_content(spec: &RecordingSpec) -> bool {
-    std::fs::metadata(&spec.movie).is_ok_and(|file| file.len() > 0)
+fn not_deleted(error: anyhow::Error) -> String {
+    format!("The recording is being deleted, but would come back after a crash: {error:#}")
 }
 
 fn located(spec: &RecordingSpec, movie: Movie) -> Result<(Movie, PathBuf, u64), String> {
@@ -1073,12 +1216,27 @@ fn located(spec: &RecordingSpec, movie: Movie) -> Result<(Movie, PathBuf, u64), 
     Ok((movie, spec.movie.clone(), size))
 }
 
-fn pipeline_input(entry: &Entry, provider: Result<crate::utils::Config, String>) -> PipelineInput {
+/// Notes the bundle's folder before anything can be built in it.
+fn pipeline_input(
+    entry: &mut Entry,
+    pipeline: &dyn super::ports::Pipeline,
+    provider: Result<crate::utils::Config, String>,
+) -> Result<PipelineInput, String> {
+    let bundle = match &entry.journal.bundle {
+        Some(bundle) => bundle.clone(),
+        None => {
+            let bundle = pipeline.allocate(entry.journal.spec.created_at_ms)?;
+            entry.journal.bundle = Some(bundle.clone());
+            entry.save_or_warn();
+            bundle
+        }
+    };
     let journal = &entry.journal;
     let spec = &journal.spec;
     let movie = journal.movie.clone();
     let collected = journal.collected.clone().unwrap_or_default();
-    PipelineInput {
+    Ok(PipelineInput {
+        bundle,
         session: Session {
             created_at_ms: spec.created_at_ms,
             duration_ms: movie.as_ref().map_or(0, |movie| movie.duration_ms),
@@ -1095,7 +1253,7 @@ fn pipeline_input(entry: &Entry, provider: Result<crate::utils::Config, String>)
             .clone()
             .filter(|_| movie.is_some_and(|movie| movie.narrated)),
         provider,
-    }
+    })
 }
 
 fn missing_transcript(input: &PipelineInput) -> Option<String> {
@@ -1114,11 +1272,26 @@ fn recover(
     cancel: &CancellationToken,
 ) -> Result<Option<Recovery>, String> {
     let spec = entry.journal.spec.clone();
-    if entry.journal.reached != Reached::HandingOff && !has_content(&spec) {
-        entry.remove();
-        return Ok(None);
+    match entry.journal.content() {
+        Content::Some => {}
+        // A finished hand-off may well have moved it.
+        Content::None => {
+            entry.remove();
+            return Ok(None);
+        }
+        Content::Unreachable => {
+            return Err(format!(
+                "The recording {} cannot be reached at {}. It is recovered once the service \
+                 starts with that drive there",
+                spec.title,
+                spec.movie.display()
+            ));
+        }
     }
     let lost = |entry: Entry, reason: &str| {
+        if let Some(folder) = &entry.journal.bundle {
+            parts.pipeline.clear_unfinished(folder);
+        }
         entry.abandon();
         Err(sentences(&[
             format!("The recording {} could not be recovered", spec.title),
@@ -1140,7 +1313,20 @@ fn recover(
                 entry.journal.reached = Reached::Finished;
                 entry.save_or_warn();
             }
-            Ok(Err(error)) => return lost(entry, &error),
+            Ok(Err(error)) if error.useless => return lost(entry, &error.message),
+            Ok(Err(error)) => {
+                // It ended well, so it does not count towards the crashes.
+                entry.journal.attempts -= 1;
+                entry.save_or_warn();
+                return Err(sentences(&[
+                    format!("The recording {} could not be recovered yet", spec.title),
+                    error.message,
+                    format!(
+                        "It is in {} and is tried again when the service starts",
+                        spec.movie.display()
+                    ),
+                ]));
+            }
             Err(_) => return lost(entry, "The recorder failed"),
         }
     }
@@ -1166,15 +1352,30 @@ fn recover(
             .to_string(),
         );
     }
+    if entry.journal.after != After::Bundle
+        && let Some(folder) = &entry.journal.bundle
+    {
+        parts.pipeline.clear_unfinished(folder);
+    }
     let mut bundle = None;
     let mut clipboard = None;
     if entry.journal.after == After::Bundle {
-        let input = pipeline_input(&entry, sources.narration());
-        warnings.extend(missing_transcript(&input));
-        let built = catch_unwind(AssertUnwindSafe(|| {
-            parts.pipeline.run(input, &|_| {}, cancel)
-        }))
-        .unwrap_or_else(|_| Err("An internal error stopped this step".to_string()));
+        let done = entry
+            .journal
+            .bundle
+            .as_deref()
+            .and_then(|folder| parts.pipeline.finished(folder));
+        let built = match done {
+            Some(output) => Ok(output),
+            None => pipeline_input(&mut entry, parts.pipeline.as_ref(), sources.narration())
+                .and_then(|input| {
+                    warnings.extend(missing_transcript(&input));
+                    catch_unwind(AssertUnwindSafe(|| {
+                        parts.pipeline.run(input, &|_| {}, cancel)
+                    }))
+                    .unwrap_or_else(|_| Err("An internal error stopped this step".to_string()))
+                }),
+        };
         match built {
             Ok(output) => {
                 bundle = Some(output.bundle);
@@ -1194,11 +1395,6 @@ fn recover(
     let meeting =
         entry.journal.after == After::Meeting && entry.journal.reached == Reached::Finished;
     if entry.journal.reached == Reached::HandingOff {
-        if !has_content(&spec) {
-            // The command took the file, so it had done its work.
-            entry.remove();
-            return Ok(None);
-        }
         warnings.push(
             "It may already have been handed to the meeting command, so that was not repeated"
                 .to_string(),

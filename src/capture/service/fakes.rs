@@ -1,7 +1,7 @@
 //! Stand-ins for the other capture parts. The recorder writes a small text
 //! file as its movie, so tests see on disk what happened to it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -29,11 +29,15 @@ pub enum Act {
 #[derive(Default)]
 pub struct Script {
     pub pick: Act,
+    pub pick_takes: Duration,
     pub pick_nothing: bool,
     pub start: Act,
+    pub start_takes: Duration,
     pub dies_at_once: bool,
     pub stop: Act,
     pub recover: Act,
+    /// A failed repair is worth another try.
+    pub recovers_later: bool,
     pub discard: Act,
     pub overlay: Act,
     /// How long the overlay takes to open.
@@ -43,6 +47,8 @@ pub struct Script {
     pub saves_input: bool,
     pub input: Act,
     pub pipeline: Act,
+    /// Whether an earlier process had published the bundle.
+    pub bundle_finished: bool,
     pub export: Act,
     pub copy: Act,
     /// What was asked of the parts, in order.
@@ -134,10 +140,11 @@ impl Picker for Fakes {
         _request: &PickRequest,
         cancel: &CancellationToken,
     ) -> Result<Option<Picked>, String> {
-        let (how, nothing) = {
+        let (how, nothing, takes) = {
             let script = self.script();
-            (script.pick, script.pick_nothing)
+            (script.pick, script.pick_nothing, script.pick_takes)
         };
+        std::thread::sleep(takes);
         act(how, "picker", Some(cancel))?;
         let frame = Rect {
             width: 1280.0,
@@ -161,6 +168,8 @@ struct FakeRecording {
     fakes: Fakes,
     spec: RecordingSpec,
     start_ns: u64,
+    /// Paused since the first picture.
+    empty: bool,
 }
 
 impl Recorder for Fakes {
@@ -170,7 +179,12 @@ impl Recorder for Fakes {
         on_death: OnDeath,
         cancel: &CancellationToken,
     ) -> Result<Box<dyn Recording>, String> {
-        let how = self.script().start;
+        let (how, takes) = {
+            let script = self.script();
+            (script.start, script.start_takes)
+        };
+        self.call("starting");
+        std::thread::sleep(takes);
         act(how, "recorder", Some(cancel))?;
         std::fs::write(&spec.movie, "frames").map_err(|error| error.to_string())?;
         if self.script().dies_at_once {
@@ -183,13 +197,18 @@ impl Recorder for Fakes {
             fakes: self.clone(),
             spec: spec.clone(),
             start_ns: monotonic_ns(),
+            empty: false,
         }))
     }
 
-    fn recover(&self, spec: &RecordingSpec) -> Result<Movie, String> {
-        let how = self.script().recover;
-        act(how, "repair", None)?;
-        append(&spec.movie, " repaired")?;
+    fn recover(&self, spec: &RecordingSpec) -> Result<Movie, Unrecovered> {
+        let (how, useless) = {
+            let script = self.script();
+            (script.recover, !script.recovers_later)
+        };
+        act(how, "repair", None)
+            .and_then(|()| append(&spec.movie, " repaired"))
+            .map_err(|message| Unrecovered { message, useless })?;
         self.call("recover");
         Ok(Movie {
             duration_ms: 3000,
@@ -210,16 +229,26 @@ impl Recording for FakeRecording {
         self.start_ns
     }
 
-    fn pause(&mut self, _at_ns: u64) {
+    fn begin(&mut self) {
+        self.fakes.call("begin");
+    }
+
+    fn pause(&mut self, at_ns: u64) {
+        self.empty |= at_ns <= self.start_ns;
         self.fakes.call("pause");
     }
 
     fn resume(&mut self, _at_ns: u64) {
+        self.empty = false;
         self.fakes.call("resume");
     }
 
     fn stop(self: Box<Self>) -> Result<Movie, String> {
         self.fakes.call("stop");
+        if self.empty {
+            std::fs::remove_file(&self.spec.movie).map_err(|error| error.to_string())?;
+            return Err("nothing was recorded: there was no picture to keep".into());
+        }
         let how = self.fakes.script().stop;
         act(how, "encoder", None)?;
         append(&self.spec.movie, " finished")?;
@@ -314,6 +343,23 @@ impl Overlay for Fakes {
 }
 
 impl Pipeline for Fakes {
+    fn allocate(&self, created_at_ms: u64) -> Result<PathBuf, String> {
+        self.call("allocate");
+        Ok(format!("/captures/{created_at_ms}.capture").into())
+    }
+
+    fn clear_unfinished(&self, _folder: &Path) {
+        self.call("clear");
+    }
+
+    fn finished(&self, folder: &Path) -> Option<PipelineOutput> {
+        self.script().bundle_finished.then(|| PipelineOutput {
+            bundle: folder.to_path_buf(),
+            clipboard: "finished before".into(),
+            warnings: Vec::new(),
+        })
+    }
+
     fn run(
         &self,
         input: PipelineInput,
@@ -333,7 +379,7 @@ impl Pipeline for Fakes {
         act(how, "bundle", Some(cancel))?;
         self.call("pipeline");
         Ok(PipelineOutput {
-            bundle: "/captures/1.capture".into(),
+            bundle: input.bundle,
             clipboard: "summary".into(),
             warnings: Vec::new(),
         })

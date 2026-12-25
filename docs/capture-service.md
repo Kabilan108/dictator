@@ -114,8 +114,17 @@ events, saved every 15 seconds.
   start, and a meeting that was not handed over is handed over then.
 - After a crash, the movie is repaired and the rest continues from what was
   saved. If the meeting command had already been started, it is not run again.
-- Recovery that fails, or crashes twice, is given up. The movie stays, and the
-  folder keeps an `abandoned.json`.
+- A recording that was cancelled stays cancelled, and so does a bundle.
+- A movie on a drive that is not there keeps its folder, and is recovered at the
+  next start with the drive.
+- Finishing a movie that takes 5 minutes, or a bundle without progress for 10,
+  ends the process with an error. systemd starts it again, and it recovers.
+- A movie that cannot be repaired yet, because the disk is full for example, is
+  tried again at every start.
+- A movie with nothing to save in it, or whose recovery crashes twice, is given up. The movie stays, and the
+  folder keeps an `abandoned.json` that says where it is. The recorded keys and
+  the narration are deleted from the folder; the movie still has its sound.
+- A folder this version cannot read is deleted after 7 days.
 
 ## Fitting the parts together
 

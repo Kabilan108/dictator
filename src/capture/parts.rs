@@ -14,7 +14,7 @@ use super::protocol::{ExportFormat, Progress};
 use super::recorder::{self, Event, Options, Outputs};
 use super::service::ports::{
     Exporter, Movie, OnDeath, Pipeline, PipelineInput, PipelineOutput, Recorder, Recording,
-    RecordingSpec,
+    RecordingSpec, Unrecovered,
 };
 use crate::audio::WhisperClient;
 
@@ -94,6 +94,8 @@ impl Recorder for ScreenRecorder {
             fps: spec.fps,
             microphone: spec.microphone,
             desktop_audio: spec.desktop_audio,
+            hold: true,
+            cancel: cancel.clone(),
             ..Options::default()
         };
         let outputs = Outputs {
@@ -129,8 +131,13 @@ impl Recorder for ScreenRecorder {
         }))
     }
 
-    fn recover(&self, spec: &RecordingSpec) -> Result<Movie, String> {
-        recovered(&spec.movie, spec.narration.as_deref())
+    fn recover(&self, spec: &RecordingSpec) -> Result<Movie, Unrecovered> {
+        recovered(&spec.movie, spec.narration.as_deref()).map_err(|message| Unrecovered {
+            message,
+            // A movie that can be read is worth another try, once there is
+            // room on the disk for example.
+            useless: recorder::probe(&spec.movie).is_err(),
+        })
     }
 }
 
@@ -168,11 +175,20 @@ fn watch(events: &Receiver<Event>, warnings: &Mutex<Vec<String>>, on_death: OnDe
             }
         }
     }
+    // Every recorder ends here, and one that was told to end is not listened
+    // to any more. One that crashed says nothing else.
+    if let Some(on_death) = on_death.take() {
+        on_death("The recorder stopped unexpectedly".into());
+    }
 }
 
 impl Recording for ScreenRecording {
     fn start_ns(&self) -> u64 {
         self.start_ns
+    }
+
+    fn begin(&mut self) {
+        self.recorder.begin();
     }
 
     fn pause(&mut self, at_ns: u64) {
@@ -250,24 +266,26 @@ impl Bundles {
         progress: &(dyn Fn(Progress) + Sync),
         cancel: &CancellationToken,
     ) -> Result<PipelineOutput> {
-        let dir = self.library.create(input.session.created_at_ms)?;
-        let unfinished = Unfinished(Some(&dir));
-        let narrator = match &input.provider {
-            Ok(config) => Some(Narrator::new(
-                WhisperClient::new(&config.api)?,
-                config.api.active_provider.clone(),
-            )),
-            Err(_) => None,
-        };
+        let dir = &input.bundle;
+        start_afresh(dir)?;
+        let unfinished = Unfinished(Some(dir));
+        let narrator = input
+            .provider
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|config| {
+                let client = WhisperClient::new(&config.api).map_err(sentence)?;
+                Ok(Narrator::new(client, config.api.active_provider.clone()))
+            });
         let request = bundle::Request {
             session: &input.session,
             movie: &input.movie,
             narration: input.narration.as_deref(),
-            dir: &dir,
+            dir,
         };
         let tools = bundle::Tools {
             movie: &MovieFiles,
-            narrator: narrator.as_ref(),
+            narrator: narrator.as_ref().map_err(String::as_str),
         };
         let built = bundle::build(&request, &tools, cancel, progress)
             .context("the annotation could not be built")?;
@@ -285,6 +303,33 @@ impl Bundles {
             warnings,
         })
     }
+}
+
+/// Deletes what an interrupted build left. It holds links to the movie and
+/// the narration, which would keep both on disk after they were deleted.
+fn clear(dir: &Path) -> Result<()> {
+    let is_bundle = dir
+        .to_str()
+        .is_some_and(|dir| dir.ends_with(bundle::SUFFIX));
+    anyhow::ensure!(is_bundle, "{} is not a capture", dir.display());
+    match std::fs::remove_dir_all(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("could not clear {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Empties a folder that an interrupted build left, or makes it again.
+fn start_afresh(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    clear(dir)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("could not create {}", dir.display()))
 }
 
 /// A bundle folder that is removed unless it was finished.
@@ -307,6 +352,27 @@ impl Drop for Unfinished<'_> {
 }
 
 impl Pipeline for Bundles {
+    fn allocate(&self, created_at_ms: u64) -> Result<PathBuf, String> {
+        self.library.create(created_at_ms).map_err(sentence)
+    }
+
+    fn clear_unfinished(&self, folder: &Path) {
+        if bundle::Bundle::open(folder).is_err()
+            && let Err(error) = clear(folder)
+        {
+            tracing::warn!("an unfinished capture was left: {error:#}");
+        }
+    }
+
+    fn finished(&self, folder: &Path) -> Option<PipelineOutput> {
+        let bundle = bundle::Bundle::open(folder).ok()?;
+        Some(PipelineOutput {
+            clipboard: bundle::agent_text(&bundle.annotation, &bundle.dir),
+            bundle: bundle.dir,
+            warnings: Vec::new(),
+        })
+    }
+
     fn run(
         &self,
         input: PipelineInput,
@@ -379,12 +445,46 @@ mod tests {
     }
 
     #[test]
+    fn a_recorder_that_vanishes_without_a_word_is_reported() {
+        let (tx, rx) = channel::<Event>();
+        drop(tx);
+        let (dead, deaths) = channel();
+        let on_death = Box::new(move |why| dead.send(why).unwrap());
+        watch(&rx, &Mutex::new(Vec::new()), on_death);
+        assert_eq!(deaths.iter().count(), 1);
+    }
+
+    #[test]
+    fn an_interrupted_build_keeps_no_second_copy_of_the_movie() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let movie = root.path().join("movie.mp4");
+        std::fs::write(&movie, "frames").unwrap();
+        let bundles = Bundles::new(Library::new(root.path().join("captures")));
+        let folder = bundles.allocate(1).unwrap();
+        let link = || std::fs::hard_link(&movie, folder.join("recording.mp4")).unwrap();
+        link();
+        assert!(bundles.finished(&folder).is_none());
+        start_afresh(&folder).unwrap();
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        link();
+        bundles.clear_unfinished(&folder);
+        assert!(!folder.exists());
+        assert_eq!(movie.metadata().unwrap().nlink(), 1);
+
+        assert!(clear(root.path()).is_err(), "only captures are cleared");
+        assert!(movie.exists());
+    }
+
+    #[test]
     fn a_failed_build_leaves_no_folder_behind() {
         let root = tempfile::tempdir().unwrap();
         let bundles = Bundles::new(Library::new(root.path().join("captures")));
         let cancel = CancellationToken::new();
         cancel.cancel();
         let input = PipelineInput {
+            bundle: bundles.allocate(1).unwrap(),
             session: crate::capture::model::Session::default(),
             movie: root.path().join("missing.mp4"),
             narration: None,

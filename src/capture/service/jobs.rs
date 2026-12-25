@@ -134,7 +134,9 @@ pub fn export(
     };
     let folder = context.recording.parent().unwrap_or(Path::new("."));
     let title = naming::title_of(&context.recording);
-    let partial = folder.join(format!(".{title}.partial.{extension}"));
+    // Its own name, so that failing never deletes another export's file.
+    let unique = uuid::Uuid::new_v4().simple();
+    let partial = folder.join(format!(".{title}.{unique}.{extension}"));
     let exported = exporter
         .export(&context.recording, &partial, format, cancel)
         .and_then(|()| {
@@ -442,12 +444,16 @@ mod tests {
         let cancel = CancellationToken::new();
         let run = |result| export(&WritesThen(result), &context, ExportFormat::Gif, &cancel);
 
+        // A name another export may be using.
+        let other = dir.path().join(".demo.partial.gif");
+        std::fs::write(&other, "theirs").unwrap();
         assert_eq!(run(Err("no codec".into())).unwrap_err().message, "no codec");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&other).unwrap(), b"theirs");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 
         let output = run(Ok(())).unwrap().output.unwrap();
         assert_eq!(output, dir.path().join("demo 2.gif").display().to_string());
         assert_eq!(std::fs::read(dir.path().join("demo.gif")).unwrap(), b"mine");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }

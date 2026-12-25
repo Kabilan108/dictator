@@ -996,18 +996,14 @@ impl Ui {
         }
     }
 
-    /// Waits for the worker to answer everything asked so far, so a scene
-    /// renders settled data on its first frame.
+    /// Waits for the worker to answer everything asked so far, and what those
+    /// answers led to, so a scene renders settled data on its first frame.
     fn settle(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut quiet = 0;
-        while Instant::now() < deadline && quiet < 6 {
-            if self.pump() {
-                quiet = 0;
-            } else {
-                quiet += 1;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        self.pump();
+        while !self.backend.is_settled() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            self.pump();
         }
     }
 }

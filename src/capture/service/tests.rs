@@ -49,6 +49,7 @@ impl Rig {
             },
             journals: self.path("journals"),
             guard: Guard::Off,
+            limits: Limits::default(),
         }
     }
 
@@ -536,11 +537,17 @@ fn service_child() {
         },
         journals: dir.join("journals"),
         guard: Guard::Off,
+        limits: Limits {
+            shut_down: Duration::from_secs(3),
+            ..Limits::default()
+        },
     };
     let fakes = scripted(
         |script| match std::env::var("CAPTURE_TEST_STUCK").as_deref() {
             Ok("pipeline") => script.pipeline = Act::Hang,
+            Ok("pipeline-stall") => script.pipeline = Act::Stall,
             Ok("discard") => script.discard = Act::Stall,
+            Ok("saves-input") => script.saves_input = true,
             _ => {}
         },
     );
@@ -877,6 +884,31 @@ fn locking_child() {
         "{calls:?}"
     );
 
+    // The session locks before the first picture and never unlocks.
+    client.send(Command::Cancel).unwrap();
+    wait_phase(&mut client, Phase::Idle);
+    fakes.script().calls.clear();
+    fakes.script().start_takes = Duration::from_millis(400);
+    client.send(start(Preset::Annotate)).unwrap();
+    eventually("the recorder starts", || fakes.called("starting"));
+    set_locked(true);
+    wait_phase(&mut client, Phase::Paused);
+    let calls = fakes.script().calls.clone();
+    let at = |what: &str| calls.iter().position(|call| call == what).unwrap();
+    assert!(at("pause") < at("begin"), "{calls:?}");
+    client.send(STOP).unwrap();
+    let state = wait_phase(&mut client, Phase::Idle);
+    let notice = state.error.unwrap();
+    assert!(notice.contains("paused from beginning to end"), "{notice}");
+    assert_eq!((rig.movie(), rig.journals()), (None, 0));
+    set_locked(false);
+    wait_for(&mut client, "unlocked", |state| {
+        state.actions.contains(&Action::Start)
+    });
+    fakes.script().start_takes = Duration::ZERO;
+    client.send(start(Preset::Annotate)).unwrap();
+    assert_eq!(wait_phase(&mut client, Phase::Recording).error, None);
+
     // The session locks while the overlay is still opening.
     client.send(Command::Cancel).unwrap();
     wait_phase(&mut client, Phase::Idle);
@@ -1046,7 +1078,9 @@ fn input_is_read_only_once_the_recording_is_known_to_run() {
     eventually("input is read", || fakes.called("input resume"));
     let calls = fakes.script().calls.clone();
     let expected = [
+        "starting",
         "start",
+        "begin",
         "input",
         "input pause",
         "opening",
@@ -1170,4 +1204,204 @@ fn the_service_ends_with_its_ui_and_finishes_the_movie() {
     }));
     assert!(panicked.is_err());
     assert_eq!(rig.movie().unwrap(), "frames finished");
+}
+
+#[test]
+fn giving_up_on_a_bundle_survives_a_restart() {
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let rig = Rig::new();
+        let (process, mut client) = recording_process(&rig, Preset::Annotate, "pipeline-stall");
+        client.send(STOP).unwrap();
+        wait_for(
+            &mut client,
+            "analysing",
+            |state| matches!(&state.progress, Some(progress) if progress.step == "Transcribing"),
+        );
+        client.send(Command::Cancel).unwrap();
+        process.end(signal);
+
+        let fakes = Fakes::default();
+        let _service = rig.serve(&fakes);
+        eventually("the journal is done with", || rig.journals() == 0);
+        assert!(!fakes.called("pipeline"), "signal {signal}");
+        assert!(fakes.called("clear") || signal == libc::SIGTERM);
+        assert_eq!(rig.movie().unwrap(), "frames finished");
+    }
+}
+
+#[test]
+fn a_recording_on_a_drive_that_is_away_waits_for_it() {
+    let rig = Rig::new();
+    let (process, _client) = recording_process(&rig, Preset::Record, "");
+    process.end(libc::SIGKILL);
+    std::fs::rename(rig.path("rec"), rig.path("unmounted")).unwrap();
+
+    let service = rig.serve(&Fakes::default());
+    let error = wait_phase(&mut rig.client(), Phase::Error).error.unwrap();
+    assert!(error.contains("cannot be reached"), "{error}");
+    drop(service);
+    assert_eq!(rig.journals(), 1);
+
+    std::fs::rename(rig.path("unmounted"), rig.path("rec")).unwrap();
+    let _service = rig.serve(&Fakes::default());
+    wait_phase(&mut rig.client(), Phase::Done);
+    assert_eq!(rig.movie().unwrap(), "frames repaired");
+    assert_eq!(rig.journals(), 0);
+}
+
+#[test]
+fn a_recording_given_up_on_keeps_no_keys_and_no_voice() {
+    let rig = Rig::new();
+    let (process, mut client) = recording_process(&rig, Preset::Annotate, "saves-input");
+    wait_for(&mut client, "two seconds", |state| state.elapsed_ms >= 2000);
+    process.end(libc::SIGKILL);
+    let folder = std::fs::read_dir(rig.path("journals"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let journal = std::fs::read_to_string(folder.join("journal.json")).unwrap();
+    assert!(journal.contains("Ctrl+K"), "the checkpoint had no keys");
+    std::fs::write(folder.join("narration.wav"), "voice").unwrap();
+
+    let _service = rig.serve(&scripted(|script| script.recover = Act::Fail));
+    wait_phase(&mut rig.client(), Phase::Error);
+    let left: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|file| file.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["abandoned.json"]);
+    let abandoned = std::fs::read_to_string(folder.join("abandoned.json")).unwrap();
+    assert!(!abandoned.contains("Ctrl+K"));
+    assert!(abandoned.contains("demo.mp4"));
+}
+
+#[test]
+fn a_meeting_starts_with_its_first_picture() {
+    let rig = Rig::new();
+    let told = rig.path("told");
+    let script = "printf %s \"$1\" > \"$2\"";
+    rig.configure(json!({
+        "meeting_command": ["/bin/sh", "-c", script, "sh", "{started_at}", told]
+    }));
+    let picking = Duration::from_millis(700);
+    let _service = rig.serve(&scripted(|script| script.pick_takes = picking));
+    let mut client = rig.client();
+    let asked = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    client.send(start(Preset::Meeting)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    client.send(STOP).unwrap();
+    job_ended(&mut client);
+    let started: f64 = std::fs::read_to_string(told).unwrap().parse().unwrap();
+    let waited = started - asked.as_secs_f64();
+    assert!(waited >= picking.as_secs_f64() - 0.05, "{waited}");
+}
+
+fn killed_while_analysing() -> Rig {
+    let rig = Rig::new();
+    let (process, mut client) = recording_process(&rig, Preset::Annotate, "pipeline");
+    client.send(STOP).unwrap();
+    wait_for(
+        &mut client,
+        "analysing",
+        |state| matches!(&state.progress, Some(progress) if progress.step == "Transcribing"),
+    );
+    process.end(libc::SIGKILL);
+    rig
+}
+
+#[test]
+fn an_interrupted_bundle_is_built_again_in_its_own_folder() {
+    let rig = killed_while_analysing();
+    let fakes = Fakes::default();
+    let _service = rig.serve(&fakes);
+    let state = wait_phase(&mut rig.client(), Phase::Done);
+    assert!(state.result.unwrap().bundle.is_some());
+    assert!(fakes.called("pipeline"));
+    assert!(!fakes.called("allocate"), "it left the first folder behind");
+}
+
+#[test]
+fn a_recording_that_ran_out_of_disk_is_tried_again_at_every_start() {
+    let rig = Rig::new();
+    let full = |script: &mut Script| {
+        script.recover = Act::Fail;
+        script.recovers_later = true;
+    };
+    let fakes = scripted(|script| {
+        script.stop = Act::Fail;
+        full(script);
+    });
+    let service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Record)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    let on_death = fakes.script().on_death.take().unwrap();
+    on_death("The disk is full".into());
+    let error = wait_phase(&mut client, Phase::Error).error.unwrap();
+    assert!(error.contains("The disk is full"), "{error}");
+    assert!(error.contains("tries to repair it"), "{error}");
+    client.send(Command::Dismiss).unwrap();
+    drop(service);
+
+    for _ in 0..3 {
+        let _service = rig.serve(&scripted(full));
+        let error = wait_phase(&mut rig.client(), Phase::Error).error.unwrap();
+        assert!(error.contains("could not be recovered yet"), "{error}");
+        assert_eq!(rig.journals(), 1);
+    }
+
+    let _service = rig.serve(&Fakes::default());
+    wait_phase(&mut rig.client(), Phase::Done);
+    assert_eq!(rig.movie().unwrap(), "frames repaired");
+    assert_eq!(rig.journals(), 0);
+}
+
+#[test]
+fn a_bundle_that_was_finished_before_the_crash_is_not_built_twice() {
+    let rig = killed_while_analysing();
+    let fakes = scripted(|script| script.bundle_finished = true);
+    let _service = rig.serve(&fakes);
+    let mut client = rig.client();
+    let state = wait_phase(&mut client, Phase::Done);
+    assert!(state.result.unwrap().bundle.is_some());
+    assert!(!fakes.called("pipeline") && !fakes.called("allocate"));
+    client.send(Command::Copy).unwrap();
+    assert_eq!(fakes.script().clipboard, "finished before");
+}
+
+#[test]
+fn work_that_hangs_ends_the_service_and_the_next_one_goes_on() {
+    for hang in [
+        (|script| script.stop = Act::Stall) as fn(&mut Script),
+        |script| script.pipeline = Act::Stall,
+    ] {
+        let rig = Rig::new();
+        let fakes = scripted(hang);
+        let short = Duration::from_millis(500);
+        let options = Options {
+            limits: Limits {
+                stop: short,
+                analysis: short,
+                shut_down: short,
+            },
+            ..rig.options()
+        };
+        let service = Service::start(fakes.parts(), options, || {}).unwrap();
+        let mut client = rig.client();
+        client.send(start(Preset::Annotate)).unwrap();
+        wait_phase(&mut client, Phase::Recording);
+        client.send(STOP).unwrap();
+        let error = service.wait().unwrap_err();
+        assert!(error.to_string().contains("got stuck"), "{error}");
+        assert_eq!(rig.journals(), 1);
+
+        let _service = rig.serve(&Fakes::default());
+        let state = wait_phase(&mut rig.client(), Phase::Done);
+        assert!(state.result.unwrap().bundle.is_some());
+        assert_eq!(rig.journals(), 0);
+    }
 }
