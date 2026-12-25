@@ -18,12 +18,15 @@ name = "dictator"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = { version = "0.2", optional = true }
+base64 = { version = "0.22", optional = true }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 anyhow = "1"
 libc = "0.2"
+png = { version = "0.18", optional = true }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -58,7 +61,7 @@ lto = "thin"
 default = []
 gui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode"]
 # Screen capture without its on-screen parts; `dictator-capture` needs both.
-capture = []
+capture = ["dep:ab_glyph", "dep:base64", "dep:png"]
 
 [[bin]]
 name = "dictator-gui"

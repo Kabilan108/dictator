@@ -1,0 +1,186 @@
+//! Clock times, joined words and app-provided names as the summary writes them.
+//!
+//! Ported from Hex cf8a0e942 `crates/router/src/model.rs`,
+//! `crates/capture/src/{keyframes,transcribe}.rs` and
+//! `crates/capture/src/sketch/summary_text.rs` (MIT; see `LICENSE`).
+
+use crate::capture::model::TimedText;
+
+/// Longest app or window title the summary shows.
+pub const NAME_CHARS: usize = 60;
+
+/// A pause this long ends a clause.
+pub const CLAUSE_GAP_MS: u64 = 1_500;
+
+const SENTENCE_END: [char; 10] = ['.', '!', '?', ';', ':', '。', '！', '？', '；', '：'];
+
+/// `M:SS`.
+pub fn format_clock(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// `M:SS.mmm`.
+pub fn format_clock_ms(ms: u64) -> String {
+    format!("{}.{:03}", format_clock(ms), ms % 1_000)
+}
+
+/// Reads `M:SS`, `H:MM:SS`, `SS`, `SS.mmm`, `12s` or `1500ms`, with or without
+/// a fraction on the seconds.
+pub fn parse_clock_ms(input: &str) -> Option<u64> {
+    let input = input.trim();
+    if let Some((rest, seconds)) = input.rsplit_once(':') {
+        let minutes = match rest.split_once(':') {
+            Some((hours, minutes)) => hours
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(60)?
+                .checked_add(minutes.parse().ok()?)?,
+            None => rest.parse().ok()?,
+        };
+        return minutes
+            .checked_mul(60_000)?
+            .checked_add(seconds_ms(seconds)?);
+    }
+    if let Some(ms) = input.strip_suffix("ms") {
+        return ms.trim().parse().ok();
+    }
+    seconds_ms(input.strip_suffix('s').unwrap_or(input))
+}
+
+fn seconds_ms(seconds: &str) -> Option<u64> {
+    let ms = (seconds.parse::<f64>().ok()? * 1_000.0).round();
+    (ms.is_finite() && ms >= 0.0 && ms < u64::MAX as f64).then_some(ms as u64)
+}
+
+/// An app-provided string on one line, cut to `max` characters.
+pub fn one_line(raw: &str, max: usize) -> String {
+    let line: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let squashed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if squashed.chars().count() <= max {
+        return squashed;
+    }
+    let cut: String = squashed.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// [`one_line`] for the bracketed header, whose brackets it must not close.
+pub fn header_value(raw: &str) -> String {
+    one_line(&raw.replace('[', "\\[").replace(']', "\\]"), NAME_CHARS)
+}
+
+fn without_closers(word: &str) -> &str {
+    word.trim_end_matches(['"', '\'', '”', '’', ')', ']'])
+}
+
+pub fn ends_sentence(word: &str) -> bool {
+    without_closers(word).ends_with(SENTENCE_END)
+}
+
+/// Whether `word`, the `clause_words`th of its clause, ends that clause.
+pub fn ends_clause(word: &str, clause_words: usize) -> bool {
+    ends_sentence(word) || (clause_words >= 3 && without_closers(word).ends_with(','))
+}
+
+/// Whether a transcript unit joins the text before it without a space: a
+/// punctuation token, or a split contraction such as `'s`.
+fn closes_previous_word(unit: &str) -> bool {
+    if !unit.contains(char::is_alphanumeric) {
+        return unit.starts_with(SENTENCE_END)
+            || unit.starts_with([',', '、', '’', '\'', ')', ']', '”']);
+    }
+    let suffix = unit
+        .trim_end_matches(SENTENCE_END)
+        .trim_end_matches(',')
+        .strip_prefix(['’', '\''])
+        .map(str::to_ascii_lowercase);
+    matches!(
+        suffix.as_deref(),
+        Some("s" | "d" | "m" | "t" | "ve" | "re" | "ll")
+    )
+}
+
+pub fn join_words<'a>(words: impl IntoIterator<Item = &'a TimedText>) -> String {
+    let mut text = String::new();
+    for word in words {
+        let unit = word.text.trim();
+        if unit.is_empty() {
+            continue;
+        }
+        if !text.is_empty() && !closes_previous_word(unit) && !text.ends_with(['(', '[', '“']) {
+            text.push(' ');
+        }
+        text.push_str(unit);
+    }
+    text
+}
+
+/// Letters and digits only, lowercase, for matching text to words.
+pub fn normalized(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub fn quoted(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!("“{text}”")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clocks_parse_in_every_form_an_agent_writes() {
+        for (text, ms) in [
+            ("0:12", 12_000),
+            ("1:02.5", 62_500),
+            ("1:00:01", 3_601_000),
+            ("21", 21_000),
+            ("21.25", 21_250),
+            ("3s", 3_000),
+            ("1500ms", 1_500),
+        ] {
+            assert_eq!(parse_clock_ms(text), Some(ms), "{text}");
+        }
+        for text in [
+            "",
+            "-1",
+            "NaN",
+            "inf",
+            "the width",
+            "1:x",
+            "99999999999999999999:00",
+        ] {
+            assert_eq!(parse_clock_ms(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn names_stay_on_one_line_and_cannot_close_the_header() {
+        assert_eq!(header_value("a\nb\t[c]"), "a b \\[c\\]");
+        assert_eq!(one_line(&"é".repeat(70), 60).chars().count(), 60);
+    }
+
+    #[test]
+    fn split_punctuation_and_contractions_join_the_word_before() {
+        let words: Vec<TimedText> = ["It", "'s", "here", ",", "in", ".env", "."]
+            .iter()
+            .map(|text| TimedText {
+                t0: 0,
+                t1: 0,
+                text: (*text).into(),
+            })
+            .collect();
+        assert_eq!(join_words(&words), "It's here, in .env.");
+    }
+}

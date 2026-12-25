@@ -29,6 +29,78 @@ pub struct TranscriptionResponse {
     pub text: String,
 }
 
+/// A transcription with whatever timing the provider gave. Times are seconds
+/// from the start of the audio.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimedTranscription {
+    pub text: String,
+    pub words: Vec<TimedSpan>,
+    pub segments: Vec<TimedSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedSpan {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// OpenAI lists words beside the segments; Siren nests them inside.
+#[derive(Deserialize)]
+struct VerboseReply {
+    text: String,
+    #[serde(default)]
+    words: Option<Vec<VerboseWord>>,
+    #[serde(default)]
+    segments: Option<Vec<VerboseSegment>>,
+}
+
+#[derive(Deserialize)]
+struct VerboseWord {
+    start: f64,
+    end: f64,
+    word: String,
+}
+
+#[derive(Deserialize)]
+struct VerboseSegment {
+    start: f64,
+    end: f64,
+    text: String,
+    #[serde(default)]
+    words: Option<Vec<VerboseWord>>,
+}
+
+impl From<VerboseReply> for TimedTranscription {
+    fn from(reply: VerboseReply) -> Self {
+        let mut words = reply.words.unwrap_or_default();
+        let mut segments = Vec::new();
+        let nested = words.is_empty();
+        for segment in reply.segments.unwrap_or_default() {
+            if nested {
+                words.extend(segment.words.unwrap_or_default());
+            }
+            segments.push(TimedSpan {
+                start: segment.start,
+                end: segment.end,
+                text: segment.text,
+            });
+        }
+        Self {
+            text: reply.text,
+            words: words
+                .into_iter()
+                .map(|word| TimedSpan {
+                    start: word.start,
+                    end: word.end,
+                    text: word.word,
+                })
+                .collect(),
+            segments,
+        }
+    }
+}
+
 /// How long one live preview may take, start to finish. A preview that
 /// misses this is stale anyway.
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(4);
@@ -138,6 +210,52 @@ impl WhisperClient {
         cancel: &CancellationToken,
         req: &TranscriptionRequest,
     ) -> Result<TranscriptionResponse> {
+        let (status, body) = self.send_transcription(cancel, req, false).await?;
+        if !status.is_success() {
+            bail!("{}", refusal(status, &body));
+        }
+        let parsed: TranscriptionResponse = serde_json::from_slice(&body)
+            .map_err(|err| anyhow!("failed to decode response: {err}"))?;
+
+        debug!(
+            length = parsed.text.len(),
+            "transcription completed successfully"
+        );
+        Ok(parsed)
+    }
+
+    /// Asks for word times as well as text. A provider that cannot give them
+    /// is asked again for the text alone, which then comes back without times.
+    pub async fn transcribe_timed(
+        &self,
+        cancel: &CancellationToken,
+        req: &TranscriptionRequest,
+    ) -> Result<TimedTranscription> {
+        let (status, body) = self.send_transcription(cancel, req, true).await?;
+        if status.is_success() {
+            let parsed: VerboseReply = serde_json::from_slice(&body)
+                .map_err(|err| anyhow!("failed to decode response: {err}"))?;
+            return Ok(parsed.into());
+        }
+        if !matches!(status.as_u16(), 400 | 415 | 422 | 500 | 501) {
+            bail!("{}", refusal(status, &body));
+        }
+        warn!(
+            status = status.as_u16(),
+            "provider refused word timestamps, asking for plain text"
+        );
+        Ok(TimedTranscription {
+            text: self.transcribe(cancel, req).await?.text,
+            ..TimedTranscription::default()
+        })
+    }
+
+    async fn send_transcription(
+        &self,
+        cancel: &CancellationToken,
+        req: &TranscriptionRequest,
+        word_times: bool,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>)> {
         if cancel.is_cancelled() {
             bail!("transcription cancelled");
         }
@@ -150,7 +268,12 @@ impl WhisperClient {
         let mut attempts = 0;
         let resp = loop {
             attempts += 1;
-            let form = build_form(req, model, vocabulary.as_deref())?;
+            let mut form = build_form(req, model, vocabulary.as_deref())?;
+            if word_times {
+                form = form
+                    .text("response_format", "verbose_json")
+                    .text("timestamp_granularities[]", "word");
+            }
             debug!(url = %url, provider = provider_name, model = %model, attempt = attempts, "sending request");
 
             let send = self
@@ -192,21 +315,7 @@ impl WhisperClient {
             MAX_ERROR_BYTES
         };
         let body = read_response(cancel, resp, limit).await?;
-        if !status.is_success() {
-            bail!(
-                "API request failed with status {}: {}",
-                status.as_u16(),
-                String::from_utf8_lossy(&body)
-            );
-        }
-        let parsed: TranscriptionResponse = serde_json::from_slice(&body)
-            .map_err(|err| anyhow!("failed to decode response: {err}"))?;
-
-        debug!(
-            length = parsed.text.len(),
-            "transcription completed successfully"
-        );
-        Ok(parsed)
+        Ok((status, body))
     }
 
     /// Sends one live preview: a single attempt with its own short timeout.
@@ -332,6 +441,14 @@ impl WhisperClient {
         debug!(provider = provider_name, status, outcome = ?check.outcome, "provider check");
         check
     }
+}
+
+fn refusal(status: reqwest::StatusCode, body: &[u8]) -> String {
+    format!(
+        "API request failed with status {}: {}",
+        status.as_u16(),
+        String::from_utf8_lossy(body)
+    )
 }
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
