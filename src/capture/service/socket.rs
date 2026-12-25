@@ -9,7 +9,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -153,11 +153,17 @@ impl Bound {
             Ok(metadata) if !metadata.file_type().is_socket() => {
                 bail!("{} exists and is not a socket", path.display());
             }
-            Ok(_) if probe_socket(path)? == SocketProbe::Active => {
-                bail!("{} is already in use", path.display());
+            Ok(_) => {
+                let deadline = Instant::now() + super::HANDOVER_LIMIT;
+                while probe_socket(path)? == SocketProbe::Active {
+                    if Instant::now() >= deadline {
+                        bail!("{} is already in use", path.display());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::fs::remove_file(path)
+                    .with_context(|| format!("failed to remove the stale {}", path.display()))?;
             }
-            Ok(_) => std::fs::remove_file(path)
-                .with_context(|| format!("failed to remove the stale {}", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error).with_context(|| format!("failed to check {}", path.display()));
