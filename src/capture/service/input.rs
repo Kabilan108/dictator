@@ -14,6 +14,7 @@ impl Input for SessionInput {
             target: setup.target,
             keys: setup.keys,
             draw_key: DrawKey::parse(&setup.draw_key).unwrap_or_default(),
+            ..Options::default()
         })))
     }
 }

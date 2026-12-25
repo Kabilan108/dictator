@@ -7,14 +7,28 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use input::{ClickMethod, ScrollMethod, TapButtonMap};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 
 const INCLUDE_DEPTH: usize = 10;
 const SIZE_LIMIT: u64 = 4 << 20;
-const LOCALE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How niri repeats a held key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RepeatRate {
+    pub(super) delay_ms: u32,
+    pub(super) per_second: u32,
+}
+
+impl Default for RepeatRate {
+    fn default() -> Self {
+        Self {
+            delay_ms: 600,
+            per_second: 25,
+        }
+    }
+}
 
 /// The layout niri gives physical keyboards.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,6 +65,7 @@ pub(super) struct Section {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct InputSettings {
     pub(super) xkb: Xkb,
+    pub(super) repeat: RepeatRate,
     pub(super) touchpad: Section,
     pub(super) mouse: Section,
     pub(super) trackpoint: Section,
@@ -70,29 +85,24 @@ impl InputSettings {
         }
     }
 
-    /// From the first of `paths` that exists; an error when none does or it
-    /// cannot be understood.
-    pub(super) fn load(paths: &[PathBuf]) -> io::Result<Self> {
-        let path = paths
-            .iter()
-            .find(|path| path.exists())
-            .ok_or(io::ErrorKind::NotFound)?;
+    /// `before` hears of every file before it is read, or found missing.
+    pub(super) fn load(path: &Path, before: Before<'_>) -> io::Result<Self> {
         let mut settings = Self::default();
-        settings.read(path, 0)?;
+        settings.read(path, 0, before)?;
         Ok(settings)
     }
 
-    fn read(&mut self, path: &Path, depth: usize) -> io::Result<()> {
+    fn read(&mut self, path: &Path, depth: usize, before: Before<'_>) -> io::Result<()> {
         if depth >= INCLUDE_DEPTH {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let document: KdlDocument = read_text(path)?
+        let document: KdlDocument = read_text(path, before)?
             .parse()
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         for node in document.nodes() {
             match node.name().value() {
-                "input" => self.merge(node, path)?,
-                "include" => self.include(node, path, depth)?,
+                "input" => self.merge(node, path, before)?,
+                "include" => self.include(node, path, depth, before)?,
                 _ => {}
             }
         }
@@ -101,24 +111,41 @@ impl InputSettings {
 
     /// niri goes on without a missing optional file and refuses a config
     /// whose includes are broken in any other way.
-    fn include(&mut self, node: &KdlNode, from: &Path, depth: usize) -> io::Result<()> {
+    fn include(
+        &mut self,
+        node: &KdlNode,
+        from: &Path,
+        depth: usize,
+        before: Before<'_>,
+    ) -> io::Result<()> {
         let path = text(node)
             .and_then(|name| resolve(name, from))
             .ok_or(io::ErrorKind::InvalidData)?;
         let optional = node.get("optional").and_then(|v| v.value().as_bool()) == Some(true);
         if optional && !path.exists() {
+            before(&path);
             return Ok(());
         }
-        self.read(&path, depth + 1)
+        self.read(&path, depth + 1, before)
             .map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
-    fn merge(&mut self, input: &KdlNode, from: &Path) -> io::Result<()> {
+    fn merge(&mut self, input: &KdlNode, from: &Path, before: Before<'_>) -> io::Result<()> {
         for node in children(input) {
             let section = match node.name().value() {
                 "keyboard" => {
-                    for node in children(node).filter(|node| node.name().value() == "xkb") {
-                        self.xkb = Xkb::read(node, from)?;
+                    for node in children(node) {
+                        let number = || value(node)?.as_i64()?.try_into().ok();
+                        match node.name().value() {
+                            "xkb" => self.xkb = Xkb::read(node, from, before)?,
+                            "repeat-delay" => {
+                                self.repeat.delay_ms = number().unwrap_or(self.repeat.delay_ms);
+                            }
+                            "repeat-rate" => {
+                                self.repeat.per_second = number().unwrap_or(self.repeat.per_second);
+                            }
+                            _ => {}
+                        }
                     }
                     continue;
                 }
@@ -143,7 +170,7 @@ impl Xkb {
             .map(String::as_str)
     }
 
-    fn read(node: &KdlNode, from: &Path) -> io::Result<Self> {
+    fn read(node: &KdlNode, from: &Path, before: Before<'_>) -> io::Result<Self> {
         let mut xkb = Self::default();
         for setting in children(node) {
             let value = || text(setting).unwrap_or_default().to_owned();
@@ -155,7 +182,7 @@ impl Xkb {
                 "options" => xkb.options = Some(value()),
                 "file" => {
                     let path = resolve(&value(), from).ok_or(io::ErrorKind::InvalidData)?;
-                    xkb.keymap = Some(read_text(&path)?);
+                    xkb.keymap = Some(read_text(&path, before)?);
                 }
                 _ => {}
             }
@@ -215,48 +242,10 @@ impl Section {
     }
 }
 
-/// The session's physical layout: niri's config, or the system's own where
-/// that says nothing, as niri does it. `None` when it cannot be known.
-pub(super) fn physical_layout(paths: &[PathBuf]) -> Option<Xkb> {
-    let xkb = InputSettings::load(paths).ok()?.xkb;
-    Some(if xkb == Xkb::default() {
-        system_layout().unwrap_or_default()
-    } else {
-        xkb
-    })
-}
+type Before<'a> = &'a mut dyn FnMut(&Path);
 
-/// What `org.freedesktop.locale1` has, which niri reads as well.
-fn system_layout() -> Option<Xkb> {
-    let ask = async {
-        let connection = zbus::Connection::system().await.ok()?;
-        let proxy = zbus::Proxy::new(
-            &connection,
-            "org.freedesktop.locale1",
-            "/org/freedesktop/locale1",
-            "org.freedesktop.locale1",
-        )
-        .await
-        .ok()?;
-        let get = async |name: &str| proxy.get_property::<String>(name).await.ok();
-        Some(Xkb {
-            model: get("X11Model").await?,
-            layout: get("X11Layout").await?,
-            variant: get("X11Variant").await?,
-            options: get("X11Options")
-                .await
-                .filter(|options| !options.is_empty()),
-            ..Xkb::default()
-        })
-    };
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?
-        .block_on(async { tokio::time::timeout(LOCALE_TIMEOUT, ask).await.ok()? })
-}
-
-fn read_text(path: &Path) -> io::Result<String> {
+fn read_text(path: &Path, before: Before<'_>) -> io::Result<String> {
+    before(path);
     let kind = std::fs::metadata(path)?;
     if !kind.is_file() || kind.len() > SIZE_LIMIT {
         return Err(io::ErrorKind::InvalidData.into());
@@ -283,19 +272,6 @@ fn resolve(name: &str, from: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Where niri looks when it is started without `--config`.
-pub(super) fn config_paths() -> Vec<PathBuf> {
-    let home = || Some(PathBuf::from(std::env::var_os("HOME")?).join(".config"));
-    let user = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(home);
-    user.into_iter()
-        .chain(["/etc".into()])
-        .map(|directory| directory.join("niri/config.kdl"))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,7 +281,7 @@ mod tests {
         for (name, text) in files {
             std::fs::write(directory.path().join(name), text).unwrap();
         }
-        InputSettings::load(&[directory.path().join("config.kdl")])
+        InputSettings::load(&directory.path().join("config.kdl"), &mut |_| {})
     }
 
     #[test]
@@ -332,6 +308,13 @@ mod tests {
             xkb.options.as_deref(),
             Some("ctrl:swapcaps,grp:win_space_toggle")
         );
+    }
+
+    #[test]
+    fn repeat_settings_are_read_and_kept_apart() {
+        let config = "input { keyboard { repeat-delay 300; }; }";
+        let repeat = load(&[("config.kdl", config)]).unwrap().repeat;
+        assert_eq!((repeat.delay_ms, repeat.per_second), (300, 25));
     }
 
     #[test]

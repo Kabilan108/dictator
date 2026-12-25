@@ -1,3 +1,4 @@
+use std::io::BufRead;
 use std::os::unix::net::UnixListener;
 
 use super::*;
@@ -259,6 +260,13 @@ pub(crate) fn fake_niri(events: Vec<Value>) -> (tempfile::TempDir, PathBuf) {
                     .to_string(),
             );
             for event in &events {
+                if event == "hang up" {
+                    return;
+                }
+                if event == "wait" {
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
                 answer(event.to_string());
             }
             // Holds the stream open until the follower hangs up.
@@ -277,12 +285,16 @@ fn a_follower_starts_with_the_whole_state() {
     let (_directory, socket) = fake_niri(vec![
         json!({"WindowsChanged": {"windows": [first]}}),
         layouts,
+        json!({"ConfigLoaded": {"failed": false}}),
         json!({"WindowOpenedOrChanged": {"window": second}}),
+        json!({"ConfigLoaded": {"failed": true}}),
     ]);
-    let mut follower = Follower::connect(&socket).unwrap();
+    let mut follower = Follower::connect(&socket, Deadline::after(REPLY_TIMEOUT)).unwrap();
     assert_eq!(follower.desktop().outputs().len(), 1);
     assert_eq!(ids(&follower.desktop().windows()), [1]);
     assert_eq!(follower.desktop().layouts().names, ["English (US)"]);
+    assert!(follower.config_is_current());
     assert_eq!(follower.next().unwrap(), Change::Windows);
     assert_eq!(ids(&follower.desktop().windows()), [2, 1]);
+    assert_eq!(follower.next().unwrap(), Change::Config);
 }

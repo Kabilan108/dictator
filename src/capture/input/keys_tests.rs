@@ -1,20 +1,24 @@
+use super::super::settings::Xkb;
 use super::*;
-use Motion::{AlreadyDown, Press, Release, Repeat};
+use Motion::{Press, Release, Repeat};
 
 const CTRL: u16 = 29;
 const SHIFT: u16 = 42;
-const SUPER: u16 = 125;
-const A: u16 = 30;
-const C: u16 = 46;
-const CAPS: u16 = 58;
 const LEFT_ALT: u16 = 56;
 const RIGHT_ALT: u16 = 100;
+const SUPER: u16 = 125;
+const CAPS: u16 = 58;
+const F13: u16 = 183;
+const A: u16 = 30;
+const C: u16 = 46;
 const E: u16 = 18;
-const ONE: u16 = 2;
+const P: u16 = 25;
+const Y: u16 = 21;
+const ENTER: u16 = 28;
+const TAB: u16 = 15;
+const BACKSPACE: u16 = 14;
 const SPACE: u16 = 57;
 const KP1: u16 = 79;
-const BACKSPACE: u16 = 14;
-const LEFT_BRACKET: u16 = 26;
 
 /// Every key of a full keyboard that types something on some layout.
 fn typing_keys() -> impl Iterator<Item = u16> {
@@ -22,9 +26,8 @@ fn typing_keys() -> impl Iterator<Item = u16> {
         .chain(16..=27)
         .chain(30..=41)
         .chain(43..=53)
-        .chain([
-            55, 57, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 86, 98,
-        ])
+        .chain([55, 57, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83])
+        .chain([86, 98])
 }
 
 fn names(layout: &str, variant: &str, options: &str) -> Xkb {
@@ -38,102 +41,108 @@ fn names(layout: &str, variant: &str, options: &str) -> Xkb {
     }
 }
 
-fn keymap(layouts: &str, variants: &str, options: &str) -> String {
-    KeyTracker::new()
-        .compile(&names(layouts, variants, options))
-        .expect("xkeyboard-config has this layout")
-        .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+pub(crate) fn keymap(layout: &str, variant: &str, options: &str) -> Keymap {
+    let xkb = names(layout, variant, options);
+    Keymap::compile(&xkb).expect("xkeyboard-config has this layout")
 }
 
-fn tracker(configured: Option<Xkb>, announced: String) -> KeyTracker {
-    let mut tracker = KeyTracker::new();
-    tracker.compose = None;
-    tracker.announce(announced);
-    tracker.set_configured(configured);
-    tracker
+/// A US keymap with some keys replaced.
+fn changed(changes: &[(&str, &str)]) -> Keymap {
+    let mut text = keymap("us", "", "")
+        .map
+        .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    for (key, symbols) in changes {
+        let start = text.find(&format!("key <{key}>")).expect("the key");
+        let end = start + text[start..].find("};").expect("its end") + 2;
+        text.replace_range(start..end, symbols);
+    }
+    let xkb = Xkb {
+        keymap: Some(text),
+        ..Xkb::default()
+    };
+    Keymap::compile(&xkb).expect("still a keymap")
 }
 
-/// The normal case: niri's config says what the compositor uses.
-pub(crate) fn confirmed(layouts: &str, options: &str) -> KeyTracker {
-    let announced = keymap(layouts, "", options);
-    let tracker = tracker(Some(names(layouts, "", options)), announced);
-    assert!(tracker.is_confirmed(), "{layouts}");
-    tracker
+pub(crate) fn shortcuts(layout: &str) -> Keys {
+    Keys::Shortcuts(Shortcuts::new(keymap(layout, "", "")))
+}
+
+pub(crate) fn typing() -> Keys {
+    Keys::All(Box::new(plain(names("us", "", ""))))
+}
+
+/// Without the machine's own compose table.
+fn plain(xkb: Xkb) -> Typing {
+    let keymap = Keymap::compile(&xkb).expect("a known layout");
+    let mut typing = Typing::new(keymap, RepeatRate::default());
+    typing.compose = None;
+    typing
+}
+
+/// Whether the keys keep anything that a key without a modifier left.
+pub(crate) fn remembers_typing(keys: &Keys) -> bool {
+    let Keys::Shortcuts(keys) = keys else {
+        return true;
+    };
+    let mut held = keys.held.iter();
+    !keys.pending.is_empty() || held.any(|held| keys.keymap.modifier(held.code).is_none())
 }
 
 struct Board {
-    tracker: KeyTracker,
-    mode: KeyDisplay,
-    certain: bool,
+    keys: Keys,
     now_ms: u64,
 }
 
 impl Board {
-    fn new(mode: KeyDisplay, layouts: &str) -> Self {
-        Self::with(mode, confirmed(layouts, ""))
-    }
-
-    fn with(mode: KeyDisplay, tracker: KeyTracker) -> Self {
+    fn new(keys: Keys) -> Self {
         Self {
-            tracker,
-            mode,
-            certain: true,
-            now_ms: 0,
+            keys,
+            now_ms: 1_000,
         }
     }
 
-    fn send(&mut self, code: u16, motion: Motion) -> Option<String> {
-        self.now_ms += 10;
-        self.send_at(code, motion, self.now_ms)
-            .map(|(text, _)| text)
-    }
-
-    fn send_at(&mut self, code: u16, motion: Motion, ms: u64) -> Option<(String, u32)> {
-        self.send_from(1, code, motion, ms)
-    }
-
-    fn send_from(
-        &mut self,
-        device: u32,
-        code: u16,
-        motion: Motion,
-        ms: u64,
-    ) -> Option<(String, u32)> {
-        let input = KeyInput {
+    fn at(&mut self, device: u32, code: u16, motion: Motion, us: u64) {
+        self.keys.input(KeyInput {
             device,
             code,
             motion,
-            at_ns: ms * MS,
-        };
-        let showing = Showing {
-            mode: self.mode,
-            draw_key: DrawKey::default(),
-            certain: self.certain,
-        };
-        let key = self.tracker.key(input, showing);
-        key.map(|(shown, times)| {
-            let text = match shown {
+            at_ns: us * 1_000,
+        });
+    }
+
+    fn send(&mut self, code: u16, motion: Motion) {
+        self.now_ms += 20;
+        self.at(1, code, motion, self.now_ms * 1_000);
+    }
+
+    /// Everything that can be decided a while later.
+    fn shown(&mut self) -> Vec<String> {
+        self.now_ms += 100;
+        let decided = self.keys.decide(self.now_ms * MS);
+        decided
+            .into_iter()
+            .map(|decided| match decided.shown {
                 Shown::Chord(label) => label,
                 Shown::Text(text) => format!("text:{text}"),
                 Shown::Erase => "erase".into(),
-            };
-            (text, times)
-        })
+            })
+            .collect()
     }
 
-    fn tap(&mut self, code: u16) -> Option<String> {
-        let shown = self.send(code, Press);
-        assert_eq!(self.send(code, Release), None);
+    fn tap(&mut self, code: u16) -> Vec<String> {
+        self.send(code, Press);
+        let shown = self.shown();
+        self.send(code, Release);
         shown
     }
 
-    fn with_held(&mut self, held: &[u16], code: u16) -> Option<String> {
+    fn with_held(&mut self, held: &[u16], code: u16) -> Vec<String> {
         for &modifier in held {
-            assert_eq!(self.send(modifier, Press), None);
+            self.send(modifier, Press);
         }
         let shown = self.tap(code);
         for &modifier in held {
-            assert_eq!(self.send(modifier, Release), None);
+            self.send(modifier, Release);
         }
         shown
     }
@@ -141,33 +150,39 @@ impl Board {
     #[track_caller]
     fn assert_typing_is_hidden(&mut self) {
         for code in typing_keys() {
-            assert!(self.send(code, Press).is_none(), "press of {code}");
-            for ms in [700, 1_000, 5_000] {
-                let at = self.now_ms + ms;
-                assert!(self.send_at(code, Repeat, at).is_none(), "repeat of {code}");
-            }
-            assert!(self.send(code, Release).is_none());
+            self.send(code, Press);
+            assert!(!remembers_typing(&self.keys), "{code} is kept");
+            self.send(code, Repeat);
+            self.send(code, Release);
+            assert_eq!(self.shown(), [""; 0], "{code}");
         }
     }
 }
 
 #[test]
 fn shortcuts_hide_typing_on_every_layout_and_level() {
-    let altgr = RIGHT_ALT;
-    for layouts in [
+    let plain = [
         "us", "de", "fr", "ru", "gr", "br", "us,ru", "us,de", "jp", "pl",
-    ] {
-        let mut board = Board::new(KeyDisplay::Shortcuts, layouts);
+    ];
+    let plain = plain.map(|layout| (layout, "", ""));
+    let odd = [
+        ("us", "intl", ""),
+        ("br", "thinkpad", ""),
+        ("us,ru", "", "grp:ctrl_shift_toggle"),
+        ("us,ru", "", "ctrl:swapcaps"),
+    ];
+    for (layout, variant, options) in plain.into_iter().chain(odd) {
+        let keys = Shortcuts::new(keymap(layout, variant, options));
+        let mut board = Board::new(Keys::Shortcuts(keys));
+        board.assert_typing_is_hidden();
+        board.with_held(&[], CAPS);
         board.assert_typing_is_hidden();
         board.send(SHIFT, Press);
         board.assert_typing_is_hidden();
         board.send(SHIFT, Release);
-        board.tracker.set_locks(true, true);
-        board.assert_typing_is_hidden();
-        board.tracker.set_locks(false, false);
-        let right_alt_is_alt = ["us", "ru", "us,ru", "jp"].contains(&layouts);
+        let right_alt_is_alt = ["us", "ru", "us,ru", "jp"].contains(&layout) && variant.is_empty();
         if !right_alt_is_alt {
-            board.send(altgr, Press);
+            board.send(RIGHT_ALT, Press);
             board.assert_typing_is_hidden();
             board.send(SHIFT, Press);
             board.assert_typing_is_hidden();
@@ -176,279 +191,300 @@ fn shortcuts_hide_typing_on_every_layout_and_level() {
 }
 
 #[test]
-fn shortcuts_hide_altgr_typing_while_the_layout_switch_is_still_on_its_way() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us,de");
-    board.send(RIGHT_ALT, Press);
-    board.assert_typing_is_hidden();
-}
-
-#[test]
 fn chords_are_named_with_their_modifiers() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    let cases: [(&[u16], u16, &str); 9] = [
-        (&[CTRL, SHIFT], 25, "Ctrl+Shift+P"),
+    let mut board = Board::new(shortcuts("us"));
+    let cases: [(&[u16], u16, &str); 10] = [
+        (&[CTRL, SHIFT], P, "Ctrl+Shift+P"),
         (&[97], C, "Ctrl+C"),
-        (&[SUPER], KEY_ENTER, "Super+Enter"),
+        (&[SUPER], ENTER, "Super+Enter"),
         (&[LEFT_ALT], 62, "Alt+F4"),
         (&[RIGHT_ALT], A, "Alt+A"),
-        (&[CTRL, SHIFT], ONE, "Ctrl+Shift+1"),
+        (&[CTRL, SHIFT], 2, "Ctrl+Shift+1"),
         (&[CTRL], SPACE, "Ctrl+Space"),
-        (&[SHIFT], 15, "Shift+Tab"),
+        (&[SHIFT], TAB, "Shift+Tab"),
+        (&[CTRL, LEFT_ALT], 59, "Ctrl+Alt+F1"),
         (&[], 105, "Left"),
     ];
     for (held, code, label) in cases {
-        assert_eq!(board.with_held(held, code).as_deref(), Some(label));
-    }
-    for code in [KEY_ENTER, 1, 15, 14, 59, 68, 87, 103, 108, 111] {
-        assert!(board.tap(code).is_some(), "named key {code}");
+        assert_eq!(board.with_held(held, code), [label]);
     }
 }
 
 #[test]
-fn a_chord_ends_with_its_modifier() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    board.send(CTRL, Press);
-    assert_eq!(board.tap(C).as_deref(), Some("Ctrl+C"));
-    board.send(CTRL, Release);
-    board.assert_typing_is_hidden();
+fn chords_on_other_layouts_use_the_key_apps_match() {
+    let chord = |layout, code| Board::new(shortcuts(layout)).with_held(&[CTRL], code);
+    assert_eq!(chord("ru,us", C), ["Ctrl+C"]);
+    assert_eq!(chord("ru", C), ["Ctrl+С"]);
+    let mut board = Board::new(shortcuts("us,de"));
+    assert_eq!(board.with_held(&[CTRL], Y), ["Ctrl+Y"]);
+    board.keys.set_layout(2, 1);
+    assert_eq!(board.with_held(&[CTRL], Y), ["Ctrl+Z"]);
+    // A paste's keymap has one layout.
+    board.keys.set_layout(1, 0);
+    assert_eq!(board.with_held(&[CTRL], Y), ["Ctrl+Z"]);
 }
 
+/// Each line is a leak a review reproduced: Ctrl goes up on one keyboard and
+/// `c` down on another so close together that their order means nothing.
 #[test]
-fn a_letter_still_down_when_ctrl_goes_down_stays_hidden() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    assert_eq!(board.send_at(C, Press, 0), None);
-    assert_eq!(board.send_at(CTRL, Press, 100), None);
-    assert_eq!(board.send_at(C, Repeat, 2_000), None);
-}
-
-#[test]
-fn a_chord_key_still_down_when_ctrl_goes_up_stops_repeating() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    board.send_at(CTRL, Press, 0);
-    assert!(board.send_at(C, Press, 10).is_some());
-    board.send_at(CTRL, Release, 100);
-    assert_eq!(board.send_at(C, Repeat, 2_000), None);
-}
-
-#[test]
-fn a_modifier_held_since_before_the_recording_counts() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    assert_eq!(board.send(CTRL, AlreadyDown), None);
-    assert_eq!(board.tap(C).as_deref(), Some("Ctrl+C"));
-    board.send(CTRL, Release);
-    board.assert_typing_is_hidden();
-}
-
-#[test]
-fn an_unseen_modifier_hides_rather_than_leaks() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    assert_eq!(board.tap(C), None);
-    assert_eq!(board.send(CTRL, Release), None);
-    assert_eq!(board.send(SHIFT, Release), None);
-    board.assert_typing_is_hidden();
-}
-
-#[test]
-fn a_typed_key_held_since_before_the_recording_shows_nothing() {
-    let mut board = Board::new(KeyDisplay::All, "us");
-    assert_eq!(board.send(A, AlreadyDown), None);
-    let later = board.now_ms + 5_000;
-    assert_eq!(board.send_at(A, Repeat, later), None);
-    assert_eq!(board.send(A, Release), None);
-}
-
-#[test]
-fn one_modifier_down_on_two_keyboards_needs_two_releases() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    board.send_from(1, CTRL, Press, 1);
-    board.send_from(2, CTRL, Press, 2);
-    board.send_from(1, CTRL, Release, 3);
-    assert_eq!(board.tap(C).as_deref(), Some("Ctrl+C"));
-    board.send_from(2, CTRL, Release, 200);
-    assert_eq!(board.tap(C), None);
-}
-
-#[test]
-fn hearing_of_a_modifier_twice_counts_once() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    board.send(CTRL, AlreadyDown);
-    board.send(CTRL, Press);
-    assert_eq!(board.tap(C).as_deref(), Some("Ctrl+C"));
-    board.send(CTRL, Release);
-    board.assert_typing_is_hidden();
-    board.send(CTRL, Release);
-    assert_eq!(board.with_held(&[CTRL], C).as_deref(), Some("Ctrl+C"));
-}
-
-#[test]
-fn changing_the_keymap_or_layout_keeps_modifiers_and_hides_typing() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    board.send(CTRL, Press);
-    board.tracker.set_configured(Some(names("us,ru", "", "")));
-    assert_eq!(board.tap(C), None);
-    board.tracker.announce(keymap("us,ru", "", ""));
-    assert_eq!(board.tap(C).as_deref(), Some("Ctrl+C"));
-    let names: Vec<String> = ["English (US)", "Russian"].map(String::from).into();
-    board.tracker.set_active_layout(&names, 1);
-    assert_eq!(board.tap(C).as_deref(), Some("Ctrl+C"));
-    board.send(CTRL, Release);
-    board.assert_typing_is_hidden();
-    board.tracker.set_active_layout(&names, 0);
-    board.assert_typing_is_hidden();
-}
-
-#[test]
-fn a_layout_switched_by_key_is_followed() {
-    let mut board = Board::with(KeyDisplay::All, confirmed("us,ru", "grp:alt_shift_toggle"));
-    assert_eq!(board.tap(A).as_deref(), Some("text:a"));
-    board.with_held(&[LEFT_ALT], SHIFT);
-    assert_eq!(board.tap(A).as_deref(), Some("text:ф"));
-}
-
-/// Pressing these holds Ctrl on the compositor's side and nothing on ours, or
-/// the other way round.
-#[test]
-fn letters_stay_hidden_unless_the_compositor_uses_the_configured_layout() {
-    let swapped = || keymap("us", "", "ctrl:swapcaps");
-    let us = || Some(names("us", "", ""));
-    let guesses = [
-        ("a US fallback", tracker(None, swapped())),
-        ("no announcement", tracker(us(), String::new())),
-        ("another config", tracker(us(), swapped())),
-        ("unreadable config", tracker(None, keymap("us", "", ""))),
-    ];
-    for (case, tracker) in guesses {
-        let mut board = Board::with(KeyDisplay::Shortcuts, tracker);
-        for held in [CTRL, CAPS, SUPER, LEFT_ALT] {
-            board.send(held, Press);
-            for code in typing_keys() {
-                assert_eq!(board.tap(code), None, "{case}: {held} {code}");
+fn a_release_around_the_key_leaves_no_chord_in_either_order() {
+    for release_us in [95_000, 96_000, 99_999, 100_000, 100_001, 105_000, 120_000] {
+        for release_first in [true, false] {
+            let mut board = Board::new(shortcuts("us"));
+            board.at(1, CTRL, Press, 10_000);
+            if release_first {
+                board.at(1, CTRL, Release, release_us);
             }
-            board.send(held, Release);
+            board.at(2, C, Press, 100_000);
+            if !release_first {
+                board.at(1, CTRL, Release, release_us);
+            }
+            assert_eq!(board.shown(), [""; 0], "{release_us} {release_first}");
+            assert!(!remembers_typing(&board.keys));
         }
-        let named = board.with_held(&[SUPER], KEY_ENTER);
-        assert_eq!(named.as_deref(), Some("Super+Enter"), "{case}");
     }
 }
 
 #[test]
-fn a_configured_swap_shows_the_right_key_as_ctrl() {
-    let mut board = Board::with(KeyDisplay::Shortcuts, confirmed("us", "ctrl:swapcaps"));
-    assert_eq!(board.with_held(&[CAPS], C).as_deref(), Some("Ctrl+C"));
-    assert_eq!(board.with_held(&[CTRL], C), None);
-}
-
-/// Everything in it is a US layout except that `a` holds Ctrl.
-fn remapped() -> String {
-    let us = keymap("us", "", "");
-    let (before, rest) = us.split_once("key <AC01>").expect("the a key");
-    let (_, after) = rest.split_once(';').expect("its end");
-    let map = format!(
-        "{before}key <AC01> {{ [ Control_L ] }};\nmodifier_map Control {{ <AC01> }};{after}"
-    );
-    assert!(KeyTracker::new().compile_text(map.clone()).is_some());
-    map
+fn a_modifier_must_be_down_well_before_the_key() {
+    let chord = |press_us| {
+        let mut board = Board::new(shortcuts("us"));
+        board.at(1, CTRL, Press, press_us);
+        board.at(1, C, Press, 100_000);
+        board.shown()
+    };
+    assert_eq!(chord(94_999), ["Ctrl+C"]);
+    for press_us in [95_000, 99_000, 100_000, 100_500] {
+        assert_eq!(chord(press_us), [""; 0], "{press_us}");
+    }
+    // Another modifier goes down right beside the key.
+    let mut board = Board::new(shortcuts("us"));
+    board.at(1, CTRL, Press, 10_000);
+    board.at(2, C, Press, 100_000);
+    board.at(1, SHIFT, Press, 97_000);
+    assert_eq!(board.shown(), [""; 0]);
 }
 
 #[test]
-fn a_virtual_keymap_is_never_taken_for_the_physical_one() {
-    let wtype = r#"xkb_keymap {
-        xkb_keycodes "(unnamed)" { minimum = 8; maximum = 40; <K1> = 38; <K2> = 36; };
-        xkb_types "(unnamed)" { include "complete" };
-        xkb_compatibility "(unnamed)" { include "complete" };
-        xkb_symbols "(unnamed)" { key <K1> {[Escape]}; key <K2> {[Return]}; };
-    };"#;
-    for virtual_keymap in [wtype.to_owned(), remapped()] {
-        let us = || Some(names("us", "", ""));
-        let mut board = Board::with(KeyDisplay::Shortcuts, tracker(us(), virtual_keymap.clone()));
-        assert!(!board.tracker.is_confirmed());
+fn nothing_shows_before_its_time() {
+    let mut board = Board::new(shortcuts("us"));
+    board.at(1, CTRL, Press, 10_000);
+    board.at(1, C, Press, 100_000);
+    assert_eq!(board.keys.next_ns(), Some(130 * MS));
+    assert!(board.keys.decide(130 * MS - 1).is_empty());
+    assert_eq!(board.keys.decide(130 * MS).len(), 1);
+    assert_eq!(board.keys.next_ns(), None);
+}
+
+#[test]
+fn an_uncertain_named_key_shows_without_modifiers() {
+    let mut board = Board::new(shortcuts("us"));
+    board.at(1, CTRL, Press, 10_000);
+    board.at(2, ENTER, Press, 100_000);
+    board.at(1, CTRL, Release, 101_000);
+    assert_eq!(board.shown(), ["Enter"]);
+}
+
+#[test]
+fn a_modifier_that_was_not_seen_going_down_counts_for_nothing() {
+    let mut board = Board::new(shortcuts("us"));
+    board.send(CTRL, Repeat);
+    assert_eq!(board.tap(C), [""; 0]);
+    board.send(CTRL, Release);
+    assert_eq!(board.with_held(&[CTRL], C), ["Ctrl+C"]);
+    for forget in [true, false] {
+        board.send(CTRL, Press);
+        if forget {
+            board.keys.forget();
+        } else {
+            board.keys.lost(board.now_ms * MS);
+        }
+        assert_eq!(board.tap(C), [""; 0]);
+        assert_eq!(board.tap(ENTER), ["Enter"]);
+        board.send(CTRL, Release);
+        assert_eq!(board.with_held(&[CTRL], C), ["Ctrl+C"]);
+    }
+}
+
+#[test]
+fn losing_a_keyboard_takes_back_what_was_not_decided() {
+    let mut board = Board::new(shortcuts("us"));
+    board.at(1, CTRL, Press, 10_000);
+    board.at(1, C, Press, 100_000);
+    board.keys.lost(120 * MS);
+    assert_eq!(board.shown(), [""; 0]);
+}
+
+/// niri takes all keyboards for one: the first release of a key ends it, and
+/// a keyboard that leaves takes with it whatever it may have held.
+#[test]
+fn one_keyboard_can_end_what_another_holds() {
+    for lost in [false, true] {
+        let mut board = Board::new(shortcuts("us"));
+        board.at(1, CTRL, Press, 10_000);
+        board.at(2, CTRL, Press, 20_000);
+        if lost {
+            board.keys.lost(30 * MS);
+        } else {
+            board.at(2, CTRL, Release, 30_000);
+        }
+        board.at(1, C, Press, 100_000);
+        assert_eq!(board.shown(), [""; 0]);
+        board.at(1, CTRL, Release, 200_000);
+        board.at(1, CTRL, Press, 210_000);
+        board.at(2, C, Press, 300_000);
+        assert_eq!(board.shown(), ["Ctrl+C"]);
+    }
+}
+
+/// Two keyboards' clocks differ: the press may have come first, and then the
+/// other keyboard's release has ended the key.
+#[test]
+fn a_modifier_pressed_right_beside_a_release_does_not_count() {
+    for (release_us, counts) in [(48_000, false), (52_000, false), (40_000, true)] {
+        let mut board = Board::new(shortcuts("us"));
+        board.at(2, CTRL, Press, 10_000);
+        board.at(2, CTRL, Release, release_us);
+        board.at(1, CTRL, Press, 50_000);
+        board.at(1, C, Press, 200_000);
+        let shown = board.shown();
+        assert_eq!(shown.len(), usize::from(counts), "{release_us}: {shown:?}");
+    }
+}
+
+#[test]
+fn a_configured_swap_makes_the_right_key_ctrl() {
+    let keys = Shortcuts::new(keymap("us", "", "ctrl:swapcaps"));
+    let mut board = Board::new(Keys::Shortcuts(keys));
+    assert_eq!(board.with_held(&[CAPS], C), ["Ctrl+C"]);
+    assert_eq!(board.with_held(&[CTRL], C), [""; 0]);
+}
+
+fn board(keymap: Keymap) -> Board {
+    Board::new(Keys::Shortcuts(Shortcuts::new(keymap)))
+}
+
+/// A key that is Ctrl only sometimes makes it unclear when Ctrl is held at
+/// all, so no Ctrl chord shows any more. Other modifiers are not affected.
+#[test]
+fn a_modifier_some_key_has_only_at_times_is_given_up() {
+    let left =
+        |actions: &str| format!("key <LCTL> {{ [ Control_L ], actions[1] = [ {actions} ] }};");
+    let changes = [
+        (
+            "AC01",
+            "key <AC01> { symbols[1] = [ a, A ], symbols[2] = [ Control_L ] };\
+             modifier_map Control { <AC01> };"
+                .to_owned(),
+        ),
+        (
+            "AC01",
+            "key <AC01> { [ a, Control_L ] }; modifier_map Control { <AC01> };".to_owned(),
+        ),
+        (
+            "LCTL",
+            "key <LCTL> { [ Control_L, ISO_Next_Group ] };".to_owned(),
+        ),
+        ("LCTL", left("LatchMods(mods=Control)")),
+        ("LCTL", left("LockMods(mods=Control)")),
+        ("LCTL", left("SetMods(mods=Control+Shift)")),
+    ];
+    for (key, symbols) in changes {
+        let mut board = board(changed(&[(key, &symbols)]));
+        for ctrl in [CTRL, 97] {
+            board.send(ctrl, Press);
+            board.assert_typing_is_hidden();
+            board.send(ctrl, Release);
+        }
         board.send(A, Press);
-        assert_eq!(board.tap(C), None);
-        board.send(A, Release);
-
-        // niri goes back to the real one, and later there is another paste.
-        board.tracker.announce(keymap("us", "", ""));
-        board.tracker.announce(virtual_keymap);
-        assert_eq!(board.with_held(&[CTRL], C).as_deref(), Some("Ctrl+C"));
         board.assert_typing_is_hidden();
-        let foreign = ["(unnamed)".to_owned()];
-        board.tracker.set_active_layout(&foreign, 0);
-        assert_eq!(board.with_held(&[CTRL], C).as_deref(), Some("Ctrl+C"));
+        board.send(A, Release);
+        assert_eq!(board.with_held(&[SUPER], C), ["Super+C"], "{symbols}");
     }
 }
 
 #[test]
-fn losing_the_session_or_a_keyboard_hides_letter_chords() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    board.certain = false;
-    assert_eq!(board.with_held(&[CTRL], C), None);
-    board.certain = true;
-    assert_eq!(board.with_held(&[CTRL], C).as_deref(), Some("Ctrl+C"));
-    board.tracker.doubt();
-    assert_eq!(board.with_held(&[CTRL], C), None);
-    board.tracker.set_configured(Some(names("us", "", "")));
-    assert_eq!(board.with_held(&[CTRL], C).as_deref(), Some("Ctrl+C"));
-    board.tracker.lose_session();
-    assert_eq!(board.with_held(&[CTRL], C), None);
-    assert_eq!(
-        board.with_held(&[CTRL], KEY_ENTER).as_deref(),
-        Some("Ctrl+Enter")
-    );
+fn a_layout_switch_on_ctrl_and_shift_leaves_super_and_alt() {
+    let mut board = board(keymap("us,ru", "", "grp:ctrl_shift_toggle"));
+    assert_eq!(board.with_held(&[CTRL], C), [""; 0]);
+    assert_eq!(board.with_held(&[SUPER], C), ["Super+C"]);
+    assert_eq!(board.with_held(&[LEFT_ALT], C), ["Alt+C"]);
+}
+
+/// The symbol alone does not make a modifier: here it changes nothing, so an
+/// app sees plain typing.
+#[test]
+fn a_modifier_counts_by_what_it_does() {
+    let f13 = |symbols| board(changed(&[("FK13", symbols)]));
+    let mut ctrl = f13("key <FK13> { [ Control_L ] }; modifier_map Control { <FK13> };");
+    assert_eq!(ctrl.with_held(&[F13], C), ["Ctrl+C"]);
+    let mut nothing = f13("key <FK13> { [ Control_L ], actions[1] = [ NoAction() ] };");
+    nothing.send(F13, Press);
+    nothing.assert_typing_is_hidden();
 }
 
 #[test]
-fn keypad_digits_never_pass_for_arrows() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "us");
-    board.tracker.set_locks(false, false);
-    assert_eq!(board.tap(KP1), None);
-    assert_eq!(board.with_held(&[CTRL], KP1).as_deref(), Some("Ctrl+End"));
-    board.tracker.set_locks(false, true);
-    assert_eq!(board.with_held(&[CTRL], KP1).as_deref(), Some("Ctrl+1"));
+fn names_come_from_the_map_and_never_cover_typing() {
+    let mut board = board(changed(&[
+        ("CAPS", "key <CAPS> { [ Escape ] };"),
+        ("ESC", "key <ESC> { [ q, Q ] };"),
+        ("TAB", "key <TAB> { [ Tab, dead_acute ] };"),
+        (
+            "RTRN",
+            "key <RTRN> { symbols[1] = [ Return ], symbols[2] = [ BackSpace ] };",
+        ),
+    ]));
+    assert_eq!(board.tap(CAPS), ["Escape"]);
+    for code in [1, TAB, ENTER] {
+        assert_eq!(board.tap(code), [""; 0], "{code}");
+    }
+    assert_eq!(board.tap(BACKSPACE), ["Backspace"]);
 }
 
+/// `br(thinkpad)` has `/` where Right Ctrl is.
 #[test]
-fn off_and_the_draw_key_show_nothing() {
-    let mut board = Board::new(KeyDisplay::Off, "us");
-    assert_eq!(board.with_held(&[CTRL], C), None);
-    assert_eq!(board.tap(KEY_ENTER), None);
-    let input = KeyInput {
-        device: 1,
-        code: 183,
-        motion: Press,
-        at_ns: 0,
-    };
-    let showing = Showing {
-        mode: KeyDisplay::All,
-        draw_key: DrawKey::parse("f13").expect("a known key"),
-        certain: true,
-    };
-    assert!(confirmed("us", "").key(input, showing).is_none());
+fn a_key_types_if_it_does_at_any_level_of_any_layout() {
+    const RIGHT_CTRL: u16 = 97;
+    assert!(!keymap("us,de", "", "").types(RIGHT_CTRL));
+    assert!(keymap("br", "thinkpad", "").types(RIGHT_CTRL));
+    assert!(keymap("us,br", ",thinkpad", "").types(RIGHT_CTRL));
+    assert!(keymap("us", "intl", "").types(40));
+    assert!(!keymap("us", "", "").types(F13));
 }
 
 #[test]
 fn all_shows_typed_text() {
-    let mut board = Board::new(KeyDisplay::All, "us");
-    assert_eq!(board.tap(A).as_deref(), Some("text:a"));
-    assert_eq!(board.with_held(&[SHIFT], A).as_deref(), Some("text:A"));
-    assert_eq!(board.tap(SPACE).as_deref(), Some("text: "));
-    assert_eq!(board.tap(BACKSPACE).as_deref(), Some("erase"));
-    assert_eq!(
-        board.with_held(&[CTRL], BACKSPACE).as_deref(),
-        Some("Ctrl+Backspace")
-    );
-    board.tracker.set_locks(true, true);
-    assert_eq!(board.tap(A).as_deref(), Some("text:A"));
-    assert_eq!(board.tap(KP1).as_deref(), Some("text:1"));
-    let mut german = Board::new(KeyDisplay::All, "de");
-    assert_eq!(german.with_held(&[RIGHT_ALT], E).as_deref(), Some("text:€"));
+    let mut board = Board::new(typing());
+    assert_eq!(board.tap(A), ["text:a"]);
+    assert_eq!(board.with_held(&[SHIFT], A), ["text:A"]);
+    assert_eq!(board.tap(SPACE), ["text: "]);
+    assert_eq!(board.tap(BACKSPACE), ["erase"]);
+    assert_eq!(board.with_held(&[CTRL], BACKSPACE), ["Ctrl+Backspace"]);
+    assert_eq!(board.with_held(&[CTRL], C), ["Ctrl+C"]);
+    let Keys::All(keys) = &mut board.keys else {
+        unreachable!()
+    };
+    keys.set_locks(true, true);
+    assert_eq!(board.tap(A), ["text:A"]);
+    assert_eq!(board.tap(KP1), ["text:1"]);
+    board.keys.forget();
+    assert_eq!(board.tap(A), ["text:A"]);
 }
 
 #[test]
-fn dead_keys_compose_in_all_and_stay_hidden_in_shortcuts() {
-    let intl = || tracker(Some(names("us", "intl", "")), keymap("us", "intl", ""));
-    let mut board = Board::with(KeyDisplay::All, intl());
+fn all_follows_the_active_layout() {
+    let mut board = Board::new(Keys::All(Box::new(plain(names("us,de", "", "")))));
+    assert_eq!(board.tap(Y), ["text:y"]);
+    board.keys.set_layout(2, 1);
+    assert_eq!(board.tap(Y), ["text:z"]);
+    assert_eq!(board.with_held(&[RIGHT_ALT], E), ["text:€"]);
+}
+
+#[test]
+fn dead_keys_compose() {
+    let mut keys = plain(names("us", "intl", ""));
     let table = xkb::compose::Table::new_from_buffer(
-        &board.tracker.context,
+        &keys.keymap.context,
         "<dead_acute> <e> : \"é\" eacute\n",
         "C",
         xkb::compose::FORMAT_TEXT_V1,
@@ -456,41 +492,26 @@ fn dead_keys_compose_in_all_and_stay_hidden_in_shortcuts() {
     )
     .expect("a valid compose table");
     let compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
-    board.tracker.compose = Some(compose);
-    assert_eq!(board.tap(40), None);
-    assert_eq!(board.tap(E).as_deref(), Some("text:é"));
-    let mut shortcuts = Board::with(KeyDisplay::Shortcuts, intl());
-    shortcuts.assert_typing_is_hidden();
+    keys.compose = Some(compose);
+    let mut board = Board::new(Keys::All(Box::new(keys)));
+    assert_eq!(board.tap(40), [""; 0]);
+    assert_eq!(board.tap(E), ["text:é"]);
 }
 
 #[test]
-fn repeats_follow_the_compositors_rate_not_the_kernels() {
-    let mut board = Board::new(KeyDisplay::All, "us");
-    board.tracker.set_repeat(RepeatRate {
+fn typed_repeats_follow_niris_rate_not_the_kernels() {
+    let mut keys = plain(names("us", "", ""));
+    keys.repeat = RepeatRate {
         delay_ms: 600,
         per_second: 10,
-    });
-    assert_eq!(board.send_at(A, Press, 0), Some(("text:a".into(), 1)));
-    let typed: u32 = (0..=30)
-        .filter_map(|n| board.send_at(A, Repeat, 250 + n * 33))
-        .map(|(_, times)| times)
-        .sum();
-    assert_eq!(typed, 7);
-}
-
-#[test]
-fn chords_on_other_scripts_use_the_latin_key() {
-    let mut board = Board::new(KeyDisplay::Shortcuts, "ru,us");
-    assert_eq!(board.with_held(&[CTRL], C).as_deref(), Some("Ctrl+C"));
-    let mut only_russian = Board::new(KeyDisplay::Shortcuts, "ru");
-    assert_eq!(
-        only_russian.with_held(&[CTRL], C).as_deref(),
-        Some("Ctrl+С")
-    );
-    assert_eq!(
-        only_russian.with_held(&[CTRL], LEFT_BRACKET).as_deref(),
-        Some("Ctrl+Х")
-    );
+    };
+    let mut board = Board::new(Keys::All(Box::new(keys)));
+    board.at(1, A, Press, 0);
+    for n in 0..=30 {
+        board.at(1, A, Repeat, (250 + n * 33) * 1_000);
+    }
+    let decided = board.keys.decide(5_000 * MS);
+    assert_eq!(decided.iter().map(|decided| decided.times).sum::<u32>(), 8);
 }
 
 #[test]
