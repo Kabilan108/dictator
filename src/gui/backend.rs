@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -240,6 +241,13 @@ pub enum Request {
     /// Stores the switches in `runtime.json`; answered with
     /// [`Reply::Cleanup`].
     SetCleanup(CleanupSettings),
+    /// Answered with [`Reply::Capture`].
+    #[cfg(feature = "capture")]
+    Capture,
+    /// Stores the settings in `runtime.json`; answered with
+    /// [`Reply::Capture`].
+    #[cfg(feature = "capture")]
+    SetCapture(Box<crate::capture::config::CaptureSettings>),
 }
 
 /// Replies cross an mpsc channel a few times per second, so the size spread
@@ -265,11 +273,15 @@ pub enum Reply {
     Providers(Result<Vec<ProviderInfo>, String>),
     /// Answers [`Request::Cleanup`] and [`Request::SetCleanup`].
     Cleanup(Result<CleanupStatus, String>),
+    #[cfg(feature = "capture")]
+    Capture(Result<crate::capture::config::Loaded, String>),
 }
 
 pub struct Backend {
     request_tx: Sender<Request>,
     reply_rx: Receiver<Reply>,
+    /// Requests the worker has not answered; each gets one reply.
+    unanswered: Cell<usize>,
     pub managed_settings: ManagedSettings,
 }
 
@@ -296,12 +308,19 @@ impl Backend {
         Self {
             request_tx,
             reply_rx,
+            unanswered: Cell::new(0),
             managed_settings,
         }
     }
 
     pub fn send(&self, request: Request) {
-        let _ = self.request_tx.send(request);
+        if self.request_tx.send(request).is_ok() {
+            self.unanswered.set(self.unanswered.get() + 1);
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.unanswered.get() == 0
     }
 
     pub fn drain(&self) -> Vec<Reply> {
@@ -309,6 +328,8 @@ impl Backend {
         while let Ok(reply) = self.reply_rx.try_recv() {
             replies.push(reply);
         }
+        let left = self.unanswered.get().saturating_sub(replies.len());
+        self.unanswered.set(left);
         replies
     }
 }
@@ -378,6 +399,8 @@ fn live_request_kind(request: &Request) -> LiveRequestKind {
         | Request::RemoveGlossaryTerm(_)
         | Request::Cleanup
         | Request::SetCleanup(_) => LiveRequestKind::Service,
+        #[cfg(feature = "capture")]
+        Request::Capture | Request::SetCapture(_) => LiveRequestKind::Service,
     }
 }
 
@@ -445,6 +468,8 @@ fn failed_reply(request: Request, message: &str) -> Reply {
         }
         Request::AddGlossaryTerm(_) => Reply::GlossaryAdded(Err(message.to_string())),
         Request::Cleanup | Request::SetCleanup(_) => Reply::Cleanup(Err(message.to_string())),
+        #[cfg(feature = "capture")]
+        Request::Capture | Request::SetCapture(_) => Reply::Capture(Err(message.to_string())),
     }
 }
 
@@ -805,6 +830,14 @@ fn handle_live_service(
             .map(|_| cleanup_status(runtime, &fallback.cleanup))
             .map_err(|error| format!("{error:#}")),
         ),
+        #[cfg(feature = "capture")]
+        Request::Capture => Reply::Capture(Ok(crate::capture::config::Sources::default().load())),
+        #[cfg(feature = "capture")]
+        Request::SetCapture(wanted) => Reply::Capture(
+            crate::capture::config::Sources::default()
+                .save(&wanted)
+                .map_err(|error| format!("{error:#}")),
+        ),
         Request::History { .. }
         | Request::Detail(_)
         | Request::SaveRevision { .. }
@@ -1149,6 +1182,11 @@ fn run_demo_worker(requests: Receiver<Request>, replies: Sender<Reply>) {
     let mut microphones = demo_microphones();
     let mut providers = demo_providers();
     let mut glossary: Vec<String> = DEMO_GLOSSARY.map(str::to_string).to_vec();
+    #[cfg(feature = "capture")]
+    let mut capture = crate::capture::config::Loaded {
+        settings: super::settings::capture::demo_settings(),
+        problems: Vec::new(),
+    };
     let mut cleanup = CleanupStatus {
         enabled: true,
         style: CleanupStyle::Prose,
@@ -1372,6 +1410,13 @@ fn run_demo_worker(requests: Receiver<Request>, replies: Sender<Reply>) {
                 cleanup.style = wanted.style;
                 cleanup.loaded = wanted.enabled;
                 Reply::Cleanup(Ok(cleanup.clone()))
+            }
+            #[cfg(feature = "capture")]
+            Request::Capture => Reply::Capture(Ok(capture.clone())),
+            #[cfg(feature = "capture")]
+            Request::SetCapture(wanted) => {
+                capture.settings = *wanted;
+                Reply::Capture(Ok(capture.clone()))
             }
         };
         if replies.send(reply).is_err() {

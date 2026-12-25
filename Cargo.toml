@@ -1,6 +1,6 @@
 [package]
 name = "dictator"
-version = "3.2.0"
+version = "3.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -18,12 +18,15 @@ name = "dictator"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = { version = "0.2", optional = true }
+base64 = { version = "0.22", optional = true }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 anyhow = "1"
 libc = "0.2"
+png = { version = "0.18", optional = true }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -37,12 +40,22 @@ tract-onnx = { version = "=0.23.11", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["json", "fmt", "std", "registry"] }
 uuid = { version = "1", features = ["v4"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-rune = { git = "https://github.com/anomalyco/rune.git", rev = "4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00", optional = true }
-rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00", optional = true }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00", optional = true }
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "e63ebe867d439027cacc81372c9931802c8ef512", optional = true }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "e63ebe867d439027cacc81372c9931802c8ef512", optional = true }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "e63ebe867d439027cacc81372c9931802c8ef512", optional = true }
 futures-util = { version = "0.3", default-features = false }
 unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
+ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "avfilter", "avformat", "swscale"], optional = true }
+memmap2 = { version = "0.9", optional = true }
+input = { version = "0.10", default-features = false, features = ["udev", "libinput_1_21"], optional = true }
+# KDL 1, the version niri's config is written in.
+kdl = { version = "4.7", optional = true }
+udev = { version = "0.9", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"], optional = true }
+xkbcommon = { version = "0.9", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -57,6 +70,21 @@ lto = "thin"
 [features]
 default = []
 gui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode"]
+# Screen capture without its on-screen parts; `dictator-capture` needs both.
+capture = [
+    "dep:ab_glyph",
+    "dep:ash",
+    "dep:base64",
+    "dep:ffmpeg-sys-next",
+    "dep:input",
+    "dep:kdl",
+    "dep:memmap2",
+    "dep:png",
+    "dep:udev",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:xkbcommon",
+]
 
 [[bin]]
 name = "dictator-gui"
@@ -67,3 +95,20 @@ required-features = ["gui"]
 name = "dictator-osd"
 path = "src/bin/dictator-osd.rs"
 required-features = ["gui"]
+
+[[bin]]
+name = "dictator-capture"
+path = "src/bin/dictator-capture.rs"
+required-features = ["gui", "capture"]
+
+# The picker alone: `--snap out.png --scene <name>` draws a still.
+[[example]]
+name = "capture-picker"
+path = "src/gui/capture/picker/example.rs"
+required-features = ["gui", "capture"]
+
+# Pictures and a live harness for the overlay's own development.
+[[example]]
+name = "capture-overlay"
+path = "src/gui/capture/overlay/main.rs"
+required-features = ["gui", "capture"]

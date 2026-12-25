@@ -23,7 +23,7 @@
           pkgs = import nixpkgs { inherit system; };
           lib = pkgs.lib;
           craneLib = crane.mkLib pkgs;
-          version = "3.2.0";
+          version = "3.3.0";
           guiLibraryPath = lib.makeLibraryPath (
             with pkgs;
             [
@@ -49,6 +49,7 @@
               ./build.rs
               ./src
               ./assets
+              ./skills
             ];
           };
 
@@ -62,8 +63,8 @@
             # its `source` in Cargo.lock. Bump both with the `rev` in
             # Cargo.toml: copy the new source, set the hash to lib.fakeHash,
             # build, and take the hash the error prints.
-            outputHashes."git+https://github.com/anomalyco/rune.git?rev=4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00#4fbd2d6ac4dd12595dd8ed0b7849b28a309c7c00" =
-              "sha256-7XrJm3glNR9hrp4VfBL1w93lOuCk9sT5wlCIJ5wIQm0=";
+            outputHashes."git+https://github.com/anomalyco/rune.git?rev=e63ebe867d439027cacc81372c9931802c8ef512#e63ebe867d439027cacc81372c9931802c8ef512" =
+              "sha256-FYfNc7B1JPNjSvM4Ars/Hkoz1ysXtpIydR6kRg/oCEE=";
             # Rune vendors patched crates with cargo's Cargo.toml.orig beside
             # their manifests, and crane lists every crate in the checkout with
             # `cargo package`, which refuses that file name.
@@ -90,14 +91,18 @@
           };
 
           guiArgs = coreArgs // {
-            cargoExtraArgs = "--locked --features gui";
+            cargoExtraArgs = "--locked --features gui,capture";
+            nativeBuildInputs = coreArgs.nativeBuildInputs ++ [ pkgs.rustPlatform.bindgenHook ];
             buildInputs =
               coreArgs.buildInputs
               ++ (with pkgs; [
+                ffmpeg
                 fontconfig
                 libxcb
                 freetype
+                libinput
                 libxkbcommon
+                udev
                 wayland
                 libGL
                 vulkan-loader
@@ -128,7 +133,7 @@
           );
 
           # Starts from dictator-deps to reuse ~186 core crates. Feature
-          # unification under `--features gui` still rebuilds ~60 shared crates
+          # unification under `--features gui,capture` still rebuilds ~60 shared crates
           # (including tract, reqwest, zbus, and rusqlite), which is still
           # faster combined than building both graphs independently.
           dictator-gui-deps = craneLib.mkCargoDerivation (
@@ -191,10 +196,20 @@
                   } \
                   --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
                 wrapProgram $out/bin/dictator-osd --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
+                # A suffix, so a session's own wl-copy or xdg-open is used first.
+                wrapProgram $out/bin/dictator-capture \
+                  --suffix PATH : ${
+                    lib.makeBinPath [
+                      pkgs.pulseaudio
+                      pkgs.wl-clipboard
+                      pkgs.xdg-utils
+                    ]
+                  } \
+                  --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
               '';
 
               meta = meta // {
-                description = "Dictator desktop application";
+                description = "Dictator desktop application, overlay and screen capture";
                 mainProgram = "dictator-gui";
               };
             }
@@ -230,6 +245,7 @@
             ffmpeg
             pulseaudio
             pkg-config
+            rustPlatform.bindgenHook # libclang for ffmpeg-sys-next
             libxcb
             fontconfig
             freetype
@@ -238,6 +254,8 @@
             libGL
             vulkan-loader
             openssl
+            libinput # Pointer devices during a screen capture
+            udev
           ];
           guiLibraries = with pkgs; [
             libxkbcommon

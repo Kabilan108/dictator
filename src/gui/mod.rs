@@ -2,6 +2,8 @@
 //! backend worker the daemon's history, statistics and settings come from.
 
 pub mod backend;
+#[cfg(feature = "capture")]
+pub mod capture;
 mod charts;
 mod controls;
 mod dictation;
@@ -66,7 +68,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
 
 fn spec() -> AppSpec<Ui> {
     AppSpec {
-        title: "Dictator",
+        title: "Dictator".into(),
         size: WINDOW_SIZE,
         min_size: Some(MIN_SIZE),
         init: || Ui::new(true),
@@ -180,6 +182,8 @@ struct Ui {
     cleanup: Option<CleanupStatus>,
     cleanup_error: String,
     cleanup_pending: usize,
+    #[cfg(feature = "capture")]
+    capture: settings::capture::Form,
     glossary: Option<Glossary>,
     glossary_input: TextEdit,
     glossary_error: String,
@@ -248,6 +252,8 @@ impl Ui {
             cleanup: None,
             cleanup_error: String::new(),
             cleanup_pending: 0,
+            #[cfg(feature = "capture")]
+            capture: settings::capture::Form::default(),
             glossary: None,
             glossary_input: TextEdit::new(""),
             glossary_error: String::new(),
@@ -419,6 +425,8 @@ impl Ui {
                 self.backend.send(Request::Glossary);
                 self.backend.send(Request::Providers);
                 self.request_cleanup();
+                #[cfg(feature = "capture")]
+                self.request_capture();
                 if self.connection.is_none() {
                     self.check_connection();
                 }
@@ -892,6 +900,8 @@ impl Ui {
                     Err(error) => self.cleanup_error = error,
                 }
             }
+            #[cfg(feature = "capture")]
+            Reply::Capture(result) => self.adopt_capture(result),
         }
     }
 
@@ -986,18 +996,14 @@ impl Ui {
         }
     }
 
-    /// Waits for the worker to answer everything asked so far, so a scene
-    /// renders settled data on its first frame.
+    /// Waits for the worker to answer everything asked so far, and what those
+    /// answers led to, so a scene renders settled data on its first frame.
     fn settle(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut quiet = 0;
-        while Instant::now() < deadline && quiet < 6 {
-            if self.pump() {
-                quiet = 0;
-            } else {
-                quiet += 1;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        self.pump();
+        while !self.backend.is_settled() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            self.pump();
         }
     }
 }
@@ -1110,6 +1116,12 @@ const SCENES: &[Scene] = &[
         {
             ui.begin_term_edit(&term);
         }
+    }),
+    #[cfg(feature = "capture")]
+    ("settings-capture", |ui| {
+        ui.set_pane(Pane::Settings);
+        ui.settle();
+        settings::capture::demo_edit(ui);
     }),
 ];
 
@@ -1298,7 +1310,7 @@ fn nav_row(ui: &Ui, p: Paint, pane: Pane) -> El {
     } else {
         item.hover(p.k.c.hover)
     };
-    item.on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+    item.on_press(move |ui: &mut Ui, tx: &mut Tx| {
         if ui.pane != pane {
             tx.instant();
             ui.set_pane(pane);
