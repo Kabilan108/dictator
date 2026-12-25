@@ -340,9 +340,9 @@ mod tests {
         assert_eq!(
             marks.lines().collect::<Vec<_>>(),
             [
-                "#1 ✎① 0:02 red circle around x 0.81–0.92, y 0.83–0.93 · m1",
-                "#1 ✎② 0:03 blue arrow from x 0.80, y 0.80 to x 0.84, y 0.17 · m2",
-                "#4 ✎ 0:09 green pin 1 at (x 0.89, y 0.47) · m3",
+                "#1 ✎① 0:02 circled region x 0.81–0.92, y 0.83–0.93 in red · m1",
+                "#1 ✎② 0:03 drew an arrow from x 0.80, y 0.80 pointing to x 0.84, y 0.17 in blue · m2",
+                "#4 ✎ 0:09 pin 1 at x 0.89, y 0.47 in green · m3",
             ]
         );
         let marks = json(&library, &["inspect", "latest", "--marks", "--json"]);

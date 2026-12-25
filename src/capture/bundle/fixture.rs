@@ -1,24 +1,40 @@
 //! A synthetic capture: someone reviews a settings page, with ink, clicks,
 //! keys and a window change drawn into the "movie" as the overlay would.
 
+use std::collections::BTreeMap;
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use anyhow::{Result, ensure};
 use tokio_util::sync::CancellationToken;
 
 use super::canvas::{Canvas, Color};
 use super::mock::{Provider, Reply};
-use super::source::{Analysis, Analyze, Movie, MovieInfo, Sampler, Sampling};
-use super::store::{Bundle, Library};
+use super::pipeline::save;
+use super::source::{Movie, MovieInfo};
+use super::store::{Bundle, Library, write_private};
 use super::{Built, Request, Tools, build};
 use crate::capture::model::{
     Annotation, Autocrop, Button, Event, Frame, InkColor, Keyframe, KeyframeReason, Mark, Rect,
-    Session, Shape, Stroke, StrokePoint, Target, TargetMode, Tool, Transcript, WindowEntry,
-    WindowSnapshot,
+    Session, Shape, Stroke, StrokePoint, Target, TargetMode, TimedText, Tool, Transcript,
+    WindowEntry, WindowSnapshot,
 };
 
-pub const SIZE: (u32, u32) = (1_600, 900);
+/// Everything is laid out on this grid and drawn at the size asked for.
+const GRID: (u32, u32) = (1_600, 900);
+/// Frames are small so tests are quick; set this to see them as recorded.
+const FULL_SIZE: &str = "DICTATOR_CAPTURE_FIXTURE";
+
+pub fn size() -> (u32, u32) {
+    if std::env::var_os(FULL_SIZE).is_some() {
+        GRID
+    } else {
+        (GRID.0 / 2, GRID.1 / 2)
+    }
+}
+
 const DURATION_MS: u64 = 12_000;
 const CREATED_AT_MS: u64 = 1_792_933_491_953;
 
@@ -165,112 +181,93 @@ pub fn session() -> Session {
     }
 }
 
-/// What the analysis slice would give for [`session`].
-pub struct StubAnalysis;
-
-struct StubSampler {
-    times: Vec<u64>,
-}
-
-const SAMPLING: Sampling = Sampling {
-    step_ms: 1_000,
-    max_edge: 160,
-};
-
-impl Analyze for StubAnalysis {
-    fn sampling(&self) -> Sampling {
-        SAMPLING
-    }
-
-    fn start(&self, _: &Target) -> Box<dyn Sampler> {
-        Box::new(StubSampler { times: Vec::new() })
-    }
-}
-
-impl Sampler for StubSampler {
-    fn push(&mut self, frame: &Frame) {
-        assert_eq!(frame.width, SAMPLING.max_edge);
-        self.times.push(frame.t);
-    }
-
-    fn finish(self: Box<Self>, session: &Session, transcript: &Transcript) -> Result<Analysis> {
-        let expected: Vec<u64> = (0..DURATION_MS).step_by(1_000).collect();
-        ensure!(self.times == expected, "sampled at {:?}", self.times);
-        let mark = |id: &str, stroke: usize, shape, box_norm, text: &str| Mark {
-            id: id.into(),
-            strokes: vec![stroke],
-            t0: session.strokes[stroke].t0,
-            t1: session.strokes[stroke].t1,
-            box_norm,
-            shape,
-            color: session.strokes[stroke].color,
-            from: None,
-            to: None,
-            pin: session.strokes[stroke].pin,
-            description: text.into(),
-            frame: None,
-        };
-        let mut marks = vec![
-            mark("m1", 0, Shape::Circle, [0.81, 0.83, 0.92, 0.93], ""),
-            mark(
-                "m2",
-                1,
-                Shape::Arrow,
-                [0.80, 0.17, 0.84, 0.80],
-                "blue arrow from x 0.80, y 0.80 to x 0.84, y 0.17",
-            ),
-            mark("m3", 2, Shape::Pin, [0.89, 0.47, 0.89, 0.47], ""),
-        ];
-        marks[1].from = Some([0.80, 0.80]);
-        marks[1].to = Some([0.84, 0.17]);
-        marks[0].frame = Some("one".into());
-        marks[1].frame = Some("one".into());
-        let starts = [0, 5_200, 7_000, 8_600, 10_200, u64::MAX];
-        let keyframe = |n: usize, t, reason, file: &str, event: &str| Keyframe {
-            index: n,
-            t,
-            reason,
-            file: file.into(),
-            event: event.into(),
-            said: Some(super::text::join_words(
-                transcript
-                    .words
-                    .iter()
-                    .filter(|word| (starts[n - 1]..starts[n]).contains(&word.t0)),
-            ))
-            .filter(|said| !said.is_empty()),
-            mark_id: None,
-            crop: None,
-        };
-        let mut keyframes = vec![
-            keyframe(1, 3_700, KeyframeReason::Mark, "one", "marked"),
-            keyframe(2, 6_300, KeyframeReason::Click, "two", "clicked"),
-            keyframe(
-                3,
-                8_200,
-                KeyframeReason::SceneChange,
-                "three",
-                "scene changed",
-            ),
-            keyframe(4, 9_300, KeyframeReason::Mark, "four", "marked"),
-            keyframe(
-                5,
-                11_000,
-                KeyframeReason::SceneChange,
-                "five",
-                "scene changed",
-            ),
-        ];
-        keyframes[0].mark_id = Some("m1".into());
-        keyframes[3].mark_id = Some("m3".into());
-        keyframes[3].crop = Some([0.2, 0.2, 0.98, 0.8]);
-        Ok(Analysis {
-            marks,
-            keyframes,
-            autocrop: Some(Autocrop {
-                label: "the activity in Firefox".into(),
-            }),
+/// The same recording analysed by hand, so that tests of what is written
+/// about it don't move when the analysis is tuned.
+fn analysed() -> Annotation {
+    let session = session();
+    let words: Vec<TimedText> = WORDS
+        .iter()
+        .map(|&(t0, t1, text)| TimedText {
+            t0,
+            t1,
+            text: text.into(),
         })
+        .collect();
+    let mark = |stroke: usize, frame: usize, shape, box_norm, text: &str| Mark {
+        id: format!("m{}", stroke + 1),
+        strokes: vec![stroke],
+        t0: session.strokes[stroke].t0,
+        t1: session.strokes[stroke].t1,
+        box_norm,
+        shape,
+        color: session.strokes[stroke].color,
+        from: None,
+        to: None,
+        pin: session.strokes[stroke].pin,
+        description: text.into(),
+        frame: Some(format!("frames/frame-{frame:02}.png")),
+    };
+    let circle = "circled region x 0.81–0.92, y 0.83–0.93 in red";
+    let arrow = "drew an arrow from x 0.80, y 0.80 pointing to x 0.84, y 0.17 in blue";
+    let pin = "pin 1 at x 0.89, y 0.47 in green";
+    let mut marks = vec![
+        mark(0, 1, Shape::Circle, [0.81, 0.83, 0.92, 0.93], circle),
+        mark(1, 1, Shape::Arrow, [0.80, 0.17, 0.84, 0.80], arrow),
+        mark(2, 4, Shape::Pin, [0.89, 0.47, 0.89, 0.47], pin),
+    ];
+    marks[1].from = Some([0.80, 0.80]);
+    marks[1].to = Some([0.84, 0.17]);
+
+    let starts = [0, 5_200, 7_000, 8_600, 10_200, u64::MAX];
+    let keyframe = |n: usize, t, reason, event: &str| Keyframe {
+        index: n,
+        t,
+        reason,
+        file: format!("frames/frame-{n:02}.png"),
+        event: event.into(),
+        said: Some(super::text::join_words(
+            words
+                .iter()
+                .filter(|word| (starts[n - 1]..starts[n]).contains(&word.t0)),
+        )),
+        mark_id: None,
+        crop: None,
+    };
+    let mut keyframes = vec![
+        keyframe(1, 3_700, KeyframeReason::Mark, "marked"),
+        keyframe(2, 6_300, KeyframeReason::Click, "clicked"),
+        keyframe(3, 8_200, KeyframeReason::SceneChange, "scene changed"),
+        keyframe(4, 9_300, KeyframeReason::Mark, "marked"),
+        keyframe(5, 11_000, KeyframeReason::SceneChange, "scene changed"),
+    ];
+    keyframes[0].mark_id = Some("m1".into());
+    keyframes[3].mark_id = Some("m3".into());
+    keyframes[3].crop = Some([0.2, 0.2, 0.98, 0.8]);
+    Annotation {
+        id: String::new(),
+        created_at_ms: session.created_at_ms,
+        duration_ms: session.duration_ms,
+        title: session.title,
+        target: session.target,
+        transcript: Transcript {
+            source: "mock".into(),
+            text: super::text::join_words(&words),
+            segments: super::transcript::segments_from_words(&words),
+            words,
+            ..Transcript::default()
+        },
+        strokes: session.strokes,
+        marks,
+        events: session.events,
+        keyframes,
+        contact_sheet: String::new(),
+        video: Some("recording.mp4".into()),
+        audio: None,
+        windows: session.windows,
+        cursor: session.cursor,
+        autocrop: Some(Autocrop {
+            label: "the activity in Firefox".into(),
+        }),
     }
 }
 
@@ -280,41 +277,76 @@ pub struct Screen;
 impl Movie for Screen {
     fn frames_at(&self, movie: &Path, times_ms: &[u64], max_edge: u32) -> Result<Vec<Frame>> {
         ensure!(movie.is_file(), "no movie at {}", movie.display());
-        Ok(times_ms
-            .iter()
-            .map(|&t| {
-                let screen = draw(t);
-                if max_edge == 0 {
-                    screen
-                } else {
-                    screen.fitted(max_edge)
-                }
-                .into_frame(t)
-            })
-            .collect())
+        let (width, _) = size();
+        let width = match max_edge {
+            0 => width,
+            edge => width.min(edge),
+        };
+        Ok(times_ms.iter().map(|&t| draw(t, width)).collect())
     }
 
     fn probe(&self, _: &Path) -> Result<MovieInfo> {
         Ok(MovieInfo {
-            width: SIZE.0,
-            height: SIZE.1,
+            width: size().0,
+            height: size().1,
             duration_ms: DURATION_MS,
         })
     }
 }
 
-static SETTINGS: LazyLock<Canvas> = LazyLock::new(|| page("Settings", 1, false));
-static BILLING: LazyLock<Canvas> = LazyLock::new(|| page("Billing", 4, true));
-
-fn label(canvas: &mut Canvas, text: &str, x: f32, y: f32, size: f32, color: Color) {
-    let width = super::canvas::text_width(text, size);
-    canvas.text(text, [x + width / 2.0, y], size, color);
+/// A canvas drawn on in grid units.
+#[derive(Clone)]
+struct Ui {
+    canvas: Canvas,
+    k: f32,
 }
 
-fn page(title: &str, active: usize, table: bool) -> Canvas {
-    let mut c = Canvas::solid(SIZE.0, SIZE.1, [244, 245, 248, 255]);
+impl Ui {
+    fn rounded(&mut self, rect: [f32; 4], radius: f32, color: Color) {
+        self.canvas
+            .rounded(rect.map(|v| v * self.k), radius * self.k, color);
+    }
+
+    fn circle(&mut self, at: [f32; 2], radius: f32, color: Color) {
+        self.canvas
+            .circle(at.map(|v| v * self.k), radius * self.k, color);
+    }
+
+    fn text(&mut self, text: &str, at: [f32; 2], size: f32, color: Color) {
+        self.canvas
+            .text(text, at.map(|v| v * self.k), size * self.k, color);
+    }
+
+    fn label(&mut self, text: &str, x: f32, y: f32, size: f32, color: Color) {
+        let width = super::canvas::text_width(text, size);
+        self.text(text, [x + width / 2.0, y], size, color);
+    }
+}
+
+/// The two pages at each width asked for: drawing one is most of a frame.
+static PAGES: Mutex<BTreeMap<(u32, bool), Ui>> = Mutex::new(BTreeMap::new());
+
+fn page_at(width: u32, billing: bool) -> Ui {
+    let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+    pages
+        .entry((width, billing))
+        .or_insert_with(|| {
+            if billing {
+                page(width, "Billing", 4, true)
+            } else {
+                page(width, "Settings", 1, false)
+            }
+        })
+        .clone()
+}
+
+fn page(width: u32, title: &str, active: usize, table: bool) -> Ui {
+    let mut c = Ui {
+        canvas: Canvas::solid(width, width * GRID.1 / GRID.0, [244, 245, 248, 255]),
+        k: width as f32 / GRID.0 as f32,
+    };
     c.rounded([0.0, 0.0, 260.0, 900.0], 0.0, [30, 33, 41, 255]);
-    label(&mut c, "Acme Console", 28.0, 48.0, 24.0, PANEL);
+    c.label("Acme Console", 28.0, 48.0, 24.0, PANEL);
     for (i, name) in ["Overview", "Settings", "Members", "API keys", "Billing"]
         .iter()
         .enumerate()
@@ -323,9 +355,9 @@ fn page(title: &str, active: usize, table: bool) -> Canvas {
         if i == active {
             c.rounded([14.0, y - 22.0, 232.0, 44.0], 8.0, [58, 64, 80, 255]);
         }
-        label(&mut c, name, 32.0, y, 18.0, [220, 223, 230, 255]);
+        c.label(name, 32.0, y, 18.0, [220, 223, 230, 255]);
     }
-    label(&mut c, title, 310.0, 70.0, 36.0, INK);
+    c.label(title, 310.0, 70.0, 36.0, INK);
     c.rounded([310.0, 130.0, 1_240.0, 620.0], 12.0, LINE);
     c.rounded([311.5, 131.5, 1_237.0, 617.0], 11.0, PANEL);
     if table {
@@ -343,7 +375,7 @@ fn page(title: &str, active: usize, table: bool) -> Canvas {
             let y = 180.0 + i as f32 * 62.0;
             for (j, cell) in row.iter().enumerate() {
                 let color = if i == 0 { MUTED } else { INK };
-                label(&mut c, cell, 350.0 + j as f32 * 300.0, y, 18.0, color);
+                c.label(cell, 350.0 + j as f32 * 300.0, y, 18.0, color);
             }
             c.rounded([340.0, y + 30.0, 1_180.0, 1.5], 0.0, LINE);
         }
@@ -360,27 +392,22 @@ fn page(title: &str, active: usize, table: bool) -> Canvas {
     .enumerate()
     {
         let y = 190.0 + i as f32 * 108.0;
-        label(&mut c, name, 350.0, y, 17.0, MUTED);
+        c.label(name, 350.0, y, 17.0, MUTED);
         c.rounded([350.0, y + 20.0, 760.0, 46.0], 7.0, LINE);
         c.rounded([351.5, y + 21.5, 757.0, 43.0], 6.0, PANEL);
-        label(&mut c, value, 368.0, y + 43.0, 18.0, INK);
+        c.label(value, 368.0, y + 43.0, 18.0, INK);
     }
     c.rounded([1_346.0, 776.0, 60.0, 26.0], 5.0, ACCENT);
     c.text("Save", [1_376.0, 789.0], 13.0, PANEL);
     c
 }
 
-fn draw(t: u64) -> Canvas {
-    let mut c = if t < 6_100 {
-        SETTINGS.clone()
-    } else {
-        BILLING.clone()
-    };
+fn draw(t: u64, width: u32) -> Frame {
+    let mut c = page_at(width, t >= 6_100);
     if (7_400..8_600).contains(&t) {
         c.rounded([480.0, 210.0, 700.0, 240.0], 14.0, [22, 24, 30, 255]);
         let typed = "refund".len() as u64 * t.saturating_sub(7_700).min(400) / 400;
-        label(
-            &mut c,
+        c.label(
             &format!("> {}", &"refund"[..typed as usize]),
             512.0,
             250.0,
@@ -388,20 +415,13 @@ fn draw(t: u64) -> Canvas {
             PANEL,
         );
         for (i, hit) in ["INV-2043 Fabrikam", "INV-2044 Initech"].iter().enumerate() {
-            label(&mut c, hit, 512.0, 320.0 + i as f32 * 48.0, 20.0, LINE);
+            c.label(hit, 512.0, 320.0 + i as f32 * 48.0, 20.0, LINE);
         }
     }
     if t >= 10_500 {
         c.rounded([960.0, 0.0, 640.0, 900.0], 0.0, [63, 14, 64, 255]);
-        label(&mut c, "Slack | Dana", 1_000.0, 50.0, 26.0, PANEL);
-        label(
-            &mut c,
-            "INV-2044 should be -$460",
-            1_000.0,
-            140.0,
-            22.0,
-            PANEL,
-        );
+        c.label("Slack | Dana", 1_000.0, 50.0, 26.0, PANEL);
+        c.label("INV-2044 should be -$460", 1_000.0, 140.0, 22.0, PANEL);
     }
     if (6_000..6_400).contains(&t) {
         let grown = (t - 6_000) as f32 / 400.0;
@@ -410,11 +430,11 @@ fn draw(t: u64) -> Canvas {
     for stroke in &session().strokes {
         ink(&mut c, stroke, t);
     }
-    c
+    c.canvas.into_frame(t)
 }
 
 /// Ink as the overlay draws it: held 650 ms, then faded over 650 ms.
-fn ink(c: &mut Canvas, stroke: &Stroke, t: u64) {
+fn ink(c: &mut Ui, stroke: &Stroke, t: u64) {
     if t < stroke.t0 || t >= stroke.t1 + 1_300 {
         return;
     }
@@ -427,7 +447,7 @@ fn ink(c: &mut Canvas, stroke: &Stroke, t: u64) {
         InkColor::White => [255, 255, 255],
     };
     let color = [r, g, b, (255.0 * fade.min(1.0)) as u8];
-    let pixel = |p: &StrokePoint| [p.x * SIZE.0 as f32, p.y * SIZE.1 as f32];
+    let pixel = |p: &StrokePoint| [p.x * GRID.0 as f32, p.y * GRID.1 as f32];
     if stroke.tool == Tool::Pin {
         let at = pixel(&stroke.points[0]);
         c.circle(at, 17.0, color);
@@ -475,10 +495,6 @@ fn verbose_reply() -> Reply {
 
 /// Runs the whole pipeline over the synthetic recording.
 pub fn build_in(library: &Library) -> Built {
-    build_with(library, &StubAnalysis)
-}
-
-pub fn build_with(library: &Library, analyze: &dyn Analyze) -> Built {
     let sources = tempfile::tempdir().unwrap();
     let movie = sources.path().join("movie.mp4");
     let wav = sources.path().join("voice.wav");
@@ -498,7 +514,6 @@ pub fn build_with(library: &Library, analyze: &dyn Analyze) -> Built {
         },
         &Tools {
             movie: &Screen,
-            analyze,
             narrator: Some(&provider.narrator()),
         },
         &CancellationToken::new(),
@@ -507,15 +522,39 @@ pub fn build_with(library: &Library, analyze: &dyn Analyze) -> Built {
     .unwrap()
 }
 
+/// A finished bundle, kept in memory so that nothing is left on disk.
 struct Template {
-    _root: tempfile::TempDir,
     built: Built,
+    files: Vec<(PathBuf, Vec<u8>)>,
 }
 
 static TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
     let root = tempfile::tempdir().unwrap();
-    let built = build_in(&Library::new(root.path().join("captures")));
-    Template { _root: root, built }
+    let dir = Library::new(root.path().join("captures"))
+        .create(CREATED_AT_MS)
+        .unwrap();
+    write_private(&dir.join("recording.mp4"), b"synthetic").unwrap();
+    let mut annotation = analysed();
+    annotation.id = dir.file_stem().unwrap().to_str().unwrap().to_owned();
+    let cancel = CancellationToken::new();
+    let built = save(annotation, dir, &Screen, &cancel, &|_, _| {}, Vec::new()).unwrap();
+    let mut files = Vec::new();
+    let mut folders = vec![built.dir.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(&built.dir).unwrap().to_owned();
+                files.push((name, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    if let Some(kept) = std::env::var_os(FULL_SIZE) {
+        write_files(&files, &Path::new(&kept).join("by-hand"));
+    }
+    Template { built, files }
 });
 
 pub fn annotation() -> Annotation {
@@ -526,15 +565,15 @@ pub fn clipboard() -> &'static str {
     &TEMPLATE.built.clipboard
 }
 
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap().flatten() {
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
+fn write_files(files: &[(PathBuf, Vec<u8>)], dir: &Path) {
+    for (name, bytes) in files {
+        let path = dir.join(name);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent().unwrap())
+            .unwrap();
+        write_private(&path, bytes).unwrap();
     }
 }
 
@@ -543,7 +582,7 @@ pub fn library() -> (tempfile::TempDir, Library, PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let captures = root.path().join("captures");
     let dir = captures.join(TEMPLATE.built.dir.file_name().unwrap());
-    copy_tree(&TEMPLATE.built.dir, &dir);
+    write_files(&TEMPLATE.files, &dir);
     (root, Library::new(captures), dir)
 }
 

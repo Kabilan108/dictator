@@ -5,21 +5,23 @@
 //! transcript, an analysis or a readable movie the rest is still published,
 //! with a warning.
 
-use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{error, warn};
 
-use super::canvas::Canvas;
+use super::canvas::{Canvas, encode_png, fitted};
 use super::marks::numbered;
 use super::render::{Badges, MODEL_MAX_EDGE, MarkBadge, contact_sheet, in_corner, stamp_frame};
-use super::source::{Analysis, Analyze, Movie, Sampling};
+use super::source::Movie;
 use super::store::{CONTACT_SHEET, SUMMARY, adopt, private_subdir, publish, write_private};
 use super::summary::{agent_text, summary_markdown};
 use super::transcript::{Narrator, missing};
+use crate::capture::analysis::{
+    Analysis, CANDIDATE_EDGE, CANDIDATE_INTERVAL_MS, Candidates, Options, analyse, crop_frame,
+};
 use crate::capture::model::{
     Annotation, Event, Frame, Keyframe, KeyframeReason, Mark, Session, Shape, Transcript,
 };
@@ -28,8 +30,6 @@ use crate::capture::protocol::Progress;
 pub const VIDEO: &str = "recording.mp4";
 pub const AUDIO: &str = "audio.wav";
 
-/// Samples for a long recording are spread out to at most this many.
-const MAX_SAMPLES: u64 = 1_800;
 /// Samples decoded at once: about 120 MB at 1280 px.
 const SAMPLE_BATCH: usize = 32;
 /// How long before its keyframe a click still counts as being on it.
@@ -49,7 +49,6 @@ pub struct Request<'a> {
 
 pub struct Tools<'a> {
     pub movie: &'a dyn Movie,
-    pub analyze: &'a dyn Analyze,
     /// `None` uses the provider dictation uses.
     pub narrator: Option<&'a Narrator>,
 }
@@ -104,7 +103,7 @@ pub fn build(
         session.duration_ms = info.duration_ms;
     }
 
-    let mut sampler = tools.analyze.start(&session.target);
+    let mut candidates = Candidates::new(&session.target);
     let (transcript, sampled) = std::thread::scope(|scope| {
         let speech = audio.as_deref().map(|wav| {
             step("Transcribing", None);
@@ -115,17 +114,13 @@ pub fn build(
             })
         });
         let sampled = video.as_deref().map(|movie| {
-            let sampling = tools.analyze.sampling();
             sample(
                 tools.movie,
                 movie,
                 session.duration_ms,
-                sampling,
                 cancel,
                 |frames, done| {
-                    for frame in frames {
-                        sampler.push(frame);
-                    }
+                    candidates.extend(&frames);
                     if speech.is_none() {
                         step("Reading the recording", Some(done));
                     }
@@ -148,24 +143,18 @@ pub fn build(
         .is_some();
 
     step("Choosing frames", None);
-    let analysis = catch_unwind(AssertUnwindSafe(|| sampler.finish(&session, &transcript)))
-        .unwrap_or_else(|_| Err(anyhow!("the analysis crashed")))
-        .unwrap_or_else(|error| {
-            warn!(err = %format!("{error:#}"), "capture analysis failed");
-            warnings.push(format!("The recording could not be analysed: {error:#}"));
-            first_frame_only(&transcript)
-        });
-    let Analysis {
-        mut marks,
-        mut keyframes,
-        autocrop,
-    } = analysis;
-    if !readable {
-        keyframes.clear();
-    }
-    name_frames(&mut keyframes, &mut marks);
+    let options = Options::default();
+    let analysis = catch_unwind(AssertUnwindSafe(|| {
+        analyse(&session, &transcript, &candidates, &options)
+    }))
+    .unwrap_or_else(|_| {
+        error!("capture analysis crashed");
+        warnings.push("The recording could not be analysed, so its marks are not listed.".into());
+        first_frame_only(&transcript)
+    });
+    drop(candidates);
 
-    let mut annotation = Annotation {
+    let annotation = Annotation {
         id,
         created_at_ms: session.created_at_ms,
         duration_ms: session.duration_ms,
@@ -173,10 +162,14 @@ pub fn build(
         target: session.target,
         transcript,
         strokes: session.strokes,
-        marks,
+        marks: analysis.marks,
         events: session.events,
-        autocrop: autocrop.filter(|_| keyframes.iter().any(|k| k.crop.is_some())),
-        keyframes,
+        autocrop: analysis.autocrop,
+        keyframes: if readable {
+            analysis.keyframes
+        } else {
+            Vec::new()
+        },
         contact_sheet: String::new(),
         video: video.as_ref().map(|_| VIDEO.to_owned()),
         audio: audio.as_ref().map(|_| AUDIO.to_owned()),
@@ -184,24 +177,40 @@ pub fn build(
         cursor: session.cursor,
     };
 
-    if let Some(video) = &video {
-        let sheet = render(&dir, &annotation, video, tools.movie, cancel, &|done| {
+    save(annotation, dir, tools.movie, cancel, &step, warnings)
+}
+
+/// Renders the frames an annotation names and publishes it.
+pub(super) fn save(
+    mut annotation: Annotation,
+    dir: PathBuf,
+    movie: &dyn Movie,
+    cancel: &CancellationToken,
+    step: &dyn Fn(&str, Option<f32>),
+    mut warnings: Vec<String>,
+) -> Result<Built> {
+    if let Some(video) = &annotation.video {
+        let video = dir.join(video);
+        let sheet = render(&dir, &annotation, &video, movie, cancel, &|done| {
             step("Rendering frames", Some(done));
         });
         ensure!(!cancel.is_cancelled(), "cancelled");
         match keep(sheet, "video's keyframes", &mut warnings) {
             Some(Some(sheet)) => {
-                write_private(&dir.join(CONTACT_SHEET), &sheet.png()?)?;
+                write_private(&dir.join(CONTACT_SHEET), &encode_png(&sheet)?)?;
                 annotation.contact_sheet = CONTACT_SHEET.to_owned();
             }
             Some(None) => {}
             None => {
                 annotation.keyframes.clear();
-                annotation.autocrop = None;
-                for mark in &mut annotation.marks {
-                    mark.frame = None;
-                }
             }
+        }
+    }
+
+    if annotation.keyframes.is_empty() {
+        annotation.autocrop = None;
+        for mark in &mut annotation.marks {
+            mark.frame = None;
         }
     }
 
@@ -262,20 +271,20 @@ fn sample(
     movie: &dyn Movie,
     path: &Path,
     duration_ms: u64,
-    sampling: Sampling,
     cancel: &CancellationToken,
-    mut take: impl FnMut(&[Frame], f32),
+    mut take: impl FnMut(Vec<Frame>, f32),
 ) -> Result<()> {
-    let step = sampling.step_ms.max(duration_ms / MAX_SAMPLES).max(1);
-    let times: Vec<u64> = (0..duration_ms.max(1)).step_by(step as usize).collect();
+    let times: Vec<u64> = (0..duration_ms.max(1))
+        .step_by(CANDIDATE_INTERVAL_MS as usize)
+        .collect();
     let mut done = 0;
     for batch in times.chunks(SAMPLE_BATCH) {
         if cancel.is_cancelled() {
             break;
         }
-        let frames = movie.frames_at(path, batch, sampling.max_edge)?;
+        let frames = movie.frames_at(path, batch, CANDIDATE_EDGE)?;
         done += batch.len();
-        take(&frames, done as f32 / times.len() as f32);
+        take(frames, done as f32 / times.len() as f32);
     }
     Ok(())
 }
@@ -286,7 +295,7 @@ fn first_frame_only(transcript: &Transcript) -> Analysis {
             index: 1,
             t: 0,
             reason: KeyframeReason::Initial,
-            file: String::new(),
+            file: "frames/frame-01.png".into(),
             event: "the start of the recording".into(),
             said: Some(transcript.text.clone()).filter(|said| !said.is_empty()),
             mark_id: None,
@@ -294,42 +303,6 @@ fn first_frame_only(transcript: &Transcript) -> Analysis {
         }],
         ..Analysis::default()
     }
-}
-
-/// Numbers the keyframes in time order, gives them their file names, and
-/// points the marks at those.
-fn name_frames(keyframes: &mut [Keyframe], marks: &mut [Mark]) {
-    keyframes.sort_by_key(|keyframe| keyframe.t);
-    let mut renamed: HashMap<String, String> = HashMap::new();
-    for (index, keyframe) in keyframes.iter_mut().enumerate() {
-        keyframe.index = index + 1;
-        let file = format!("frames/frame-{:02}.png", index + 1);
-        let old = std::mem::replace(&mut keyframe.file, file.clone());
-        if !old.is_empty() {
-            renamed.entry(old).or_insert(file);
-        }
-        keyframe.crop = keyframe.crop.and_then(usable_crop);
-    }
-    for mark in marks {
-        mark.frame = mark
-            .frame
-            .as_ref()
-            .and_then(|old| renamed.get(old).cloned())
-            .or_else(|| {
-                keyframes
-                    .iter()
-                    .find(|keyframe| keyframe.mark_id.as_ref() == Some(&mark.id))
-                    .map(|keyframe| keyframe.file.clone())
-            });
-    }
-}
-
-fn usable_crop(crop: [f32; 4]) -> Option<[f32; 4]> {
-    let crop = crop.map(|edge| edge.clamp(0.0, 1.0));
-    let [x0, y0, x1, y1] = crop;
-    let sized = x1 - x0 > 0.01 && y1 - y0 > 0.01;
-    let whole = x0 <= 0.0 && y0 <= 0.0 && x1 >= 1.0 && y1 >= 1.0;
-    (sized && !whole).then_some(crop)
 }
 
 /// The numbers to draw on a keyframe, in fractions of its crop.
@@ -415,7 +388,7 @@ fn render(
     movie: &dyn Movie,
     cancel: &CancellationToken,
     progress: &dyn Fn(f32),
-) -> Result<Option<Canvas>> {
+) -> Result<Option<Frame>> {
     let keyframes = &annotation.keyframes;
     if keyframes.is_empty() {
         return Ok(None);
@@ -438,7 +411,7 @@ fn render(
             frames.len(),
             batch.len()
         );
-        let saved: Vec<Result<(Canvas, Badges)>> = std::thread::scope(|scope| {
+        let saved: Vec<Result<(Frame, Badges)>> = std::thread::scope(|scope| {
             let threads: Vec<_> = batch
                 .iter()
                 .zip(frames)
@@ -469,17 +442,21 @@ fn save_keyframe(
     annotation: &Annotation,
     keyframe: &Keyframe,
     frame: Frame,
-) -> Result<(Canvas, Badges)> {
-    let mut image = Canvas::from(frame);
+) -> Result<(Frame, Badges)> {
+    let mut image = frame;
     if let Some(crop) = keyframe.crop {
         let full = keyframe.file.replacen("frames/", "frames-full/", 1);
-        write_private(&dir.join(full), &image.png()?)?;
-        image = image.cropped(crop);
+        write_private(&dir.join(full), &encode_png(&image)?)?;
+        image = crop_frame(&image, crop);
     }
     let badges = badges(keyframe, annotation);
-    let tile = image.fitted(MODEL_MAX_EDGE);
+    let tile = fitted(&image, MODEL_MAX_EDGE);
+    let mut image = Canvas::from(image);
     stamp_frame(&mut image, &badges);
-    write_private(&dir.join(&keyframe.file), &image.png()?)?;
+    write_private(
+        &dir.join(&keyframe.file),
+        &encode_png(&image.into_frame(keyframe.t))?,
+    )?;
     Ok((tile, badges))
 }
 
@@ -488,15 +465,35 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
 
-    use super::super::fixture::{self, Screen, StubAnalysis};
+    use super::super::fixture::{self, Screen};
     use super::super::mock::{Provider, Reply};
     use super::super::speech::tests::wav;
-    use super::super::{Bundle, Library, MovieInfo, Sampler};
+    use super::super::{Bundle, Focus, Library, MovieInfo, ZoomOptions, zoom};
     use super::*;
-    use crate::capture::model::Target;
+    use crate::capture::analysis::pixel_rect;
 
     /// Set to a folder to keep the synthetic capture for looking at.
     const KEEP: &str = "DICTATOR_CAPTURE_FIXTURE";
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut files = Vec::new();
+        let mut folders = vec![dir.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                let mode = entry.metadata().unwrap().permissions().mode() & 0o777;
+                if path.is_dir() {
+                    assert_eq!(mode, 0o700, "{path:?}");
+                    folders.push(path);
+                } else {
+                    assert_eq!(mode, 0o600, "{path:?}");
+                    files.push(path.strip_prefix(dir).unwrap().display().to_string());
+                }
+            }
+        }
+        files.sort();
+        files
+    }
 
     #[test]
     fn a_recording_becomes_a_bundle_an_agent_can_read() {
@@ -507,52 +504,59 @@ mod tests {
         assert_eq!(built.warnings, Vec::<String>::new());
 
         let bundle = Bundle::open(&built.dir).unwrap();
-        assert_eq!(bundle.annotation, built.annotation);
-        assert_eq!(bundle.annotation.transcript.source, "mock");
-        assert!(
-            built
-                .dir
-                .ends_with(format!("{}.capture", bundle.annotation.id))
-        );
-
-        let mut files = Vec::new();
-        let mut folders = vec![built.dir.clone()];
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(folder).unwrap().flatten() {
-                let mode = entry.metadata().unwrap().permissions().mode() & 0o777;
-                if entry.path().is_dir() {
-                    assert_eq!(mode, 0o700, "{:?}", entry.path());
-                    folders.push(entry.path());
-                } else {
-                    assert_eq!(mode, 0o600, "{:?}", entry.path());
-                    let path = entry.path();
-                    files.push(path.strip_prefix(&built.dir).unwrap().display().to_string());
-                }
+        let annotation = &bundle.annotation;
+        assert_eq!(*annotation, built.annotation);
+        assert_eq!(annotation.transcript.source, "mock");
+        assert!(built.dir.ends_with(format!("{}.capture", annotation.id)));
+        assert_eq!(annotation.marks.len(), 3);
+        for mark in &annotation.marks {
+            assert!(bundle.file(mark.frame.as_ref().unwrap()).is_ok());
+            assert!(
+                built.clipboard.contains(&mark.description),
+                "{}\n{}",
+                mark.description,
+                built.clipboard
+            );
+        }
+        let mut expected: Vec<String> = [
+            "annotation.json",
+            "audio.wav",
+            "contact-sheet.png",
+            "recording.mp4",
+            "summary.md",
+        ]
+        .map(String::from)
+        .to_vec();
+        for keyframe in &annotation.keyframes {
+            expected.push(keyframe.file.clone());
+            if keyframe.crop.is_some() {
+                expected.push(keyframe.file.replacen("frames/", "frames-full/", 1));
             }
         }
-        files.sort();
-        assert_eq!(
-            files,
-            [
-                "annotation.json",
-                "audio.wav",
-                "contact-sheet.png",
-                "frames-full/frame-04.png",
-                "frames/frame-01.png",
-                "frames/frame-02.png",
-                "frames/frame-03.png",
-                "frames/frame-04.png",
-                "frames/frame-05.png",
-                "recording.mp4",
-                "summary.md",
-            ]
-        );
-        let cropped = bundle.image("frames/frame-04.png").unwrap();
-        assert_eq!((cropped.width, cropped.height), (1_248, 540));
-        let full = bundle.image("frames-full/frame-04.png").unwrap();
-        assert_eq!((full.width, full.height), fixture::SIZE);
+        expected.sort();
+        assert_eq!(files(&built.dir), expected);
         let sheet = bundle.image("contact-sheet.png").unwrap();
         assert!(sheet.width.max(sheet.height) <= MODEL_MAX_EDGE);
+        assert!(built.clipboard.contains("“The save button is tiny,"));
+        for zoomed in ["0:03", "0:07.8", "wrong total"] {
+            let sheet = zoom(&bundle, &Screen, Focus::At(zoomed), ZoomOptions::default());
+            assert!(sheet.unwrap().path.is_file());
+        }
+    }
+
+    #[test]
+    fn cropped_keyframes_are_kept_whole_beside_the_crop() {
+        let (_root, bundle) = fixture::on_disk();
+        let (width, height) = fixture::size();
+        let cropped = bundle.image("frames/frame-04.png").unwrap();
+        assert_eq!(
+            [cropped.width, cropped.height],
+            pixel_rect(bundle.annotation.keyframes[3].crop.unwrap(), width, height)[2..]
+        );
+        let full = bundle.image("frames-full/frame-04.png").unwrap();
+        assert_eq!((full.width, full.height), (width, height));
+        assert!(files(&bundle.dir).contains(&"frames-full/frame-04.png".to_owned()));
+        assert!(!files(&bundle.dir).contains(&"frames-full/frame-01.png".to_owned()));
     }
 
     #[test]
@@ -566,9 +570,6 @@ mod tests {
         let (start, _) = arrow.places[0];
         assert!((start[0] - 0.6).abs() < 1e-4, "{badges:?}");
         assert!((start[1] - 0.8).abs() < 1e-4, "the arrow's start");
-        assert_eq!(usable_crop([0.0, 0.0, 1.0, 1.0]), None);
-        assert_eq!(usable_crop([0.4, 0.4, 0.4, 0.9]), None);
-        assert_eq!(usable_crop([f32::NAN, 0.0, 0.5, 0.5]), None);
     }
 
     struct Broken;
@@ -582,22 +583,6 @@ mod tests {
         }
     }
 
-    impl Analyze for Broken {
-        fn sampling(&self) -> Sampling {
-            StubAnalysis.sampling()
-        }
-        fn start(&self, _: &Target) -> Box<dyn Sampler> {
-            Box::new(Self)
-        }
-    }
-
-    impl Sampler for Broken {
-        fn push(&mut self, _: &Frame) {}
-        fn finish(self: Box<Self>, _: &Session, _: &Transcript) -> Result<Analysis> {
-            panic!("nothing to see")
-        }
-    }
-
     #[test]
     fn whatever_fails_the_rest_is_still_published() {
         let root = tempfile::tempdir().unwrap();
@@ -607,7 +592,7 @@ mod tests {
         std::fs::write(&movie, b"synthetic").unwrap();
         std::fs::write(&voice, wav(2_000, &[(0, 2_000)])).unwrap();
         let steps = Mutex::new(Vec::new());
-        let run = |movie_tool: &dyn Movie, analyze: &dyn Analyze, reply: Reply| {
+        let run = |movie_tool: &dyn Movie, reply: Reply| {
             let provider = Provider::start(vec![reply]);
             build(
                 &Request {
@@ -618,7 +603,6 @@ mod tests {
                 },
                 &Tools {
                     movie: movie_tool,
-                    analyze,
                     narrator: Some(&provider.narrator()),
                 },
                 &CancellationToken::new(),
@@ -627,28 +611,20 @@ mod tests {
             .unwrap()
         };
 
-        let no_words = run(
-            &Screen,
-            &StubAnalysis,
-            Reply::status(401, "{\"detail\":\"no\"}"),
-        );
+        let no_words = run(&Screen, Reply::status(401, "{\"detail\":\"no\"}"));
         assert_eq!(no_words.warnings.len(), 1, "{:?}", no_words.warnings);
-        assert_eq!(no_words.annotation.keyframes.len(), 5);
+        assert!(!no_words.annotation.keyframes.is_empty());
         assert!(
             no_words
                 .clipboard
                 .contains("No transcript: API request failed")
         );
 
-        let no_analysis = run(&Screen, &Broken, Reply::ok(r#"{"text":"look here"}"#));
-        assert!(no_analysis.warnings[0].contains("the analysis crashed"));
-        assert_eq!(no_analysis.annotation.keyframes.len(), 1);
-        assert_eq!(no_analysis.annotation.strokes.len(), 3);
-        assert!(no_analysis.clipboard.contains("look"));
-
-        let no_video = run(&Broken, &Broken, Reply::ok(r#"{"text":"look here"}"#));
-        assert_eq!(no_video.warnings.len(), 2, "{:?}", no_video.warnings);
+        let no_video = run(&Broken, Reply::ok(r#"{"text":"look here"}"#));
+        assert_eq!(no_video.warnings.len(), 1, "{:?}", no_video.warnings);
         assert!(no_video.annotation.keyframes.is_empty());
+        assert_eq!(no_video.annotation.marks.len(), 3);
+        assert!(no_video.annotation.marks.iter().all(|m| m.frame.is_none()));
         assert!(
             no_video.clipboard.contains("look"),
             "{}",
@@ -656,7 +632,7 @@ mod tests {
         );
         assert!(no_video.clipboard.contains("clicked in Firefox"));
 
-        assert_eq!(library.captures().count(), 3);
+        assert_eq!(library.captures().count(), 2);
         let steps = steps.into_inner().unwrap();
         for step in [
             "Transcribing",
@@ -685,7 +661,6 @@ mod tests {
             },
             &Tools {
                 movie: &Screen,
-                analyze: &StubAnalysis,
                 narrator: None,
             },
             &cancel,

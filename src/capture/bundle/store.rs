@@ -11,10 +11,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use super::canvas::Canvas;
+use super::canvas::decode_png;
 use super::summary::summary_markdown;
 use crate::capture::model::{
-    Annotation, CursorSample, Event, FORMAT_VERSION, Keyframe, Mark, Stroke, WindowSnapshot,
+    Annotation, CursorSample, Event, FORMAT_VERSION, Frame, Keyframe, Mark, Stroke, WindowSnapshot,
 };
 
 pub const SUFFIX: &str = ".capture";
@@ -180,9 +180,9 @@ impl Bundle {
         Ok(path)
     }
 
-    pub fn image(&self, name: &str) -> Result<Canvas> {
+    pub fn image(&self, name: &str) -> Result<Frame> {
         let bytes = read_limited(&self.file(name)?, MAX_IMAGE_BYTES)?;
-        Canvas::from_png(&bytes).with_context(|| format!("could not read {name}"))
+        decode_png(&bytes).with_context(|| format!("could not read {name}"))
     }
 
     pub fn video(&self) -> Result<PathBuf> {

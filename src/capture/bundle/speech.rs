@@ -63,7 +63,9 @@ impl Narration {
                     // a size of 0 or the maximum; the samples are still good.
                     let size = if size == 0 { body.len() } else { size };
                     let samples = body[..size.min(body.len())]
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
                         .collect();
                     return Ok(Self { rate, samples });

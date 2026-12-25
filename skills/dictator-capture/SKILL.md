@@ -43,15 +43,16 @@ same program. With neither, read the folder: `contact-sheet.png`,
 
 ```text
 - #1 (0:03) “Okay, settings page.”
-  ✎① 0:02 red circle around x 0.81–0.92, y 0.83–0.93 “The save button is tiny,”
-  ✎② 0:03 blue arrow from x 0.80, y 0.80 to x 0.84, y 0.17 “move it up here.”
+  ✎① 0:02 circled region x 0.81–0.92, y 0.83–0.93 in red “The save button is tiny,”
+  ✎② 0:03 drew an arrow from x 0.80, y 0.80 pointing to x 0.84, y 0.17 in blue “move it up here.”
 - #2 (0:06)
-  · 0:06 clicked in Firefox at x 0.08, y 0.41 “Then billing opens.”
+  · 0:06 clicked in Firefox (x 0.08, y 0.41) “Then billing opens.”
 ```
 
 - `#N` is a keyframe: number N in the corner of its tile on the contact sheet,
   and `frames/frame-0N.png`.
-- `✎` is a mark, with its colour and tool. `①` and `②` tell apart several marks
+- `✎` is a mark, with its colour and shape, and a note when the keyframe can't
+  show all of its ink. `①` and `②` tell apart several marks
   on one keyframe and are drawn beside them. A pin has its own number, drawn by
   the person: "pin 3".
 - `·` is a click, scroll, key press or window change.

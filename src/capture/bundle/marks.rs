@@ -6,7 +6,8 @@
 use serde_json::{Value, json};
 
 use super::text::format_clock;
-use crate::capture::model::{Annotation, InkColor, Keyframe, Mark, Shape};
+use crate::capture::analysis::marks_on;
+use crate::capture::model::{Annotation, Keyframe, Mark};
 
 /// The circled number for the `n`th mark, from 1.
 pub fn circled(n: usize) -> String {
@@ -15,19 +16,6 @@ pub fn circled(n: usize) -> String {
         _ => None,
     }
     .unwrap_or_else(|| format!("({n})"))
-}
-
-/// The marks a keyframe shows, in the order they were drawn.
-pub fn marks_on<'a>(keyframe: &Keyframe, marks: &'a [Mark]) -> Vec<&'a Mark> {
-    let mut shown: Vec<&Mark> = marks
-        .iter()
-        .filter(|mark| {
-            keyframe.mark_id.as_ref() == Some(&mark.id)
-                || (!keyframe.file.is_empty() && mark.frame.as_ref() == Some(&keyframe.file))
-        })
-        .collect();
-    shown.sort_by_key(|mark| mark.t0);
-    shown
 }
 
 /// The marks on a keyframe with the number each is shown by. Only frames with
@@ -49,55 +37,13 @@ pub fn numbered<'a>(keyframe: &Keyframe, marks: &'a [Mark]) -> Vec<(&'a Mark, Op
         .collect()
 }
 
-pub fn color_name(color: InkColor) -> &'static str {
-    match color {
-        InkColor::Red => "red",
-        InkColor::Yellow => "yellow",
-        InkColor::Green => "green",
-        InkColor::Blue => "blue",
-        InkColor::White => "white",
-    }
-}
-
-/// What a mark is, as the analysis described it.
-pub fn mark_text(mark: &Mark) -> String {
-    if !mark.description.trim().is_empty() {
-        return mark.description.trim().to_owned();
-    }
-    let [x0, y0, x1, y1] = mark.box_norm;
-    let color = color_name(mark.color);
-    let at = |[x, y]: [f32; 2]| format!("(x {x:.2}, y {y:.2})");
-    let region = format!("x {x0:.2}–{x1:.2}, y {y0:.2}–{y1:.2}");
-    let ends = || {
-        format!(
-            "from {} to {}",
-            at(mark.from.unwrap_or([x0, y0])),
-            at(mark.to.unwrap_or([x1, y1]))
-        )
-    };
-    let middle = at([(x0 + x1) / 2.0, (y0 + y1) / 2.0]);
-    match mark.shape {
-        Shape::Circle => format!("{color} circle around {region}"),
-        Shape::Rectangle => format!("{color} rectangle around {region}"),
-        Shape::Underline => format!("{color} underline at {region}"),
-        Shape::Line => format!("{color} line {}", ends()),
-        Shape::Arrow => format!("{color} arrow {}", ends()),
-        Shape::Tap => format!("{color} dot at {middle}"),
-        Shape::Mark => format!("{color} mark over {region}"),
-        Shape::Pin => match mark.pin {
-            Some(pin) => format!("{color} pin {pin} at {middle}"),
-            None => format!("{color} pin at {middle}"),
-        },
-    }
-}
-
 /// `✎② 0:09 blue arrow from … to …`
 pub fn mark_label(mark: &Mark, number: Option<usize>) -> String {
     format!(
         "✎{} {} {}",
         number.map(circled).unwrap_or_default(),
         format_clock(mark.t0),
-        mark_text(mark)
+        mark.description
     )
 }
 
@@ -138,7 +84,7 @@ impl MarkEntry<'_> {
             "from": self.mark.from,
             "to": self.mark.to,
             "strokes": self.mark.strokes.len(),
-            "text": mark_text(self.mark),
+            "text": self.mark.description,
             "frame": self.mark.frame,
         })
     }

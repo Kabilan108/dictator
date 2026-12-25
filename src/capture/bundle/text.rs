@@ -7,7 +7,7 @@
 use crate::capture::model::TimedText;
 
 /// Longest app or window title the summary shows.
-pub const NAME_CHARS: usize = 60;
+const NAME_CHARS: usize = 60;
 
 /// A pause this long ends a clause.
 pub const CLAUSE_GAP_MS: u64 = 1_500;
@@ -53,23 +53,25 @@ fn seconds_ms(seconds: &str) -> Option<u64> {
     (ms.is_finite() && ms >= 0.0 && ms < u64::MAX as f64).then_some(ms as u64)
 }
 
-/// An app-provided string on one line, cut to `max` characters.
+/// Text from outside on one line, cut to `max` characters, with brackets
+/// escaped so a window title can't forge the summary's `[…]` header.
 pub fn one_line(raw: &str, max: usize) -> String {
     let line: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let squashed = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    if squashed.chars().count() <= max {
-        return squashed;
+    let escaped = squashed.replace('[', "\\[").replace(']', "\\]");
+    if escaped.chars().count() <= max {
+        return escaped;
     }
-    let cut: String = squashed.chars().take(max.saturating_sub(1)).collect();
+    let cut: String = escaped.chars().take(max.saturating_sub(1)).collect();
     format!("{}…", cut.trim_end())
 }
 
-/// [`one_line`] for the bracketed header, whose brackets it must not close.
-pub fn header_value(raw: &str) -> String {
-    one_line(&raw.replace('[', "\\[").replace(']', "\\]"), NAME_CHARS)
+/// An app's name or a window's title.
+pub fn name(raw: &str) -> String {
+    one_line(raw, NAME_CHARS)
 }
 
 fn without_closers(word: &str) -> &str {
@@ -167,7 +169,7 @@ mod tests {
 
     #[test]
     fn names_stay_on_one_line_and_cannot_close_the_header() {
-        assert_eq!(header_value("a\nb\t[c]"), "a b \\[c\\]");
+        assert_eq!(name("a\nb\t[c]"), "a b \\[c\\]");
         assert_eq!(one_line(&"é".repeat(70), 60).chars().count(), 60);
     }
 

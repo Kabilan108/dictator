@@ -134,7 +134,7 @@ fn readable(error: &anyhow::Error) -> String {
             let message = crate::provider::provider_message(format!("{{{body}").as_bytes());
             format!("{head}: {message}")
         }
-        None => super::text::one_line(&text, 300),
+        None => text,
     }
 }
 

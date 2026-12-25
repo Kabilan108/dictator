@@ -18,11 +18,11 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod mock;
 
-pub use canvas::Canvas;
+pub use canvas::{decode_png, encode_png, fitted};
 pub use marks::{MarkEntry, find_mark, mark_entries};
 pub use pipeline::{Built, Request, Tools, build};
 pub use render::MODEL_MAX_EDGE;
-pub use source::{Analysis, Analyze, Movie, MovieInfo, Sampler, Sampling};
+pub use source::{Movie, MovieInfo};
 pub use store::{Bundle, Library};
 pub use summary::{agent_text, header_target, summary_markdown};
 pub use text::{format_clock, parse_clock_ms};

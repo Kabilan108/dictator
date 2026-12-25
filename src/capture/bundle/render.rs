@@ -4,9 +4,9 @@
 //! Ported from Hex cf8a0e942 `crates/capture/src/render.rs` and
 //! `render/mark_badges.rs` (MIT; see `LICENSE`).
 
-use super::canvas::{Canvas, Color, text_width};
+use super::canvas::{Canvas, Color, resized, text_width};
 use super::layout::plan_rows;
-use crate::capture::model::InkColor;
+use crate::capture::model::{Frame, InkColor};
 
 /// Claude and GPT both scale larger images down to about this before looking,
 /// which would blur the numbers.
@@ -227,7 +227,7 @@ fn plan_sheet(sizes: &[(u32, u32)]) -> SheetPlan {
 }
 
 /// Every keyframe in time order, each with its number. `None` without frames.
-pub fn contact_sheet(frames: &[(Canvas, Badges)]) -> Option<Canvas> {
+pub fn contact_sheet(frames: &[(Frame, Badges)]) -> Option<Frame> {
     if frames.is_empty() {
         return None;
     }
@@ -235,12 +235,12 @@ pub fn contact_sheet(frames: &[(Canvas, Badges)]) -> Option<Canvas> {
     let plan = plan_sheet(&sizes);
     let mut sheet = Canvas::solid(plan.width, plan.height, SHEET_BACKGROUND);
     for ((frame, badges), [x, y, w, h]) in frames.iter().zip(plan.cells) {
-        sheet.paste(&frame.resized(w, h), x, y);
+        sheet.paste(&resized(frame, w, h), x, y);
         let rect = [x as f32, y as f32, w as f32, h as f32];
         stamp_marks(&mut sheet, rect, badges, 1.0);
         stamp_index(&mut sheet, rect, badges, SHEET_BADGE_SCALE);
     }
-    Some(sheet)
+    Some(sheet.into_frame(0))
 }
 
 /// The size to decode frames at for a zoom sheet of `count` frames shaped
@@ -265,12 +265,16 @@ pub fn zoom_cell(count: usize, aspect: f32) -> (u32, u32, usize) {
 }
 
 /// Frames of one moment in time order, numbered from 1 with their times.
-pub fn zoom_sheet(frames: &[(Canvas, String)]) -> Option<Canvas> {
+pub fn zoom_sheet(frames: &[(Frame, String)]) -> Option<Frame> {
     let tallest = frames
         .iter()
         .map(|(f, _)| f.width as f32 / f.height.max(1) as f32)
         .reduce(f32::min)?;
     let (cell_w, cell_h, columns) = zoom_cell(frames.len(), tallest);
+    // A small capture is shown at its own size rather than blown up.
+    let widest = frames.iter().map(|(f, _)| f.width).max()?;
+    let highest = frames.iter().map(|(f, _)| f.height).max()?;
+    let (cell_w, cell_h) = (cell_w.min(widest), cell_h.min(highest));
     let rows = frames.len().div_ceil(columns);
     let span = |cell: u32, n: usize| cell * n as u32 + SHEET_GAP * (n as u32 - 1) + 2 * SHEET_PAD;
     let mut sheet = Canvas::solid(span(cell_w, columns), span(cell_h, rows), SHEET_BACKGROUND);
@@ -278,7 +282,8 @@ pub fn zoom_sheet(frames: &[(Canvas, String)]) -> Option<Canvas> {
         let x = SHEET_PAD + (index % columns) as u32 * (cell_w + SHEET_GAP);
         let y = SHEET_PAD + (index / columns) as u32 * (cell_h + SHEET_GAP);
         let scale = (cell_w as f32 / frame.width as f32).min(cell_h as f32 / frame.height as f32);
-        let image = frame.resized(
+        let image = resized(
+            frame,
             ((frame.width as f32 * scale).round() as u32).min(cell_w),
             ((frame.height as f32 * scale).round() as u32).min(cell_h),
         );
@@ -291,7 +296,7 @@ pub fn zoom_sheet(frames: &[(Canvas, String)]) -> Option<Canvas> {
         stamp_index(&mut sheet, rect, &badges, SHEET_BADGE_SCALE);
         stamp_time(&mut sheet, rect, time);
     }
-    Some(sheet)
+    Some(sheet.into_frame(0))
 }
 
 fn stamp_time(canvas: &mut Canvas, [x, y, _, h]: [f32; 4], time: &str) {
@@ -317,6 +322,7 @@ fn stamp_time(canvas: &mut Canvas, [x, y, _, h]: [f32; 4], time: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::analysis::crop_frame;
 
     fn inside(plan: &SheetPlan) {
         for (index, a) in plan.cells.iter().enumerate() {
@@ -402,7 +408,13 @@ mod tests {
             corner_busy: false,
         };
         stamp_marks(&mut canvas, [0.0, 0.0, 400.0, 300.0], &badges, 1.0);
-        let white = canvas.rgba.chunks_exact(4).filter(|p| p[0] > 220).count() as f32;
+        let white = canvas
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[2] > 220)
+            .count() as f32;
         let one = std::f32::consts::PI * 11.0 * 11.0;
         assert!(white > one * 2.2, "{white} white pixels for three badges");
     }
@@ -430,8 +442,14 @@ mod tests {
             corner_busy: false,
         };
         stamp_marks(&mut canvas, [0.0, 0.0, 400.0, 300.0], &badges, 1.0);
-        let inside = canvas.cropped(enclosed);
-        let covered = inside.rgba.chunks_exact(4).filter(|p| p[0] != 90).count();
+        let inside = crop_frame(&canvas.into_frame(0), enclosed);
+        let covered = inside
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] != 90)
+            .count();
         assert!(covered < 40, "{covered} pixels covered");
     }
 }

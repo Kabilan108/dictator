@@ -9,13 +9,14 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 
-use super::canvas::Canvas;
+use super::canvas::{encode_png, resized};
 use super::marks::{MarkEntry, find_mark};
 use super::render::{MODEL_MAX_EDGE, zoom_cell, zoom_sheet};
 use super::source::Movie;
 use super::store::{Bundle, write_private};
 use super::text::{format_clock_ms, join_words, parse_clock_ms};
-use crate::capture::model::{Annotation, TimedText};
+use crate::capture::analysis::crop_frame;
+use crate::capture::model::{Annotation, Frame, TimedText};
 
 pub const DEFAULT_SPAN_MS: u64 = 2_000;
 pub const DEFAULT_FRAMES: usize = 12;
@@ -159,7 +160,7 @@ pub fn zoom(
         .as_ref()
         .and_then(|entry| entry.keyframe)
         .map_or_else(
-            || crop_at(annotation, anchor),
+            || crop_over(annotation, anchor, from_ms, to_ms),
             |index| {
                 annotation
                     .keyframes
@@ -169,7 +170,7 @@ pub fn zoom(
             },
         )
         .filter(|_| !options.full);
-    let mut cells: Vec<(Canvas, String)> = Vec::with_capacity(times.len());
+    let mut cells: Vec<(Frame, String)> = Vec::with_capacity(times.len());
     for batch in times.chunks(BATCH) {
         // A crop needs its pixels at full size; a whole frame can be decoded
         // at the size it will be shown.
@@ -181,14 +182,16 @@ pub fn zoom(
             frames.len(),
             batch.len()
         );
-        for (frame, t) in frames.into_iter().zip(batch) {
-            let mut frame = Canvas::from(frame);
+        for (mut frame, t) in frames.into_iter().zip(batch) {
             if let Some(crop) = crop {
-                frame = frame.cropped(crop);
+                frame = crop_frame(&frame, crop);
             }
             let aspect = frame.width as f32 / frame.height as f32;
             let (width, height, _) = zoom_cell(times.len(), aspect);
-            cells.push((frame.resized(width, height), format_clock_ms(*t)));
+            if frame.width > width {
+                frame = resized(&frame, width, height);
+            }
+            cells.push((frame, format_clock_ms(*t)));
         }
     }
     let sheet = zoom_sheet(&cells).context("no frames could be decoded")?;
@@ -200,7 +203,7 @@ pub fn zoom(
         _ => format!("zoom-{from_ms}-{to_ms}.png"),
     };
     let path = bundle.zoom_dir(None)?.join(name);
-    write_private(&path, &sheet.png()?)?;
+    write_private(&path, &encode_png(&sheet)?)?;
     Ok(Zoom {
         path,
         from_ms,
@@ -280,7 +283,7 @@ pub fn frames(
     for batch in times.chunks(BATCH) {
         for (frame, t) in movie.frames_at(&video, batch, 0)?.into_iter().zip(batch) {
             let path = dir.join(format!("frame-{:03}.png", range.frames.len() + 1));
-            write_private(&path, &Canvas::from(frame).png()?)?;
+            write_private(&path, &encode_png(&frame)?)?;
             range.frames.push((*t, path));
         }
     }
@@ -376,17 +379,28 @@ fn said_between(annotation: &Annotation, from: u64, to: u64) -> String {
     }
 }
 
-/// The crop of the keyframe nearest `t`.
-fn crop_at(annotation: &Annotation, t: u64) -> Option<[f32; 4]> {
-    annotation
-        .keyframes
+/// A crop holding what every keyframe from `from` to `to`, and the one nearest
+/// `at`, was cropped to. `None` when any of them is shown whole.
+fn crop_over(annotation: &Annotation, at: u64, from: u64, to: u64) -> Option<[f32; 4]> {
+    let keyframes = &annotation.keyframes;
+    let nearest = keyframes.iter().min_by_key(|k| k.t.abs_diff(at))?;
+    keyframes
         .iter()
-        .min_by_key(|keyframe| keyframe.t.abs_diff(t))?
-        .crop
+        .filter(|keyframe| (from..=to).contains(&keyframe.t))
+        .try_fold(nearest.crop?, |all, keyframe| {
+            let crop = keyframe.crop?;
+            Some([
+                all[0].min(crop[0]),
+                all[1].min(crop[1]),
+                all[2].max(crop[2]),
+                all[3].max(crop[3]),
+            ])
+        })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::canvas::decode_png;
     use super::super::fixture;
     use super::*;
 
@@ -399,6 +413,16 @@ mod tests {
         assert_eq!(mark_window(5_000, 9_000, 2_000, 60_000), (4_500, 9_500));
         assert_eq!(sample_times(0, 1_000, 5), [0, 250, 500, 750, 1_000]);
         assert_eq!(sample_times(5, 5, 4), [5]);
+    }
+
+    #[test]
+    fn a_sheet_is_cropped_to_everything_shown_in_its_window() {
+        let mut annotation = fixture::annotation();
+        annotation.keyframes[2].crop = Some([0.1, 0.3, 0.5, 0.9]);
+        let around = |from, to| crop_over(&annotation, 9_200, from, to);
+        assert_eq!(around(9_000, 10_000), Some([0.2, 0.2, 0.98, 0.8]));
+        assert_eq!(around(8_000, 10_000), Some([0.1, 0.2, 0.98, 0.9]));
+        assert_eq!(around(6_000, 10_000), None, "one of them is shown whole");
     }
 
     #[test]
@@ -430,7 +454,7 @@ mod tests {
         assert_eq!(sheet.times.len(), 12);
         assert!(sheet.said.contains("save button"), "{}", sheet.said);
         assert!(sheet.path.ends_with("zoom/zoom-1700-3700.png"));
-        let image = Canvas::from_png(&std::fs::read(&sheet.path).unwrap()).unwrap();
+        let image = decode_png(&std::fs::read(&sheet.path).unwrap()).unwrap();
         assert!(image.width.max(image.height) <= MODEL_MAX_EDGE);
         assert!(image.width > 1_200, "{}", image.width);
         assert!(sheet.text().contains("#12 0:03.700"), "{}", sheet.text());
@@ -472,8 +496,8 @@ mod tests {
         );
         let dir = sparse.frames[0].1.parent().unwrap();
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 3);
-        let image = Canvas::from_png(&std::fs::read(&sparse.frames[0].1).unwrap()).unwrap();
-        assert_eq!((image.width, image.height), fixture::SIZE);
+        let image = decode_png(&std::fs::read(&sparse.frames[0].1).unwrap()).unwrap();
+        assert_eq!((image.width, image.height), fixture::size());
 
         let end = bundle.annotation.duration_ms;
         let clamped = frames(&bundle, &fixture::Screen, end - 500, end + 9_000, 2).unwrap();

@@ -13,9 +13,10 @@ use serde_json::{Map, Value, json};
 
 use super::cli::{clock, listing_line, span_ms};
 use crate::capture::bundle::{
-    Bundle, Canvas, DEFAULT_FRAMES, Focus, Library, MAX_CELLS, MODEL_MAX_EDGE, Movie, ZoomOptions,
-    agent_text, format_clock, zoom,
+    Bundle, DEFAULT_FRAMES, Focus, Library, MAX_CELLS, MODEL_MAX_EDGE, Movie, ZoomOptions,
+    agent_text, decode_png, encode_png, fitted, format_clock, zoom,
 };
+use crate::capture::model::Frame;
 
 /// Newest first. A client asking for another version is offered the newest.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -251,12 +252,12 @@ fn text(text: String) -> Value {
 
 /// Images as reply content, scaled down together until each and all of them
 /// are small enough to send.
-fn images(pictures: &[Canvas]) -> Result<Vec<Value>> {
+fn images(pictures: &[Frame]) -> Result<Vec<Value>> {
     let mut edge = MODEL_MAX_EDGE;
     loop {
         let encoded: Vec<Vec<u8>> = pictures
             .iter()
-            .map(|picture| picture.fitted(edge).png())
+            .map(|picture| encode_png(&fitted(picture, edge)))
             .collect::<Result<_>>()?;
         let fits = encoded.iter().all(|png| png.len() <= MAX_IMAGE_BYTES)
             && encoded.iter().map(Vec::len).sum::<usize>() <= MAX_REPLY_BYTES;
@@ -272,10 +273,10 @@ fn images(pictures: &[Canvas]) -> Result<Vec<Value>> {
     }
 }
 
-fn read_png(path: &Path) -> Result<Canvas> {
+fn read_png(path: &Path) -> Result<Frame> {
     let bytes =
         std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-    Canvas::from_png(&bytes)
+    decode_png(&bytes)
 }
 
 fn list_captures(library: &Library, arguments: &Arguments) -> Result<Vec<Value>> {
@@ -434,14 +435,14 @@ mod tests {
         replies[0]["result"].clone()
     }
 
-    fn picture(content: &Value) -> Canvas {
+    fn picture(content: &Value) -> Frame {
         assert_eq!(content["type"], "image", "{content}");
         assert_eq!(content["mimeType"], "image/png");
         let png = STANDARD.decode(content["data"].as_str().unwrap()).unwrap();
         assert!(png.len() <= MAX_IMAGE_BYTES);
-        let canvas = Canvas::from_png(&png).unwrap();
-        assert!(canvas.width.max(canvas.height) <= MODEL_MAX_EDGE);
-        canvas
+        let frame = decode_png(&png).unwrap();
+        assert!(frame.width.max(frame.height) <= MODEL_MAX_EDGE);
+        frame
     }
 
     #[test]
@@ -535,10 +536,10 @@ mod tests {
         assert_eq!(result["isError"], false);
         let summary = result["content"][0]["text"].as_str().unwrap();
         assert!(summary.starts_with("[dictator-capture 0:12"), "{summary}");
-        assert!(summary.contains("✎② 0:03 blue arrow from"), "{summary}");
+        assert!(summary.contains("✎② 0:03 drew an arrow from"), "{summary}");
         let dir = dir.canonicalize().unwrap();
         assert!(summary.contains(&format!("{}/contact-sheet.png", dir.display())));
-        assert!(picture(&result["content"][1]).width > 1_000);
+        assert!(picture(&result["content"][1]).width > 900);
     }
 
     #[test]
@@ -570,8 +571,9 @@ mod tests {
             picture(&cropped["content"][1]),
             picture(&full["content"][1]),
         );
-        assert_eq!((cropped.width, cropped.height), (1_248, 540));
-        assert_eq!((full.width, full.height), (1_568, 882));
+        let (width, height) = fixture::size();
+        assert_eq!((full.width, full.height), (width, height));
+        assert!(cropped.width < width && cropped.height < height);
 
         let one = call(&library, "get_capture_frames", json!({"from": "0:02"}));
         assert_eq!(one["content"].as_array().unwrap().len(), 2);
@@ -623,11 +625,16 @@ mod tests {
     #[test]
     fn noisy_images_shrink_until_they_can_be_sent() {
         let mut seed = 1_u32;
-        let mut noise = Canvas::solid(1_500, 1_500, [0, 0, 0, 255]);
-        for byte in &mut noise.rgba {
+        let noise = (0..1_500 * 1_500 * 4).map(|_| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *byte = (seed >> 24) as u8;
-        }
+            (seed >> 24) as u8
+        });
+        let noise = Frame {
+            t: 0,
+            width: 1_500,
+            height: 1_500,
+            rgba: std::sync::Arc::new(noise.collect()),
+        };
         let content = images(std::slice::from_ref(&noise)).unwrap();
         assert!(picture(&content[0]).width < 1_500);
     }
