@@ -1,5 +1,6 @@
 //! Converts a finished movie to a format for sharing.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -130,7 +131,8 @@ struct Encoding {
 
 impl Encoding {
     fn begin(path: &Path, muxer: &str, codec: Codec) -> Result<Self> {
-        let mut output = Output::create(path, muxer)?;
+        let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
+        let mut output = Output::create(file, muxer)?;
         output.add_stream(&codec, None)?;
         output.begin(&Options::default())?;
         Ok(Self { codec, output })

@@ -1,11 +1,14 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use ffmpeg_sys_next as ff;
 
 use super::ffi::Frame;
 use super::movie::{AudioFormat, Movie, SAMPLE_RATE};
+use super::screen::Crop;
 use super::video::{Encoder, VideoFormat};
 use super::*;
+use crate::capture::model::Rect;
 use crate::capture::protocol::ExportFormat;
 
 const MS: u64 = 1_000_000;
@@ -16,21 +19,26 @@ const GREEN: [u8; 3] = [20, 200, 40];
 const BLUE: [u8; 3] = [30, 40, 220];
 const WHITE: [u8; 3] = [240, 240, 240];
 
-fn solid([r, g, b]: [u8; 3]) -> Frame {
-    let mut frame = Frame::video(WIDTH, HEIGHT, ff::AVPixelFormat::AV_PIX_FMT_BGR0).unwrap();
+fn painted((width, height): (u32, u32), colour: impl Fn(u32, u32) -> [u8; 3]) -> Frame {
+    let mut frame = Frame::video(width, height, ff::AVPixelFormat::AV_PIX_FMT_BGR0).unwrap();
     // SAFETY: the frame was just allocated with this size and format.
     unsafe {
         let raw = frame.as_ptr();
-        for y in 0..HEIGHT as usize {
-            let row = (*raw).data[0].add(y * (*raw).linesize[0] as usize);
-            let row = std::slice::from_raw_parts_mut(row, WIDTH as usize * 4);
-            for pixel in row.chunks_exact_mut(4) {
+        for y in 0..height {
+            let row = (*raw).data[0].add(y as usize * (*raw).linesize[0] as usize);
+            let row = std::slice::from_raw_parts_mut(row, width as usize * 4);
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let [r, g, b] = colour(x as u32, y);
                 pixel.copy_from_slice(&[b, g, r, 0]);
             }
         }
     }
     frame.set_pts(0);
     frame
+}
+
+fn solid(colour: [u8; 3]) -> Frame {
+    painted((WIDTH, HEIGHT), |_, _| colour)
 }
 
 fn format() -> VideoFormat {
@@ -45,7 +53,14 @@ fn format() -> VideoFormat {
 /// Red, green, blue and white from 0, 250, 500 and 750 ms of a 1 s movie.
 fn colour_movie(directory: &Path) -> PathBuf {
     let path = directory.join("colours: 1.mp4");
-    let mut movie = Movie::create(&path, format(), &[Encoder::X264], &[]).unwrap();
+    let mut movie = Movie::create(
+        File::create(&path).unwrap(),
+        format(),
+        &[Encoder::X264],
+        None,
+        &[],
+    )
+    .unwrap();
     for (index, colour) in [RED, GREEN, BLUE, WHITE].into_iter().enumerate() {
         movie.show(&solid(colour), index as u64 * 250 * MS).unwrap();
     }
@@ -100,7 +115,14 @@ fn frames_every_step_cover_the_movie_and_fit_the_edge() {
 fn a_long_still_movie_keeps_its_length_and_seeks() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("still.mp4");
-    let mut movie = Movie::create(&path, format(), &[Encoder::X264], &[]).unwrap();
+    let mut movie = Movie::create(
+        File::create(&path).unwrap(),
+        format(),
+        &[Encoder::X264],
+        None,
+        &[],
+    )
+    .unwrap();
     for second in 0..60 {
         let colour = if second < 40 { RED } else { BLUE };
         movie.show(&solid(colour), second * 1000 * MS).unwrap();
@@ -129,7 +151,14 @@ fn audio_tracks_keep_their_length_and_names() {
             title: "Microphone",
         },
     ];
-    let mut movie = Movie::create(&path, format(), &[Encoder::X264], &tracks).unwrap();
+    let mut movie = Movie::create(
+        File::create(&path).unwrap(),
+        format(),
+        &[Encoder::X264],
+        None,
+        &tracks,
+    )
+    .unwrap();
     movie.show(&solid(RED), 0).unwrap();
     let second = SAMPLE_RATE as usize;
     movie.hear(0, &vec![0.1; second * 2 * 2]).unwrap();
@@ -189,4 +218,83 @@ fn a_failed_export_leaves_nothing_behind() {
     let output = directory.path().join("out.gif");
     assert!(export(&not_a_movie, ExportFormat::Gif, &output, |_| {}).is_err());
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn small_odd_and_full_size_regions_all_record() {
+    let output = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 3440.0,
+        height: 1440.0,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    for (asked, expected) in [
+        ((64.0, 64.0), (64, 64)),
+        ((65.0, 67.0), (64, 66)),
+        ((301.0, 203.0), (300, 202)),
+        ((3440.0, 1440.0), (3440, 1440)),
+    ] {
+        let region = Rect {
+            width: asked.0,
+            height: asked.1,
+            ..output
+        };
+        let crop = Crop::new(region, output, (3440, 1440)).unwrap();
+        let size = (crop.width, crop.height);
+        assert_eq!(size, expected, "at most one row and column is lost");
+
+        let path = directory.path().join(format!("{}.mp4", size.0));
+        let format = VideoFormat {
+            width: size.0,
+            height: size.1,
+            ..format()
+        };
+        let encoders = Encoder::order(&Encoder::ALL, size);
+        let mut movie =
+            Movie::create(File::create(&path).unwrap(), format, &encoders, None, &[]).unwrap();
+        if size.0.min(size.1) < 145 {
+            assert_eq!(movie.encoder(), Encoder::X264);
+        }
+        // Each corner has its own colour, so a shifted or padded picture shows.
+        let quarters = painted(size, |x, y| match (x < size.0 / 2, y < size.1 / 2) {
+            (true, true) => RED,
+            (false, true) => GREEN,
+            (true, false) => BLUE,
+            (false, false) => WHITE,
+        });
+        movie.show(&quarters, 0).unwrap();
+        movie.show(&quarters, 100 * MS).unwrap();
+        movie.finish(200 * MS).unwrap();
+
+        let info = probe(&path).unwrap();
+        assert_eq!(
+            (info.width, info.height, info.duration_ms),
+            (size.0, size.1, 200)
+        );
+        let frame = &frames_at(&path, &[150], 0).unwrap()[0];
+        assert_eq!((frame.width, frame.height), size);
+        for (x, y, colour) in [
+            (2, 2, RED),
+            (size.0 - 3, 2, GREEN),
+            (2, size.1 - 3, BLUE),
+            (size.0 - 3, size.1 - 3, WHITE),
+        ] {
+            let at = (y * size.0 + x) as usize * 4;
+            let seen = &frame.rgba[at..at + 3];
+            let close = seen.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 12);
+            assert!(close, "{seen:?} is not {colour:?} at {x},{y} of {size:?}");
+        }
+    }
+}
+
+#[test]
+fn only_small_pictures_prefer_the_cpu() {
+    use Encoder::{Nvenc, Vaapi, X264};
+    assert_eq!(
+        Encoder::order(&Encoder::ALL, (3440, 200)),
+        [X264, Nvenc, Vaapi]
+    );
+    assert_eq!(Encoder::order(&Encoder::ALL, (256, 256)), Encoder::ALL);
+    assert_eq!(Encoder::order(&[Nvenc], (64, 64)), [Nvenc]);
 }

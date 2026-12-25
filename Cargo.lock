@@ -954,6 +954,7 @@ name = "dictator"
 version = "3.2.0"
 dependencies = [
  "anyhow",
+ "ash",
  "bytes",
  "chrono",
  "clap",

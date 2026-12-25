@@ -265,7 +265,7 @@ impl Input {
                     self.context,
                     self.video as i32,
                     to,
-                    ff::AVSEEK_FLAG_BACKWARD as i32,
+                    ff::AVSEEK_FLAG_BACKWARD,
                 )
             },
             "seek in the movie",

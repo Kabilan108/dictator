@@ -1,5 +1,5 @@
-//! Pictures of one output through `ext-image-copy-capture-v1`, into shared
-//! memory.
+//! Pictures of one output through `ext-image-copy-capture-v1`, into GPU memory
+//! where that works and shared memory where it does not.
 //!
 //! The compositor only answers a capture request once the output changed, so a
 //! still screen costs nothing. Every resume opens a new session, whose first
@@ -12,13 +12,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ffmpeg_sys_next as ff;
 use memmap2::MmapRaw;
-use tracing::warn;
+use tracing::{info, warn};
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
 use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
     ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
@@ -28,12 +31,18 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_manager_v1::{ExtImageCopyCaptureManagerV1, Options as CaptureOptions},
     ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
 };
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+};
 use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_manager_v1::ZxdgOutputManagerV1,
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 
+use super::cuda::Cuda;
 use super::ffi::Frame;
+use super::gpu::{Gpu, GpuPicture, XRGB8888};
 use crate::capture::clock::monotonic_ns;
 use crate::capture::model::{Rect, Target, TargetMode};
 
@@ -138,17 +147,17 @@ impl Wake {
 
 /// The recorded part of an output, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Crop {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
+pub(super) struct Crop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 impl Crop {
     /// `frame` in the pixels of an output showing `logical` with `size`
     /// pixels, cut to the output and to the even sizes H.264 needs.
-    fn new(frame: Rect, logical: Rect, size: (u32, u32)) -> Result<Self> {
+    pub fn new(frame: Rect, logical: Rect, size: (u32, u32)) -> Result<Self> {
         ensure!(
             logical.width > 0.0 && logical.height > 0.0,
             "the output has no size"
@@ -211,9 +220,9 @@ impl Turn {
         let x = if self.flipped { width - 1 - x } else { x };
         match self.quarters {
             0 => (x, y),
-            1 => (height - 1 - y, x),
+            1 => (y, width - 1 - x),
             2 => (width - 1 - x, height - 1 - y),
-            _ => (y, width - 1 - x),
+            _ => (height - 1 - y, x),
         }
     }
 }
@@ -229,29 +238,24 @@ pub(super) struct Screen {
     session: Option<ExtImageCopyCaptureSessionV1>,
     crop: Crop,
     turn: Turn,
-    layout: Layout,
+    /// The output's size as it lies in a buffer.
+    whole: (u32, u32),
+    gpu: Option<(Arc<Gpu>, ZwpLinuxDmabufV1)>,
+    buffers: Vec<Buffer>,
+    pixels: ff::AVPixelFormat,
 }
 
-/// What every buffer looks like.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Layout {
-    width: u32,
-    height: u32,
-    format: wl_shm::Format,
-}
-
-impl Layout {
-    fn pixels(self) -> Option<ff::AVPixelFormat> {
-        // Wayland names little-endian words, FFmpeg the bytes in memory.
-        match self.format {
-            wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 => {
-                Some(ff::AVPixelFormat::AV_PIX_FMT_BGR0)
-            }
-            wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => {
-                Some(ff::AVPixelFormat::AV_PIX_FMT_RGB0)
-            }
-            _ => None,
+/// What FFmpeg calls a shared-memory format it can encode.
+fn pixels_of(format: wl_shm::Format) -> Option<ff::AVPixelFormat> {
+    // Wayland names little-endian words, FFmpeg the bytes in memory.
+    match format {
+        wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 => {
+            Some(ff::AVPixelFormat::AV_PIX_FMT_BGR0)
         }
+        wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => {
+            Some(ff::AVPixelFormat::AV_PIX_FMT_RGB0)
+        }
+        _ => None,
     }
 }
 
@@ -316,19 +320,39 @@ impl Screen {
                 height: 0,
             },
             turn,
-            layout: Layout {
-                width: 0,
-                height: 0,
-                format: wl_shm::Format::Xrgb8888,
-            },
+            whole: (0, 0),
+            gpu: None,
+            buffers: Vec::new(),
+            pixels: ff::AVPixelFormat::AV_PIX_FMT_BGR0,
         };
         screen.open_session(0);
         screen.wait_for_constraints(&connection)?;
-        screen.layout = screen.state.offer.layout()?;
-        let size = turn.upright((screen.layout.width, screen.layout.height));
+        screen.whole = screen.state.offer.size;
+        let size = turn.upright(screen.whole);
         let whole = target.mode == TargetMode::Display && target.frame.width <= 0.0;
         screen.crop = Crop::new(if whole { logical } else { target.frame }, logical, size)?;
+        screen.gpu = match screen.open_gpu(&globals) {
+            Ok(gpu) => Some(gpu),
+            Err(err) => {
+                warn!(
+                    err = format!("{err:#}"),
+                    "pictures go through shared memory"
+                );
+                None
+            }
+        };
         Ok(screen)
+    }
+
+    fn open_gpu(&self, globals: &GlobalList) -> Result<(Arc<Gpu>, ZwpLinuxDmabufV1)> {
+        let offer = &self.state.offer;
+        let device = offer
+            .device
+            .context("the compositor offers no GPU memory")?;
+        let importer = globals
+            .bind(&self.queue.handle(), 3..=3, ())
+            .context("the compositor takes no GPU memory")?;
+        Ok((Gpu::open(device, &offer.modifiers)?, importer))
     }
 
     /// The movie's size.
@@ -336,8 +360,110 @@ impl Screen {
         (self.crop.width, self.crop.height)
     }
 
-    pub fn pixels(&self) -> Result<ff::AVPixelFormat> {
-        self.layout.pixels().context("unsupported pixel format")
+    /// The format of pictures in system memory.
+    pub fn pixels(&self) -> ff::AVPixelFormat {
+        self.pixels
+    }
+
+    /// Makes buffers that go to the NVIDIA encoder without touching the CPU, or
+    /// `None` where that cannot work.
+    pub fn allocate_for_cuda(&mut self) -> Option<Arc<Cuda>> {
+        let (gpu, _) = self.gpu.as_ref()?;
+        if !self.turn.is_none() {
+            return None;
+        }
+        let made = Cuda::open(gpu.uuid, self.size())
+            .and_then(|cuda| self.allocate_on_gpu(Some(&cuda)).map(|()| cuda));
+        match made {
+            Ok(cuda) => {
+                info!("pictures stay on the GPU");
+                Some(cuda)
+            }
+            Err(err) => {
+                info!(err = format!("{err:#}"), "CUDA cannot take the pictures");
+                None
+            }
+        }
+    }
+
+    /// The GPU pictures behind the buffers.
+    pub fn gpu_pictures(&self) -> Vec<Arc<GpuPicture>> {
+        self.buffers
+            .iter()
+            .filter_map(|buffer| match &buffer.memory {
+                Memory::Gpu(picture) => Some(Arc::clone(picture)),
+                Memory::Shared(_) => None,
+            })
+            .collect()
+    }
+
+    /// Makes buffers that end in system memory.
+    pub fn allocate_for_cpu(&mut self) -> Result<()> {
+        if self.gpu.is_some() {
+            match self.allocate_on_gpu(None) {
+                Ok(()) => {
+                    info!("the GPU copies pictures to system memory");
+                    self.pixels = ff::AVPixelFormat::AV_PIX_FMT_BGR0;
+                    return Ok(());
+                }
+                Err(err) => {
+                    warn!(
+                        err = format!("{err:#}"),
+                        "pictures go through shared memory"
+                    );
+                }
+            }
+        }
+        let (format, pixels) = self.state.offer.shared_format()?;
+        self.buffers.clear();
+        for _ in 0..BUFFERS {
+            let buffer = Buffer::shared(&self.shm, self.whole, format, &self.queue.handle())?;
+            self.buffers.push(buffer);
+        }
+        self.pixels = pixels;
+        Ok(())
+    }
+
+    fn allocate_on_gpu(&mut self, cuda: Option<&Arc<Cuda>>) -> Result<()> {
+        let (gpu, importer) = self.gpu.clone().context("there is no GPU")?;
+        let area = self.buffer_area();
+        let part = (area.x, area.y, area.width, area.height);
+        self.buffers.clear();
+        for _ in 0..BUFFERS {
+            let (picture, shared) = GpuPicture::new(&gpu, self.whole, part, cuda)?;
+            let handle = self.queue.handle();
+            let params = importer.create_params(&handle, ());
+            params.add(
+                shared.fd.as_fd(),
+                0,
+                shared.offset,
+                shared.stride,
+                (shared.modifier >> 32) as u32,
+                shared.modifier as u32,
+            );
+            params.create(
+                self.whole.0 as i32,
+                self.whole.1 as i32,
+                XRGB8888,
+                zwp_linux_buffer_params_v1::Flags::empty(),
+            );
+            self.state.imported = None;
+            while self.state.imported.is_none() {
+                self.queue
+                    .blocking_dispatch(&mut self.state)
+                    .context("lost the compositor")?;
+            }
+            params.destroy();
+            let buffer = self
+                .state
+                .imported
+                .take()
+                .flatten()
+                .context("the compositor refused the GPU's memory")?;
+            self.buffers
+                .push(Buffer::new(Memory::Gpu(Arc::new(picture)), buffer));
+        }
+        Ok(())
     }
 
     fn wait_for_constraints(&mut self, connection: &Connection) -> Result<()> {
@@ -379,14 +505,20 @@ impl Screen {
         if self.queue.dispatch_pending(&mut self.state)? > 0 {
             return Ok(());
         }
-        self.queue.flush().context("lost the compositor")?;
+        let blocked = match self.queue.flush() {
+            Err(err) if is_busy(&err) => true,
+            flushed => {
+                flushed.context("lost the compositor")?;
+                false
+            }
+        };
         let Some(read) = self.queue.prepare_read() else {
             return Ok(());
         };
         let mut fds = [
             libc::pollfd {
                 fd: wayland,
-                events: libc::POLLIN,
+                events: libc::POLLIN | if blocked { libc::POLLOUT } else { 0 },
                 revents: 0,
             },
             libc::pollfd {
@@ -416,8 +548,13 @@ impl Screen {
         {
             wake.clear();
         }
-        if fds[0].revents != 0 {
-            read.read().context("lost the compositor")?;
+        if fds[0].revents & !libc::POLLOUT != 0 {
+            match read.read() {
+                Err(err) if is_busy(&err) => {}
+                read => {
+                    read.context("lost the compositor")?;
+                }
+            }
             self.queue.dispatch_pending(&mut self.state)?;
         }
         Ok(())
@@ -428,9 +565,6 @@ impl Screen {
     pub fn run(mut self, fps: u32, control: &Control, mut show: impl FnMut(Picture)) -> Result<()> {
         let interval = 1_000_000_000 / u64::from(fps.max(1));
         let wayland = self.queue.as_fd().as_raw_fd();
-        let buffers = (0..BUFFERS)
-            .map(|_| Buffer::new(&self.shm, self.layout, &self.queue.handle()))
-            .collect::<Result<Vec<_>>>()?;
         let mut session = 0;
         let mut first = true;
         let mut due = 0;
@@ -458,7 +592,7 @@ impl Screen {
                 }
             }
             ensure!(!self.state.stopped, "the output is gone");
-            if self.state.offer.complete && self.state.offer.layout()? != self.layout {
+            if self.state.offer.complete && self.state.offer.size != self.whole {
                 bail!("the output changed its resolution");
             }
 
@@ -470,7 +604,7 @@ impl Screen {
                     if let Some(index) = self.state.capture.buffer.take()
                         && changed
                     {
-                        let frame = self.picture(&buffers[index], &control.wake)?;
+                        let frame = self.picture(&self.buffers[index], &control.wake)?;
                         show(Picture {
                             frame,
                             at_ns,
@@ -495,7 +629,7 @@ impl Screen {
             let idle = self.state.capture.frame.is_none();
             if idle && self.session.is_some() && session > 0 && self.state.offer.complete {
                 let now = monotonic_ns();
-                let free = buffers.iter().position(Buffer::is_free);
+                let free = self.buffers.iter().position(Buffer::is_free);
                 if now < due {
                     timeout = Some(due - now);
                 } else if let Some(index) = free {
@@ -506,7 +640,7 @@ impl Screen {
                     // Adding to when the last one was due rather than to now
                     // keeps the average rate at `fps` on a faster output.
                     due = (due + interval).max(now.saturating_sub(interval));
-                    self.request(index, &buffers[index]);
+                    self.request(index);
                 } else {
                     blocked_since.get_or_insert(now);
                 }
@@ -515,13 +649,13 @@ impl Screen {
         }
     }
 
-    fn request(&mut self, index: usize, buffer: &Buffer) {
+    fn request(&mut self, index: usize) {
         let Some(session) = &self.session else {
             return;
         };
         let frame = session.create_frame(&self.queue.handle(), self.state.generation);
-        frame.attach_buffer(&buffer.buffer);
-        frame.damage_buffer(0, 0, self.layout.width as i32, self.layout.height as i32);
+        frame.attach_buffer(&self.buffers[index].buffer);
+        frame.damage_buffer(0, 0, self.whole.0 as i32, self.whole.1 as i32);
         frame.capture();
         self.state.capture = Capture {
             frame: Some(frame),
@@ -532,7 +666,7 @@ impl Screen {
 
     /// The crop as it lies in the buffer.
     fn buffer_area(&self) -> Crop {
-        let size = self.turn.upright((self.layout.width, self.layout.height));
+        let size = self.turn.upright(self.whole);
         let Crop {
             x,
             y,
@@ -549,20 +683,47 @@ impl Screen {
         }
     }
 
+    /// What was captured into `buffer`, upright and cropped. Where the picture
+    /// is upright already nothing is copied: the buffer is not captured into
+    /// again until every reference to the frame is gone.
     fn picture(&self, buffer: &Buffer, wake: &Arc<Wake>) -> Result<Frame> {
-        let pixels = self.pixels()?;
         let area = self.buffer_area();
-        let stride = self.layout.width as usize * 4;
-        let offset = area.y as usize * stride + area.x as usize * 4;
-        if self.turn.is_none() {
-            return buffer.lend(offset, stride, (area.width, area.height), pixels, wake);
+        let (pixels, stride) = match &buffer.memory {
+            Memory::Shared(memory) => {
+                let stride = self.whole.0 as usize * 4;
+                let offset = area.y as usize * stride + area.x as usize * 4;
+                // SAFETY: the area lies inside the mapping.
+                (Some(unsafe { memory.as_ptr().add(offset) }), stride)
+            }
+            Memory::Gpu(picture) => {
+                picture.copy()?;
+                (picture.cpu(), picture.stride)
+            }
+        };
+        if let Some(from) = pixels
+            && !self.turn.is_none()
+        {
+            let mut frame = Frame::video(self.crop.width, self.crop.height, self.pixels)?;
+            // SAFETY: `from` holds the area, which nobody writes any more.
+            unsafe { turn_pixels(from, stride, self.turn, &mut frame) };
+            return Ok(frame);
         }
-        let mut frame = Frame::video(self.crop.width, self.crop.height, pixels)?;
-        // SAFETY: the area lies inside the buffer, which the compositor has
-        // finished writing and nobody else has.
+        let frame = buffer.lend(wake)?;
+        // SAFETY: the frame is ours, and its lease keeps the pixels alive.
         unsafe {
-            let from = buffer.memory.as_ptr().add(offset);
-            turn_pixels(from, stride, self.turn, &mut frame);
+            let raw = frame.as_ptr();
+            (*raw).width = area.width as i32;
+            (*raw).height = area.height as i32;
+            if let Some(from) = pixels {
+                (*raw).format = self.pixels as i32;
+                (*raw).data[0] = from.cast_mut();
+                (*raw).linesize[0] = stride as i32;
+            }
+        }
+        if let Memory::Gpu(picture) = &buffer.memory
+            && let Some(memory) = picture.cuda()
+        {
+            memory.describe(&frame, stride)?;
         }
         Ok(frame)
     }
@@ -574,31 +735,45 @@ impl Screen {
 /// `from` must point at the picture as `turn` lays it out, `stride` bytes a row.
 unsafe fn turn_pixels(from: *const u8, stride: usize, turn: Turn, frame: &mut Frame) {
     /// Small enough that a tile's rows and columns stay in the cache.
-    const TILE: u32 = 32;
+    const TILE: usize = 32;
     let size = (frame.width(), frame.height());
+    let place = |x, y| {
+        let (x, y) = turn.locate(x, y, size);
+        y as isize * stride as isize + x as isize * 4
+    };
+    // Every turn moves a fixed distance per pixel and per row.
+    let start = place(0, 0);
+    let (across, down) = (place(1, 0) - start, place(0, 1) - start);
+    let (width, height) = (size.0 as usize, size.1 as usize);
     // SAFETY: `locate` stays inside the picture, and the frame has its buffer.
     unsafe {
-        let (to, to_stride) = (
-            (*frame.as_ptr()).data[0],
-            (*frame.as_ptr()).linesize[0] as usize,
-        );
-        for top in (0..size.1).step_by(TILE as usize) {
-            for left in (0..size.0).step_by(TILE as usize) {
-                for y in top..(top + TILE).min(size.1) {
-                    for x in left..(left + TILE).min(size.0) {
-                        let (from_x, from_y) = turn.locate(x, y, size);
-                        let pixel = from
-                            .add(from_y as usize * stride + from_x as usize * 4)
-                            .cast::<u32>()
-                            .read_unaligned();
-                        to.add(y as usize * to_stride + x as usize * 4)
-                            .cast::<u32>()
-                            .write_unaligned(pixel);
+        let raw = frame.as_ptr();
+        let (to, to_stride) = ((*raw).data[0], (*raw).linesize[0] as usize);
+        let from_row = |y: usize| from.offset(start + down * y as isize);
+        if across == 4 {
+            for y in 0..height {
+                std::ptr::copy_nonoverlapping(from_row(y), to.add(y * to_stride), width * 4);
+            }
+            return;
+        }
+        for top in (0..height).step_by(TILE) {
+            for left in (0..width).step_by(TILE) {
+                for y in top..(top + TILE).min(height) {
+                    let from = from_row(y);
+                    let to = to.add(y * to_stride).cast::<u32>();
+                    for x in left..(left + TILE).min(width) {
+                        let pixel = from.offset(across * x as isize).cast::<u32>();
+                        to.add(x).write_unaligned(pixel.read_unaligned());
                     }
                 }
             }
         }
     }
+}
+
+/// The socket has nothing to give or no room right now, which is no error.
+fn is_busy(err: &WaylandError) -> bool {
+    matches!(err, WaylandError::Io(err) if err.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 fn plausible(presented_ns: Option<u64>) -> u64 {
@@ -608,15 +783,23 @@ fn plausible(presented_ns: Option<u64>) -> u64 {
         .unwrap_or(now)
 }
 
+#[derive(Clone)]
+enum Memory {
+    /// The whole output.
+    Shared(Arc<MmapRaw>),
+    /// The recorded part, once copied.
+    Gpu(Arc<GpuPicture>),
+}
+
 struct Buffer {
-    memory: Arc<MmapRaw>,
+    memory: Memory,
     buffer: wl_buffer::WlBuffer,
     lent: Arc<AtomicBool>,
 }
 
 /// Keeps a buffer's memory alive and marks it free once FFmpeg lets go.
 struct Lease {
-    _memory: Arc<MmapRaw>,
+    _memory: Memory,
     lent: Arc<AtomicBool>,
     wake: Arc<Wake>,
 }
@@ -634,9 +817,22 @@ unsafe extern "C" fn end_lease(opaque: *mut libc::c_void, _data: *mut u8) {
 }
 
 impl Buffer {
-    fn new(shm: &wl_shm::WlShm, layout: Layout, handle: &QueueHandle<State>) -> Result<Self> {
-        let stride = layout.width as usize * 4;
-        let size = stride * layout.height as usize;
+    fn new(memory: Memory, buffer: wl_buffer::WlBuffer) -> Self {
+        Self {
+            memory,
+            buffer,
+            lent: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn shared(
+        shm: &wl_shm::WlShm,
+        (width, height): (u32, u32),
+        format: wl_shm::Format,
+        handle: &QueueHandle<State>,
+    ) -> Result<Self> {
+        let stride = width as usize * 4;
+        let size = stride * height as usize;
         // SAFETY: a new descriptor that nothing else owns.
         let file = unsafe {
             let fd = libc::memfd_create(c"dictator-capture".as_ptr(), libc::MFD_CLOEXEC);
@@ -654,65 +850,46 @@ impl Buffer {
         let pool = shm.create_pool(file.as_fd(), size, handle, ());
         let buffer = pool.create_buffer(
             0,
-            layout.width as i32,
-            layout.height as i32,
+            width as i32,
+            height as i32,
             stride as i32,
-            layout.format,
+            format,
             handle,
             (),
         );
         pool.destroy();
-        Ok(Self {
-            memory: Arc::new(memory),
-            buffer,
-            lent: Arc::new(AtomicBool::new(false)),
-        })
+        Ok(Self::new(Memory::Shared(Arc::new(memory)), buffer))
     }
 
     fn is_free(&self) -> bool {
         !self.lent.load(Ordering::Acquire)
     }
 
-    /// A frame over part of the buffer. Nothing is copied: the buffer is not
-    /// captured into again until every reference to the frame is gone.
-    fn lend(
-        &self,
-        offset: usize,
-        stride: usize,
-        (width, height): (u32, u32),
-        pixels: ff::AVPixelFormat,
-        wake: &Arc<Wake>,
-    ) -> Result<Frame> {
+    /// An empty frame that holds on to this buffer.
+    fn lend(&self, wake: &Arc<Wake>) -> Result<Frame> {
         let frame = Frame::new()?;
         self.lent.store(true, Ordering::Release);
-        let lease = Box::new(Lease {
-            _memory: Arc::clone(&self.memory),
+        let lease = Box::into_raw(Box::new(Lease {
+            _memory: self.memory.clone(),
             lent: Arc::clone(&self.lent),
             wake: Arc::clone(wake),
-        });
-        // SAFETY: the described rows lie inside the mapping, which the lease
-        // keeps alive; FFmpeg runs `end_lease` when the last reference goes.
+        }));
+        // SAFETY: FFmpeg only counts references to this buffer; the pixels are
+        // reached through the frame's own pointers. `end_lease` runs when the
+        // last reference goes.
         unsafe {
-            let data = self.memory.as_mut_ptr().add(offset);
-            let opaque = Box::into_raw(lease);
             let reference = ff::av_buffer_create(
-                data,
-                self.memory.len() - offset,
+                lease.cast(),
+                size_of::<Lease>(),
                 Some(end_lease),
-                opaque.cast(),
-                ff::AV_BUFFER_FLAG_READONLY as i32,
+                lease.cast(),
+                ff::AV_BUFFER_FLAG_READONLY,
             );
             if reference.is_null() {
-                drop(Box::from_raw(opaque));
+                drop(Box::from_raw(lease));
                 bail!("out of memory for a picture");
             }
-            let raw = frame.as_ptr();
-            (*raw).buf[0] = reference;
-            (*raw).data[0] = data;
-            (*raw).linesize[0] = stride as i32;
-            (*raw).width = width as i32;
-            (*raw).height = height as i32;
-            (*raw).format = pixels as i32;
+            (*frame.as_ptr()).buf[0] = reference;
         }
         Ok(frame)
     }
@@ -732,6 +909,8 @@ struct State {
     offer: Offer,
     stopped: bool,
     capture: Capture,
+    /// The compositor's answer to the last GPU buffer; empty if it refused.
+    imported: Option<Option<wl_buffer::WlBuffer>>,
 }
 
 struct OutputInfo {
@@ -746,31 +925,23 @@ struct OutputInfo {
 struct Offer {
     size: (u32, u32),
     formats: Vec<wl_shm::Format>,
+    device: Option<libc::dev_t>,
+    /// For [`XRGB8888`] in GPU memory.
+    modifiers: Vec<u64>,
     complete: bool,
 }
 
 impl Offer {
-    fn layout(&self) -> Result<Layout> {
-        let (width, height) = self.size;
-        [
-            wl_shm::Format::Xrgb8888,
-            wl_shm::Format::Argb8888,
-            wl_shm::Format::Xbgr8888,
-            wl_shm::Format::Abgr8888,
-        ]
-        .into_iter()
-        .find(|format| self.formats.contains(format))
-        .map(|format| Layout {
-            width,
-            height,
-            format,
-        })
-        .ok_or_else(|| {
-            anyhow!(
-                "the compositor offers no 32-bit pictures, only {:?}",
-                self.formats
-            )
-        })
+    fn shared_format(&self) -> Result<(wl_shm::Format, ff::AVPixelFormat)> {
+        self.formats
+            .iter()
+            .find_map(|&format| Some((format, pixels_of(format)?)))
+            .with_context(|| {
+                format!(
+                    "the compositor offers no 32-bit pictures, only {:?}",
+                    self.formats
+                )
+            })
     }
 }
 
@@ -909,6 +1080,17 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, u64> for State {
             Event::ShmFormat {
                 format: WEnum::Value(format),
             } => state.offer.formats.push(format),
+            Event::DmabufDevice { device } => {
+                state.offer.device = device.try_into().ok().map(libc::dev_t::from_ne_bytes);
+            }
+            Event::DmabufFormat { format, modifiers } if format == XRGB8888 => {
+                state.offer.modifiers = modifiers
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|modifier| u64::from_ne_bytes(*modifier))
+                    .collect();
+            }
             Event::Done => state.offer.complete = true,
             Event::Stopped => state.stopped = true,
             _ => {}
@@ -969,6 +1151,30 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for State {
     }
 }
 
+impl Dispatch<ZwpLinuxBufferParamsV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwpLinuxBufferParamsV1,
+        event: zwp_linux_buffer_params_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => {
+                state.imported = Some(Some(buffer));
+            }
+            zwp_linux_buffer_params_v1::Event::Failed => state.imported = Some(None),
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (wl_buffer::WlBuffer, ()),
+    ]);
+}
+
+delegate_noop!(State: ignore ZwpLinuxDmabufV1);
 delegate_noop!(State: ExtImageCopyCaptureManagerV1);
 delegate_noop!(State: ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(State: ExtImageCaptureSourceV1);
@@ -1018,13 +1224,13 @@ mod tests {
         // An upright 3x2 picture holding 0..6, as each transform stores it.
         let stored: [(u32, [u32; 6]); 8] = [
             (0, [0, 1, 2, 3, 4, 5]),
-            (1, [3, 0, 4, 1, 5, 2]),
+            (1, [2, 5, 1, 4, 0, 3]),
             (2, [5, 4, 3, 2, 1, 0]),
-            (3, [2, 5, 1, 4, 0, 3]),
+            (3, [3, 0, 4, 1, 5, 2]),
             (4, [2, 1, 0, 5, 4, 3]),
-            (5, [5, 2, 4, 1, 3, 0]),
+            (5, [0, 3, 1, 4, 2, 5]),
             (6, [3, 4, 5, 0, 1, 2]),
-            (7, [0, 3, 1, 4, 2, 5]),
+            (7, [5, 2, 4, 1, 3, 0]),
         ];
         for (value, buffer) in stored {
             let turn = Turn {

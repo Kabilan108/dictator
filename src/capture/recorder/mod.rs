@@ -7,10 +7,13 @@
 //! and encodes them (`engine`).
 
 mod audio;
+mod cuda;
 mod decode;
+mod disk;
 mod engine;
 mod export;
 mod ffi;
+mod gpu;
 mod movie;
 mod narration;
 mod screen;
@@ -135,7 +138,7 @@ impl Recorder {
         options: &Options,
         outputs: Outputs,
     ) -> Result<(Self, Receiver<Event>)> {
-        let screen = Screen::connect(target, options.cursor)?;
+        let mut screen = Screen::connect(target, options.cursor)?;
         let size = screen.size();
         let sources: Vec<Source> = [
             (options.desktop_audio, Source::Desktop),
@@ -146,20 +149,48 @@ impl Recorder {
         .collect();
         let layout = audio_layout(&sources);
 
-        create_private(&outputs.movie)
+        // Audio takes about as long to open as the encoder, so open both at once.
+        let (inputs, engine_inputs) = channel();
+        let listeners = sources
+            .iter()
+            .map(|&source| {
+                let inputs = inputs.clone();
+                Listener::start(source, move |heard| {
+                    let _ = inputs.send(Input::Heard(source, heard));
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let file = create_private(&outputs.movie)
             .with_context(|| format!("create {}", outputs.movie.display()))?;
         let mut created = Created(vec![outputs.movie.clone()]);
-        let movie = Movie::create(
-            &outputs.movie,
+        let encoders = Encoder::order(&options.encoders, size);
+        let cuda = if encoders.first() == Some(&Encoder::Nvenc) {
+            screen.allocate_for_cuda()
+        } else {
+            None
+        };
+        if cuda.is_none() {
+            screen.allocate_for_cpu()?;
+        }
+        let mut movie = Movie::create(
+            file,
             VideoFormat {
                 width: size.0,
                 height: size.1,
-                pixels: screen.pixels()?,
+                pixels: screen.pixels(),
                 fps: options.fps,
             },
-            &options.encoders,
+            &encoders,
+            cuda.as_deref(),
             &layout.iter().map(AudioTrack::format).collect::<Vec<_>>(),
         )?;
+        if cuda.is_some() && !movie.is_on_gpu() {
+            let expected = screen.pixels();
+            screen.allocate_for_cpu()?;
+            ensure!(screen.pixels() == expected, "the pixel format changed");
+        }
+        movie.keep(screen.gpu_pictures());
         let narration = match outputs.narration.filter(|_| options.microphone) {
             Some(path) => {
                 let narration = Narration::create(&path)?;
@@ -169,7 +200,6 @@ impl Recorder {
             None => None,
         };
 
-        let (inputs, engine_inputs) = channel();
         let (events, receiver) = channel();
         let clock = SharedClock::default();
         let control = Control::new()?;
@@ -186,35 +216,24 @@ impl Recorder {
                 .context("could not start the capture thread")?
         };
         // From here on an early return has to stop the capture thread.
-        let started = sources
-            .iter()
-            .map(|&source| {
-                let inputs = inputs.clone();
-                Listener::start(source, move |heard| {
-                    let _ = inputs.send(Input::Heard(source, heard));
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-            .and_then(|listeners| {
-                let engine = Engine::new(Parts {
-                    movie,
-                    movie_path: outputs.movie,
-                    narration,
-                    size,
-                    layout,
-                    sources,
-                    clock: Arc::clone(&clock),
-                    control: Arc::clone(&control),
-                    listeners,
-                    screen,
-                    events,
-                    inputs: engine_inputs,
-                });
-                std::thread::Builder::new()
-                    .name("capture-encode".into())
-                    .spawn(move || engine.run())
-                    .context("could not start the encoding thread")
-            });
+        let engine = Engine::new(Parts {
+            movie,
+            movie_path: outputs.movie,
+            narration,
+            size,
+            layout,
+            sources,
+            clock: Arc::clone(&clock),
+            control: Arc::clone(&control),
+            listeners,
+            screen,
+            events,
+            inputs: engine_inputs,
+        });
+        let started = std::thread::Builder::new()
+            .name("capture-encode".into())
+            .spawn(move || engine.run())
+            .context("could not start the encoding thread");
         let engine = match started {
             Ok(engine) => engine,
             Err(err) => {

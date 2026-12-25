@@ -1,8 +1,8 @@
 //! Puts pictures and sound on capture time and into the movie.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use tracing::{info, warn};
 
-use super::audio::{Aligned, Chunk, Heard, Listener, Source, ns_to_samples};
+use super::audio::{Aligned, Heard, Listener, Source, ns_to_samples};
 use super::ffi::Frame;
 use super::movie::Movie;
 use super::narration::Narration;
@@ -19,13 +19,15 @@ use super::{AudioRole, AudioTrack, Event, Recording};
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 
 const TICK: Duration = Duration::from_millis(50);
+/// Inputs handled before sound is written, however many wait.
+const MOST_INPUTS: usize = 64;
 /// A still picture is repeated this often, so that the file on disk keeps up
 /// with the recording and seeking stays quick.
 const REPEAT_EVERY_NS: u64 = 1_000_000_000;
 /// Repeats are stamped this far back, behind any picture still on its way.
 const REPEAT_BEHIND_NS: u64 = 100_000_000;
 /// How long a source may lag before silence takes its place.
-const AUDIO_LAG_NS: u64 = 2_000_000_000;
+const AUDIO_LAG_NS: u64 = 3_000_000_000;
 /// How long starting waits for audio, so that the first words are not lost.
 const AUDIO_START_TIMEOUT_NS: u64 = 1_500_000_000;
 /// How long stopping waits for the sound up to the stop.
@@ -44,8 +46,6 @@ pub(super) type SharedClock = Arc<Mutex<Option<CaptureClock>>>;
 struct Track {
     source: Source,
     aligned: Aligned,
-    /// Heard before the first picture.
-    early: Vec<Chunk>,
     begun: bool,
     lost: bool,
     /// When the newest chunk arrived.
@@ -62,7 +62,7 @@ pub(super) struct Engine {
     pub clock: SharedClock,
     pub control: Arc<Control>,
     pub listeners: Vec<Listener>,
-    pub screen: JoinHandle<()>,
+    screen: Option<JoinHandle<()>>,
     pub events: Sender<Event>,
     pub inputs: Receiver<Input>,
     tracks: Vec<Track>,
@@ -106,7 +106,7 @@ impl Engine {
             clock: parts.clock,
             control: parts.control,
             listeners: parts.listeners,
-            screen: parts.screen,
+            screen: Some(parts.screen),
             events: parts.events,
             inputs: parts.inputs,
             tracks: parts
@@ -115,7 +115,6 @@ impl Engine {
                 .map(|source| Track {
                     source,
                     aligned: Aligned::new(source.channels()),
-                    early: Vec::new(),
                     begun: false,
                     lost: false,
                     heard_ns: 0,
@@ -129,24 +128,22 @@ impl Engine {
 
     /// Runs until told to stop. `None` after a cancel.
     pub fn run(mut self) -> Result<Option<Recording>> {
-        let end = self.record();
-        if let Err(err) = &end {
-            self.fail(format!("{err:#}"));
-        }
-        self.control.stop();
-        // What was written so far stays; only `stop` or `cancel` decides.
-        let end = match end {
-            Ok(end) => end,
-            Err(err) => match self.wait_for_end() {
-                End::Cancel => End::Cancel,
-                End::Stop { .. } => {
-                    self.close();
-                    return Err(err.context(format!(
-                        "the recording could not be written; {} holds what was saved",
-                        self.movie_path.display()
-                    )));
+        let end = match self.record() {
+            Ok(end) => {
+                self.control.stop();
+                end
+            }
+            Err(err) => {
+                self.fail(format!("{err:#}"));
+                self.close();
+                // What was written stays until the caller decides.
+                match self.wait_for_end() {
+                    End::Cancel => End::Cancel,
+                    End::Stop { .. } => {
+                        return Err(err.context(saved_so_far(&self.movie_path)));
+                    }
                 }
-            },
+            }
         };
         match end {
             End::Cancel => {
@@ -162,7 +159,8 @@ impl Engine {
                     let why = why.unwrap_or_else(|| "the screen gave no picture".to_owned());
                     bail!("nothing was recorded: {why}");
                 }
-                self.finish(at_ns).map(Some)
+                let saved = saved_so_far(&self.movie_path);
+                self.finish(at_ns).context(saved).map(Some)
             }
         }
     }
@@ -184,9 +182,16 @@ impl Engine {
         }
     }
 
+    /// Ends every other thread. The capture thread has to be gone before the
+    /// movie is, since both use the GPU's pictures.
     fn close(&mut self) {
         self.control.stop();
         self.listeners.clear();
+        if let Some(screen) = self.screen.take()
+            && screen.join().is_err()
+        {
+            warn!("the screen capture thread panicked");
+        }
     }
 
     fn fail(&mut self, error: String) {
@@ -223,29 +228,48 @@ impl Engine {
                 capturing = true;
                 self.control.capture();
             }
-            match self.inputs.recv_timeout(TICK) {
-                Ok(Input::Stop { at_ns }) => {
-                    return Ok(End::Stop {
-                        at_ns: last_ns.unwrap_or(at_ns),
-                    });
+            let mut caught_up = false;
+            for turn in 0..MOST_INPUTS {
+                let input = if turn == 0 {
+                    self.inputs.recv_timeout(TICK)
+                } else {
+                    self.inputs.try_recv().map_err(|err| match err {
+                        TryRecvError::Empty => RecvTimeoutError::Timeout,
+                        TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                    })
+                };
+                match input {
+                    Ok(Input::Stop { at_ns }) => {
+                        return Ok(End::Stop {
+                            at_ns: last_ns.unwrap_or(at_ns),
+                        });
+                    }
+                    Ok(Input::Cancel) => return Ok(End::Cancel),
+                    Ok(Input::Picture(picture)) => self.show(picture)?,
+                    Ok(Input::ScreenEnded(result)) => {
+                        let error = match result {
+                            Ok(()) => "the screen capture stopped".to_owned(),
+                            Err(err) => format!("{err:#}"),
+                        };
+                        last_ns = Some(monotonic_ns());
+                        self.fail(error);
+                        // Nobody will hear the sound after the last picture.
+                        self.listeners.clear();
+                    }
+                    Ok(Input::Heard(source, heard)) => self.hear(source, heard),
+                    Err(RecvTimeoutError::Timeout) => {
+                        caught_up = true;
+                        break;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => bail!("the recorder was abandoned"),
                 }
-                Ok(Input::Cancel) => return Ok(End::Cancel),
-                Ok(Input::Picture(picture)) => self.show(picture)?,
-                Ok(Input::ScreenEnded(result)) => {
-                    let error = match result {
-                        Ok(()) => "the screen capture stopped".to_owned(),
-                        Err(err) => format!("{err:#}"),
-                    };
-                    last_ns = Some(monotonic_ns());
-                    self.fail(error);
-                    // Nobody will hear the sound after the last picture.
-                    self.listeners.clear();
-                }
-                Ok(Input::Heard(source, heard)) => self.hear(source, heard),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => bail!("the recorder was abandoned"),
             }
             if last_ns.is_none() {
+                // A repeat is stamped with the present, so one made while
+                // pictures wait would jump ahead of them.
+                if caught_up {
+                    self.repeat()?;
+                }
                 self.tick()?;
             }
         }
@@ -285,7 +309,6 @@ impl Engine {
     }
 
     fn hear(&mut self, source: Source, heard: Heard) {
-        let clock = self.clock();
         let Some(track) = self.tracks.iter_mut().find(|track| track.source == source) else {
             return;
         };
@@ -298,15 +321,7 @@ impl Engine {
                         .events
                         .send(Event::Warning(format!("The {} is back", source.name())));
                 }
-                match clock {
-                    None => track.early.push(chunk),
-                    Some(clock) => {
-                        for chunk in track.early.drain(..) {
-                            track.aligned.push(&chunk, &clock);
-                        }
-                        track.aligned.push(&chunk, &clock);
-                    }
-                }
+                track.aligned.push(chunk);
             }
             Heard::Lost(error) => {
                 if !std::mem::replace(&mut track.lost, true) {
@@ -319,20 +334,26 @@ impl Engine {
         }
     }
 
-    fn tick(&mut self) -> Result<()> {
-        let Some(clock) = self.clock() else {
-            return Ok(());
-        };
-        let now = monotonic_ns();
-        if let Some((frame, at)) = &mut self.shown {
-            let due = elapsed_ns(&clock, now.saturating_sub(REPEAT_BEHIND_NS));
+    /// Shows the last picture again if it has been up for long.
+    fn repeat(&mut self) -> Result<()> {
+        if let (Some(clock), Some((frame, at))) = (self.clock(), &mut self.shown) {
+            let due = elapsed_ns(&clock, monotonic_ns().saturating_sub(REPEAT_BEHIND_NS));
             if due >= *at + REPEAT_EVERY_NS {
                 self.movie.show(frame, due)?;
                 *at = due;
             }
         }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        let Some(clock) = self.clock() else {
+            return Ok(());
+        };
+        let now = monotonic_ns();
         let overdue = ns_to_samples(elapsed_ns(&clock, now.saturating_sub(AUDIO_LAG_NS)));
         for track in &mut self.tracks {
+            track.aligned.settle(now, &clock);
             track.aligned.pad_to(overdue);
         }
         let ready = self.tracks.iter().map(|track| track.aligned.end()).min();
@@ -393,6 +414,7 @@ impl Engine {
         // A picture can be stamped a refresh ahead of the stop.
         let end_ns = elapsed_ns(&clock, at_ns).max(shown + 1_000_000);
         for track in &mut self.tracks {
+            track.aligned.settle_all(&clock);
             track.aligned.pad_to(ns_to_samples(end_ns));
         }
         self.write_audio(ns_to_samples(end_ns))?;
@@ -403,9 +425,6 @@ impl Engine {
         self.movie.finish(end_ns)?;
         if let Some(narration) = self.narration {
             narration.finish()?;
-        }
-        if self.screen.join().is_err() {
-            warn!("the screen capture thread panicked");
         }
         let size_bytes = std::fs::metadata(&self.movie_path)
             .with_context(|| format!("read {}", self.movie_path.display()))?
@@ -462,6 +481,13 @@ impl Engine {
             }
         }
     }
+}
+
+fn saved_so_far(movie: &Path) -> String {
+    format!(
+        "the recording could not be finished; {} holds what was saved",
+        movie.display()
+    )
 }
 
 /// Capture time at `now`, standing still during a pause.

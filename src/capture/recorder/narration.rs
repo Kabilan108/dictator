@@ -1,11 +1,10 @@
 //! The microphone alone as 16 kHz mono WAV, the input of transcription.
 
-use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
+use super::disk::DiskFile;
 use super::movie::SAMPLE_RATE;
 
 const RATE: u32 = 16_000;
@@ -15,7 +14,7 @@ const HEADER: usize = 44;
 const TAPS: usize = 95;
 
 pub(super) struct Narration {
-    file: File,
+    file: DiskFile,
     filter: [f32; TAPS],
     /// The last `TAPS - 1` samples, then what came after them.
     window: Vec<f32>,
@@ -24,9 +23,10 @@ pub(super) struct Narration {
 
 impl Narration {
     pub fn create(path: &Path) -> Result<Self> {
-        let mut file =
+        let file =
             super::create_private(path).with_context(|| format!("create {}", path.display()))?;
-        file.write_all(&header(0))?;
+        let file = DiskFile::new(file)?;
+        file.write_at(0, &header(0))?;
         Ok(Self {
             file,
             filter: low_pass(),
@@ -53,17 +53,19 @@ impl Narration {
             at += KEEP_ONE_IN;
         }
         self.window.drain(..at);
-        self.file.write_all(&bytes).context("write the narration")?;
+        let at = HEADER as u64 + u64::from(self.written);
         self.written += bytes.len() as u32;
-        // A header that is always right makes the file readable after a crash.
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&header(self.written))?;
-        self.file.seek(SeekFrom::End(0))?;
-        Ok(())
+        self.file
+            .write_at(at, &bytes)
+            // A header that is always right makes the file readable after a
+            // crash.
+            .and_then(|()| self.file.write_at(0, &header(self.written)))
+            .context("write the narration")
     }
 
     pub fn finish(mut self) -> Result<()> {
-        self.push(&[0.0; TAPS / 2])
+        self.push(&[0.0; TAPS / 2])?;
+        self.file.finish().context("write the narration")
     }
 }
 

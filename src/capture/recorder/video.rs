@@ -6,12 +6,18 @@ use anyhow::{Result, anyhow, bail};
 use ffmpeg_sys_next as ff;
 use tracing::{info, warn};
 
+use super::cuda::Cuda;
 use super::ffi::{Codec, Frame, Options, Packet, Scaler, VIDEO_TIME_BASE, check};
 
 /// A keyframe at least this often keeps seeking quick, however rarely the
 /// screen changes.
 const KEYFRAME_EVERY: i64 = 2 * VIDEO_TIME_BASE.den as i64;
 const CONVERT_THREADS: usize = 4;
+const X264_THREADS: usize = 12;
+
+/// GPUs refuse small pictures, each below another size (NVENC 145x49). Under
+/// this, encoding on the CPU costs next to nothing.
+const SMALLEST_FOR_GPU: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoder {
@@ -23,6 +29,15 @@ pub enum Encoder {
 impl Encoder {
     /// The order they are tried in.
     pub const ALL: [Self; 3] = [Self::Nvenc, Self::Vaapi, Self::X264];
+
+    /// `wanted` in the order to try for a picture of this size.
+    pub(super) fn order(wanted: &[Self], (width, height): (u32, u32)) -> Vec<Self> {
+        let mut order = wanted.to_vec();
+        if width.min(height) < SMALLEST_FOR_GPU {
+            order.sort_by_key(|&encoder| encoder != Self::X264);
+        }
+        order
+    }
 
     /// FFmpeg's name for it.
     pub fn name(self) -> &'static str {
@@ -45,6 +60,8 @@ pub(super) struct VideoFormat {
 
 pub(super) struct VideoEncoder {
     pub kind: Encoder,
+    /// Takes pictures in the CUDA memory it was offered.
+    pub on_gpu: bool,
     pub codec: Codec,
     /// Between the captured pixels and what the encoder takes, if they differ.
     converter: Option<Converter>,
@@ -56,16 +73,34 @@ struct Converter {
     format: ff::AVPixelFormat,
     /// Uploads to the GPU after converting.
     upload: bool,
+    /// The last converted picture, reused once the encoder is done with it.
+    last: Option<Frame>,
 }
 
 impl VideoEncoder {
-    /// Opens the first of `order` that works.
-    pub fn open(format: VideoFormat, order: &[Encoder], global_header: bool) -> Result<Self> {
+    /// Opens the first of `order` that works, on `cuda` memory if it can.
+    pub fn open(
+        format: VideoFormat,
+        order: &[Encoder],
+        cuda: Option<&Cuda>,
+        global_header: bool,
+    ) -> Result<Self> {
         let mut failures = Vec::new();
-        for &kind in order {
-            match Self::open_one(kind, format, global_header) {
+        let attempts = order.iter().flat_map(|&kind| {
+            let on_gpu = cuda.filter(|_| kind == Encoder::Nvenc).map(Some);
+            on_gpu
+                .into_iter()
+                .chain([None])
+                .map(move |cuda| (kind, cuda))
+        });
+        for (kind, cuda) in attempts {
+            match Self::open_one(kind, format, cuda, global_header) {
                 Ok(encoder) => {
-                    info!(encoder = kind.name(), "video encoder opened");
+                    info!(
+                        encoder = kind.name(),
+                        on_gpu = encoder.on_gpu,
+                        "video encoder opened"
+                    );
                     return Ok(encoder);
                 }
                 Err(err) => {
@@ -77,7 +112,12 @@ impl VideoEncoder {
         Err(anyhow!("no video encoder works: {}", failures.join("; ")))
     }
 
-    fn open_one(kind: Encoder, format: VideoFormat, global_header: bool) -> Result<Self> {
+    fn open_one(
+        kind: Encoder,
+        format: VideoFormat,
+        cuda: Option<&Cuda>,
+        global_header: bool,
+    ) -> Result<Self> {
         let (mut codec, encoder) = Codec::encoder(kind.name())?;
         let (pixels, conversion) = match kind {
             // The GPU converts RGB itself, so no CPU time goes into it.
@@ -113,6 +153,9 @@ impl VideoEncoder {
                 (*context).flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
             }
         }
+        if let Some(cuda) = cuda {
+            cuda.attach(codec.as_ptr())?;
+        }
         let options = match kind {
             Encoder::Nvenc => Options::new(&[
                 ("preset", "p4"),
@@ -130,6 +173,10 @@ impl VideoEncoder {
                 Options::new(&[("rc_mode", "CQP"), ("qp", "22"), ("profile", "high")])?
             }
             Encoder::X264 => {
+                let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+                // SAFETY: the context is not open yet. Every thread holds back
+                // a picture, so more of them only add delay and memory.
+                unsafe { (*codec.as_ptr()).thread_count = cores.min(X264_THREADS) as i32 };
                 // Above 2560x1440 "superfast" cannot be relied on for 60 fps.
                 let fast = u64::from(format.width) * u64::from(format.height) <= 2560 * 1440;
                 Options::new(&[
@@ -146,11 +193,13 @@ impl VideoEncoder {
                     scaler: Scaler::new(CONVERT_THREADS)?,
                     format,
                     upload,
+                    last: None,
                 })
             })
             .transpose()?;
         Ok(Self {
             kind,
+            on_gpu: cuda.is_some(),
             codec,
             converter,
             last_key: None,
@@ -192,7 +241,10 @@ impl VideoEncoder {
 
 impl Converter {
     fn convert(&mut self, picture: &Frame, codec: &Codec) -> Result<Frame> {
-        let mut converted = Frame::video(picture.width(), picture.height(), self.format)?;
+        let mut converted = match self.last.take() {
+            Some(last) if last.is_unshared() => last,
+            _ => Frame::video(picture.width(), picture.height(), self.format)?,
+        };
         // SAFETY: both frames are valid; the scaler reads these fields.
         unsafe {
             let frame = converted.as_ptr();
@@ -203,6 +255,7 @@ impl Converter {
         }
         self.scaler.convert(picture, &mut converted)?;
         if !self.upload {
+            self.last = Some(converted.share()?);
             return Ok(converted);
         }
         let uploaded = Frame::new()?;
@@ -217,6 +270,7 @@ impl Converter {
                 "upload a frame",
             )?;
         }
+        self.last = Some(converted);
         Ok(uploaded)
     }
 }

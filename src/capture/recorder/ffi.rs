@@ -2,11 +2,14 @@
 //! rest of the module neither frees nor leaks by hand.
 
 use std::ffi::{CStr, CString, c_int};
+use std::fs::File;
 use std::path::Path;
 use std::ptr;
 
 use anyhow::{Context, Result, anyhow, bail};
 use ffmpeg_sys_next as ff;
+
+use super::disk::DiskFile;
 
 /// The movie's video clock: fine enough for any refresh rate, and the one
 /// players expect.
@@ -126,9 +129,10 @@ impl Frame {
         self.0
     }
 
-    pub fn unref(&mut self) {
+    /// Nobody else refers to these pixels.
+    pub fn is_unshared(&self) -> bool {
         // SAFETY: the frame is valid.
-        unsafe { ff::av_frame_unref(self.0) };
+        unsafe { ff::av_frame_is_writable(self.0) > 0 }
     }
 
     /// Another reference to the same pixels.
@@ -438,43 +442,108 @@ impl Drop for Graph {
 pub(super) struct Output {
     context: *mut ff::AVFormatContext,
     time_bases: Vec<ff::AVRational>,
+    /// What `context` writes to; boxed because FFmpeg holds its address.
+    sink: Box<Sink>,
 }
 
 // SAFETY: used from one thread at a time through `&mut self`.
 unsafe impl Send for Output {}
 
+/// A muxer's view of a [`DiskFile`]: it seeks back to fill in sizes.
+struct Sink {
+    file: Option<DiskFile>,
+    at: u64,
+    length: u64,
+}
+
+unsafe extern "C" fn sink_write(
+    opaque: *mut libc::c_void,
+    data: *const u8,
+    length: c_int,
+) -> c_int {
+    // SAFETY: `opaque` is the output's sink, used by one thread at a time, and
+    // `data` holds `length` bytes.
+    let (sink, bytes) = unsafe {
+        (
+            &mut *opaque.cast::<Sink>(),
+            std::slice::from_raw_parts(data, length as usize),
+        )
+    };
+    let Some(file) = &sink.file else {
+        return -libc::EBADF;
+    };
+    if let Err(err) = file.write_at(sink.at, bytes) {
+        return -err.raw_os_error().unwrap_or(libc::EIO);
+    }
+    sink.at += bytes.len() as u64;
+    sink.length = sink.length.max(sink.at);
+    length
+}
+
+unsafe extern "C" fn sink_seek(opaque: *mut libc::c_void, offset: i64, whence: c_int) -> i64 {
+    // SAFETY: as for `sink_write`.
+    let sink = unsafe { &mut *opaque.cast::<Sink>() };
+    let from = match whence & !(ff::AVSEEK_FORCE as c_int) {
+        libc::SEEK_SET => 0,
+        libc::SEEK_CUR => sink.at as i64,
+        libc::SEEK_END => sink.length as i64,
+        size if size == ff::AVSEEK_SIZE as c_int => return sink.length as i64,
+        _ => return i64::from(-libc::EINVAL),
+    };
+    match u64::try_from(from + offset) {
+        Ok(at) => {
+            sink.at = at;
+            at as i64
+        }
+        Err(_) => i64::from(-libc::EINVAL),
+    }
+}
+
 impl Output {
-    pub fn create(path: &Path, muxer: &str) -> Result<Self> {
-        let c_path = c_path(path)?;
+    pub fn create(file: File, muxer: &str) -> Result<Self> {
+        const BUFFER: usize = 1 << 16;
         let muxer = CString::new(muxer)?;
-        let mut context = ptr::null_mut();
-        // SAFETY: the strings are NUL-terminated and `context` is an out pointer.
-        check(
-            unsafe {
+        let mut output = Self {
+            context: ptr::null_mut(),
+            time_bases: Vec::new(),
+            sink: Box::new(Sink {
+                file: Some(DiskFile::new(file)?),
+                at: 0,
+                length: 0,
+            }),
+        };
+        // SAFETY: the name is NUL-terminated, `context` an out pointer, and the
+        // sink outlives the context, which `drop` frees.
+        unsafe {
+            check(
                 ff::avformat_alloc_output_context2(
-                    &mut context,
+                    &mut output.context,
                     ptr::null(),
                     muxer.as_ptr(),
-                    c_path.as_ptr(),
-                )
-            },
-            "prepare the movie",
-        )?;
-        let output = Self {
-            context,
-            time_bases: Vec::new(),
-        };
-        // SAFETY: the context is valid and has no I/O yet.
-        check(
-            unsafe {
-                ff::avio_open(
-                    &mut (*output.context).pb,
-                    c_path.as_ptr(),
-                    ff::AVIO_FLAG_WRITE as c_int,
-                )
-            },
-            &format!("create {}", path.display()),
-        )?;
+                    ptr::null(),
+                ),
+                "prepare the movie",
+            )?;
+            let buffer = ff::av_malloc(BUFFER);
+            if buffer.is_null() {
+                bail!("out of memory for the movie");
+            }
+            let io = ff::avio_alloc_context(
+                buffer.cast(),
+                BUFFER as c_int,
+                1,
+                ptr::from_mut(&mut *output.sink).cast(),
+                None,
+                Some(sink_write),
+                Some(sink_seek),
+            );
+            if io.is_null() {
+                ff::av_free(buffer);
+                bail!("out of memory for the movie");
+            }
+            (*output.context).pb = io;
+            (*output.context).flags |= ff::AVFMT_FLAG_CUSTOM_IO as c_int;
+        }
         Ok(output)
     }
 
@@ -531,23 +600,35 @@ impl Output {
         Ok(())
     }
 
+    /// Completes the file and waits until it is on its way to the disk.
     pub fn finish(&mut self) -> Result<()> {
-        // SAFETY: the header is written; closing the file flushes it.
-        unsafe {
+        // SAFETY: the header is written and the I/O context ours.
+        let (trailer, written) = unsafe {
             let trailer = ff::av_write_trailer(self.context);
-            let closed = ff::avio_closep(&mut (*self.context).pb);
-            check(trailer, "finish the movie")?;
-            check(closed, "close the movie")?;
-        }
+            ff::avio_flush((*self.context).pb);
+            (trailer, (*(*self.context).pb).error)
+        };
+        let saved = self.sink.file.take().map_or(Ok(()), DiskFile::finish);
+        saved.context("save the movie")?;
+        check(trailer, "finish the movie")?;
+        check(written, "save the movie")?;
         Ok(())
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
-        // SAFETY: the context is ours; `avio_closep` accepts a null `pb`.
+        if self.context.is_null() {
+            return;
+        }
+        // SAFETY: the context and its I/O, if it got one, are ours. The buffer
+        // may have been replaced, so it is freed through the I/O context.
         unsafe {
-            ff::avio_closep(&mut (*self.context).pb);
+            let io = &mut (*self.context).pb;
+            if !io.is_null() {
+                ff::av_freep(ptr::from_mut(&mut (**io).buffer).cast());
+                ff::avio_context_free(io);
+            }
             ff::avformat_free_context(self.context);
         }
     }

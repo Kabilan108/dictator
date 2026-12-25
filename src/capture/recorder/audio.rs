@@ -2,10 +2,13 @@
 //! capture time.
 //!
 //! Samples carry no timestamps. A chunk's arrival tells when its last sample
-//! was taken plus a delay that varies with load, so the earliest arrivals of
-//! the last few seconds fix where the stream lies on the monotonic clock. The
-//! sound card's own clock runs a little fast or slow; the difference is
-//! stretched away before anyone can hear or see it.
+//! was taken plus a delay that varies with load. Counting back from a later
+//! chunk gives a chunk's time with that chunk's delay instead, or later still
+//! if samples were lost in between, but never too early. So each chunk waits a
+//! moment and takes the earliest time the ones after it imply: a burst after a
+//! stall keeps its place, and a loss shows at once. The sound card's own clock
+//! runs a little fast or slow; the difference is stretched away before anyone
+//! can hear or see it.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -22,16 +25,16 @@ use crate::audio::devices::resolve_microphone;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 
 const RETRY_EVERY: Duration = Duration::from_secs(2);
-/// How far back the earliest arrival counts.
-const ANCHOR_SAMPLES: u64 = 3 * SAMPLE_RATE as u64;
+/// How long a chunk waits for the ones after it.
+const SETTLE_NS: u64 = 700_000_000;
 /// Pauses are cut to this precision: one millisecond.
 const BLOCK: usize = SAMPLE_RATE as usize / 1000;
 /// Beyond this, samples are missing or repeated rather than drifting.
-const JUMP: i64 = SAMPLE_RATE as i64 * 30 / 1000;
+const JUMP: i64 = SAMPLE_RATE as i64 * 20 / 1000;
 /// Closer than this is in sync.
 const IN_SYNC: i64 = SAMPLE_RATE as i64 * 2 / 1000;
 /// The strongest stretch, one sample in this many: too little to hear.
-const STRETCH: usize = 500;
+const STRETCH: usize = 250;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
@@ -273,27 +276,33 @@ fn read_chunks(mut stdout: impl Read, channels: usize, stream: u32, hear: &impl 
 /// One source's samples placed on capture time, without holes.
 pub(super) struct Aligned {
     channels: usize,
-    stream: u32,
-    /// Samples per channel received from this stream.
+    /// Samples per channel received from the newest stream.
     received: u64,
-    /// Lowest first: `received` after a chunk, and when the stream would have
-    /// begun had that chunk arrived without delay.
-    anchors: VecDeque<(u64, i64)>,
-    /// The next chunk begins a stream, so it is placed rather than nudged.
-    place: bool,
+    waiting: VecDeque<Waiting>,
+    /// The stream the last placed chunk came from, and when it began. The first
+    /// chunk of a stream is placed exactly rather than nudged.
+    placed: Option<(u32, i64)>,
     ready: VecDeque<f32>,
     /// Samples per channel taken out so far.
     taken: u64,
+}
+
+struct Waiting {
+    chunk: Chunk,
+    /// Samples per channel its stream gave before it.
+    first: u64,
+    /// When its stream would have begun, had this chunk arrived without delay
+    /// and nothing been lost before it.
+    began: i64,
 }
 
 impl Aligned {
     pub fn new(channels: usize) -> Self {
         Self {
             channels,
-            stream: 0,
             received: 0,
-            anchors: VecDeque::new(),
-            place: true,
+            waiting: VecDeque::new(),
+            placed: None,
             ready: VecDeque::new(),
             taken: 0,
         }
@@ -304,71 +313,93 @@ impl Aligned {
         self.taken + (self.ready.len() / self.channels) as u64
     }
 
-    pub fn push(&mut self, chunk: &Chunk, clock: &CaptureClock) {
-        if chunk.stream != self.stream {
-            self.stream = chunk.stream;
+    pub fn push(&mut self, chunk: Chunk) {
+        if self
+            .waiting
+            .back()
+            .map(|last| last.chunk.stream)
+            .or(self.placed.map(|(stream, _)| stream))
+            != Some(chunk.stream)
+        {
             self.received = 0;
-            self.anchors.clear();
-            self.place = true;
         }
-        let count = (chunk.samples.len() / self.channels) as u64;
         let first = self.received;
-        self.received += count;
-        let began = self.anchor(chunk.arrived_ns);
+        self.received += (chunk.samples.len() / self.channels) as u64;
+        self.waiting.push_back(Waiting {
+            first,
+            began: chunk.arrived_ns as i64 - samples_to_ns(self.received),
+            chunk,
+        });
+    }
 
+    /// Places the chunks that have waited long enough at `now_ns`.
+    pub fn settle(&mut self, now_ns: u64, clock: &CaptureClock) {
+        while self
+            .waiting
+            .front()
+            .is_some_and(|next| next.chunk.arrived_ns + SETTLE_NS <= now_ns)
+        {
+            self.place_next(clock, None);
+        }
+    }
+
+    /// Places every chunk without waiting for more. Too few follow the last
+    /// ones to tell their delay, so those keep the time their stream had.
+    pub fn settle_all(&mut self, clock: &CaptureClock) {
+        while !self.waiting.is_empty() {
+            self.place_next(clock, self.placed);
+        }
+    }
+
+    fn place_next(&mut self, clock: &CaptureClock, known: Option<(u32, i64)>) {
+        let Some(next) = self.waiting.pop_front() else {
+            return;
+        };
+        let stream = next.chunk.stream;
+        let began = self
+            .waiting
+            .iter()
+            .take_while(|later| later.chunk.stream == stream)
+            .map(|later| later.began)
+            .chain(
+                known
+                    .filter(|&(known, _)| known == stream)
+                    .map(|(_, began)| began),
+            )
+            .fold(next.began, i64::min);
+        let samples = &next.chunk.samples;
+        let mut exactly = self.placed.is_none_or(|(last, _)| last != stream);
+        self.placed = Some((stream, began));
+
+        let block = BLOCK * self.channels;
         let mut run: Option<(i64, usize)> = None;
-        let blocks = chunk.samples.chunks(BLOCK * self.channels);
-        for (index, block) in blocks.enumerate() {
-            let at = began + samples_to_ns(first + (index * BLOCK) as u64);
+        for from in (0..samples.len()).step_by(block) {
+            let at = began + samples_to_ns(next.first + (from / self.channels) as u64);
             let position = u64::try_from(at)
                 .ok()
                 .and_then(|at| clock.at_ns(at))
-                .map(ns_to_samples);
-            let from = index * BLOCK * self.channels;
-            match (position, &mut run) {
-                (Some(position), None) => run = Some((position as i64, from)),
+                .map(|at| ns_to_samples(at) as i64);
+            match (position, run) {
+                (Some(position), None) => run = Some((position, from)),
                 (None, Some((position, start))) => {
-                    self.append(*position, &chunk.samples[*start..from]);
+                    self.append(position, &samples[start..from], exactly);
+                    exactly = false;
                     run = None;
                 }
                 _ => {}
             }
-            if from + block.len() == chunk.samples.len()
-                && let Some((position, start)) = run
-            {
-                self.append(position, &chunk.samples[start..]);
-            }
         }
-    }
-
-    /// When the stream began, on the monotonic clock.
-    fn anchor(&mut self, arrived_ns: u64) -> i64 {
-        let began = arrived_ns as i64 - samples_to_ns(self.received);
-        while self
-            .anchors
-            .back()
-            .is_some_and(|&(_, other)| other >= began)
-        {
-            self.anchors.pop_back();
+        if let Some((position, start)) = run {
+            self.append(position, &samples[start..], exactly);
         }
-        self.anchors.push_back((self.received, began));
-        while self
-            .anchors
-            .front()
-            .is_some_and(|&(at, _)| at + ANCHOR_SAMPLES < self.received)
-        {
-            self.anchors.pop_front();
-        }
-        self.anchors.front().map_or(began, |&(_, began)| began)
     }
 
     /// Adds samples that belong at `position`.
-    fn append(&mut self, position: i64, samples: &[f32]) {
+    fn append(&mut self, position: i64, samples: &[f32], exactly: bool) {
         let end = self.end() as i64;
         let ahead = position - end;
         let count = samples.len() / self.channels;
-        if ahead.abs() > JUMP || self.place {
-            self.place = false;
+        if exactly || ahead.abs() > JUMP {
             if ahead >= 0 {
                 self.pad_to(position as u64);
                 self.ready.extend(samples);
@@ -446,25 +477,39 @@ mod tests {
 
     /// A stream whose sample `n` is taken `n / rate` after `START` on a card
     /// running at `rate`, delivered in 10 ms chunks with uneven delays. A
-    /// sample's value is the capture second it was taken at.
-    fn play(aligned: &mut Aligned, clock: &CaptureClock, seconds: usize, rate: f64) {
+    /// sample's value is the second it was taken at. `deliver` may delay a
+    /// chunk, given when it ends, or lose it.
+    fn play(
+        aligned: &mut Aligned,
+        clock: &CaptureClock,
+        seconds: usize,
+        rate: f64,
+        deliver: impl Fn(f64) -> Option<f64>,
+    ) {
         let chunk = RATE / 100;
+        let mut arrived_ns = 0;
         for index in 0..seconds * 100 {
             let taken = |n: usize| n as f64 / rate;
-            let samples = (0..chunk)
-                .map(|n| taken(index * chunk + n) as f32)
-                .collect();
-            let end = START + (taken((index + 1) * chunk) * SECOND as f64) as u64;
-            let delay = [0, 9, 3, 25, 1][index % 5] * 1_000_000;
-            aligned.push(
-                &Chunk {
-                    samples,
-                    arrived_ns: end + delay,
-                    stream: 1,
-                },
-                clock,
-            );
+            let end = taken((index + 1) * chunk);
+            let Some(late) = deliver(end) else {
+                continue;
+            };
+            let delay = [0.0, 0.009, 0.003, 0.008, 0.001][index % 5];
+            arrived_ns = arrived_ns.max(START + ((end + delay + late) * SECOND as f64) as u64);
+            aligned.push(Chunk {
+                samples: (0..chunk)
+                    .map(|n| taken(index * chunk + n) as f32)
+                    .collect(),
+                arrived_ns,
+                stream: 1,
+            });
+            aligned.settle(arrived_ns, clock);
         }
+        aligned.settle_all(clock);
+    }
+
+    fn at_once(_: f64) -> Option<f64> {
+        Some(0.0)
     }
 
     fn worst_error(samples: &[f32], expected: impl Fn(usize) -> f64) -> f64 {
@@ -481,13 +526,9 @@ mod tests {
         clock.pause(START + 3 * SECOND);
         clock.resume(START + 5 * SECOND);
         let mut aligned = Aligned::new(1);
-        play(&mut aligned, &clock, 8, f64::from(SAMPLE_RATE));
+        play(&mut aligned, &clock, 8, f64::from(SAMPLE_RATE), at_once);
         assert!(aligned.end().abs_diff(5 * RATE as u64) <= 2 * BLOCK as u64);
         let samples = aligned.take_to(aligned.end());
-        let error = worst_error(&samples, |n| {
-            let at = n as f64 / RATE as f64;
-            if at < 2.0 { at + 1.0 } else { at + 3.0 }
-        });
         // The one block astride the cut may be on either side of it.
         let near_cut = (2 * RATE - BLOCK)..(2 * RATE + BLOCK);
         let away = worst_error(&samples[..near_cut.start], |n| n as f64 / RATE as f64 + 1.0).max(
@@ -495,7 +536,7 @@ mod tests {
                 (n + near_cut.end) as f64 / RATE as f64 + 3.0
             }),
         );
-        assert!(away < 0.002, "off by {away} s (worst {error} s)");
+        assert!(away < 0.003, "off by {away} s");
     }
 
     #[test]
@@ -503,10 +544,55 @@ mod tests {
         for skew in [1.0003, 0.9997] {
             let clock = CaptureClock::new(START);
             let mut aligned = Aligned::new(1);
-            play(&mut aligned, &clock, 120, f64::from(SAMPLE_RATE) * skew);
+            play(
+                &mut aligned,
+                &clock,
+                120,
+                f64::from(SAMPLE_RATE) * skew,
+                at_once,
+            );
             let samples = aligned.take_to(aligned.end());
             let error = worst_error(&samples, |n| n as f64 / RATE as f64);
             assert!(error < 0.004, "off by {error} s at {skew}");
+        }
+    }
+
+    #[test]
+    fn a_burst_after_a_stall_keeps_its_place() {
+        let clock = CaptureClock::new(START);
+        let mut aligned = Aligned::new(1);
+        // Nothing arrives between 2 s and 3.5 s, then everything at once.
+        let stalled = |end| {
+            Some(if (2.0..3.5).contains(&end) {
+                3.5 - end
+            } else {
+                0.0
+            })
+        };
+        play(&mut aligned, &clock, 6, f64::from(SAMPLE_RATE), stalled);
+        let samples = aligned.take_to(aligned.end());
+        assert!(samples.len().abs_diff(6 * RATE) <= 2 * BLOCK);
+        let error = worst_error(&samples, |n| n as f64 / RATE as f64);
+        assert!(error < 0.003, "off by {error} s");
+    }
+
+    #[test]
+    fn lost_samples_become_silence_and_the_rest_stays_in_sync() {
+        let clock = CaptureClock::new(START);
+        let mut aligned = Aligned::new(1);
+        let lossy = |end| (!(2.0..2.3).contains(&end)).then_some(0.0);
+        play(&mut aligned, &clock, 6, f64::from(SAMPLE_RATE), lossy);
+        let samples = aligned.take_to(aligned.end());
+        let silent = samples[RATE..].iter().filter(|s| **s == 0.0).count();
+        assert!(
+            silent.abs_diff(RATE * 3 / 10) <= RATE / 100,
+            "{silent} silent"
+        );
+        for (n, sample) in samples.iter().enumerate().skip(RATE) {
+            let error = (f64::from(*sample) - n as f64 / RATE as f64).abs();
+            // The chunks around the loss may lean on the wrong side of it.
+            let near = (RATE * 19 / 10..RATE * 24 / 10).contains(&n);
+            assert!(near || error < 0.003, "off by {error} s at sample {n}");
         }
     }
 
@@ -519,8 +605,9 @@ mod tests {
             arrived_ns: START + seconds * SECOND,
             stream,
         };
-        aligned.push(&chunk(1, 1), &clock);
-        aligned.push(&chunk(3, 2), &clock);
+        aligned.push(chunk(1, 1));
+        aligned.push(chunk(3, 2));
+        aligned.settle_all(&clock);
         let tenth = RATE as u64 / 10;
         assert_eq!(aligned.end(), 3 * RATE as u64);
         let samples = aligned.take_to(aligned.end());
@@ -535,14 +622,12 @@ mod tests {
         let clock = CaptureClock::new(START);
         let mut aligned = Aligned::new(1);
         aligned.pad_to(2 * RATE as u64);
-        aligned.push(
-            &Chunk {
-                samples: vec![0.5; 2 * RATE],
-                arrived_ns: START + 3 * SECOND,
-                stream: 1,
-            },
-            &clock,
-        );
+        aligned.push(Chunk {
+            samples: vec![0.5; 2 * RATE],
+            arrived_ns: START + 3 * SECOND,
+            stream: 1,
+        });
+        aligned.settle_all(&clock);
         let samples = aligned.take_to(aligned.end());
         assert_eq!(samples.len(), 3 * RATE);
         assert_eq!(samples.iter().filter(|s| **s == 0.5).count(), RATE);

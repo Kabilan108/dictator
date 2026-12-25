@@ -1,13 +1,16 @@
 //! The movie file: one H.264 picture track and any number of AAC tracks.
 
-use std::path::Path;
+use std::fs::File;
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use ffmpeg_sys_next as ff;
 
+use super::cuda::Cuda;
 use super::ffi::{
     Codec, Frame, NS_TIME_BASE, Options, Output, Packet, VIDEO_TIME_BASE, check, quiet_log, rescale,
 };
+use super::gpu::GpuPicture;
 use super::video::{Encoder, VideoEncoder, VideoFormat};
 
 pub(super) const SAMPLE_RATE: u32 = 48_000;
@@ -30,19 +33,23 @@ pub(super) struct Movie {
     last_pts: Option<i64>,
     audio: Vec<AudioTrack>,
     pub pictures: u64,
+    /// The encoder remembers every GPU picture it was given until it closes, so
+    /// these go last.
+    kept: Vec<Arc<GpuPicture>>,
 }
 
 impl Movie {
     pub fn create(
-        path: &Path,
+        file: File,
         format: VideoFormat,
         encoders: &[Encoder],
+        cuda: Option<&Cuda>,
         audio: &[AudioFormat<'_>],
     ) -> Result<Self> {
         quiet_log();
-        let mut output = Output::create(path, "mp4")?;
+        let mut output = Output::create(file, "mp4")?;
         let global_header = output.wants_global_header();
-        let video = VideoEncoder::open(format, encoders, global_header)?;
+        let video = VideoEncoder::open(format, encoders, cuda, global_header)?;
         let video_stream = output.add_stream(&video.codec, None)?;
         let audio = audio
             .iter()
@@ -63,11 +70,22 @@ impl Movie {
             last_pts: None,
             audio,
             pictures: 0,
+            kept: Vec::new(),
         })
     }
 
     pub fn encoder(&self) -> Encoder {
         self.video.kind
+    }
+
+    /// Keeps `pictures` for as long as the encoder is open.
+    pub fn keep(&mut self, pictures: Vec<Arc<GpuPicture>>) {
+        self.kept = pictures;
+    }
+
+    /// Pictures have to be in the CUDA memory `create` was given.
+    pub fn is_on_gpu(&self) -> bool {
+        self.video.on_gpu
     }
 
     /// Shows `picture` from `at_ns` of capture time until the next one.
