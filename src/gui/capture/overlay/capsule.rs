@@ -100,6 +100,11 @@ line_icon!(
     "<path d=\"M12 21a9 9 0 1 0 0-18a9 9 0 1 0 0 18z\"/><path d=\"M10 9.4 12.4 8v8\"/>"
 );
 line_icon!(
+    POINTER,
+    "capture-pointer",
+    "<path d=\"M5 4l5.6 15.4 2.5-6.3 6.3-2.5z\"/>"
+);
+line_icon!(
     KEYBOARD,
     "capture-keyboard",
     "<path d=\"M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z\"/><path d=\"M6.5 10h.01M10.2 10h.01M13.8 10h.01M17.5 10h.01M8 14h8\"/>"
@@ -436,7 +441,7 @@ impl Capsule {
     fn content(&self, p: Paint, layer: &Layer, reading: &Reading, now: f64, live: bool) -> El {
         match &layer.face {
             Face::Tiny => tiny(p, reading),
-            Face::Recording => recording(p, reading, self.tools.x, live),
+            Face::Recording => recording(p, reading, self.tools.x, live, self.dock.recorded()),
             Face::Processing => row()
                 .key("processing")
                 .px(PAD)
@@ -550,31 +555,47 @@ fn button(
     button
 }
 
-fn recording(p: Paint, reading: &Reading, tools: f32, live: bool) -> El {
+/// The full capsule. Tucked in its corner it runs the other way round, so the
+/// light stays where the dot was and the stop button is never what opens under
+/// the pointer.
+fn recording(p: Paint, reading: &Reading, tools: f32, live: bool, tucked: bool) -> El {
     let act = |press: fn(&mut Stage)| live.then_some(press);
+    let ordered = |mut parts: Vec<El>| {
+        if tucked {
+            parts.reverse();
+        }
+        parts
+    };
     let time_ink = if reading.paused {
         p.muted()
     } else {
         p.strong()
     };
+    let time = text(clock(reading.elapsed_ms))
+        .font(time_style(p))
+        .color(time_ink);
+    let time = row()
+        .key("time")
+        .gap(8.0)
+        .center_y()
+        .children(ordered(vec![light(p, reading), time]));
     let typing = reading.typing.then(|| {
         row()
             .key("typing")
-            .ml(GAP)
             .gap(6.0)
             .center_y()
             .child(icon(&KEYBOARD, GLYPH).color(p.warning()))
             .child(text(TYPING).font(label_style(p)).color(p.warning()))
     });
-    let pen_ink = readable(p, reading.color);
     let pen = reading.can_draw.then(|| {
         button(
             p,
             "pen",
-            &PEN,
+            // The open tools have a pen of their own.
+            if reading.drawing { &POINTER } else { &PEN },
             if reading.pen { "Stop drawing" } else { "Draw" },
-            if reading.pen { pen_ink } else { p.text() },
-            reading.pen.then(|| pen_ink.alpha(0.2)),
+            p.text(),
+            None,
             act(Stage::pen_pressed).filter(|_| !reading.paused),
         )
         .opacity(if reading.paused { 0.4 } else { 1.0 })
@@ -584,49 +605,52 @@ fn recording(p: Paint, reading: &Reading, tools: f32, live: bool) -> El {
     } else {
         (&PAUSE, "Pause")
     };
-    let open = tools > 0.01;
+    let pause = button(
+        p,
+        "pause",
+        glyph,
+        label,
+        p.text(),
+        None,
+        act(Stage::pause_pressed),
+    );
+    let stop = button(
+        p,
+        "stop",
+        &STOP,
+        "Stop recording",
+        p.danger(),
+        None,
+        act(Stage::stop_pressed),
+    );
+    let buttons = row()
+        .key("buttons")
+        .gap(BUTTON_GAP)
+        .children(ordered(pen.into_iter().chain([pause, stop]).collect()));
+    // The tools bring their own gap, which opens with them.
+    let tools = (tools > 0.01).then(|| tool_row(p, reading, tools, live, tucked));
+    let gap = || el().w(GAP);
+    let mut parts = vec![time];
+    if let Some(typing) = typing {
+        parts.extend([gap(), typing]);
+    }
+    parts.extend(tools);
+    parts.extend([gap(), buttons]);
+    let (start, end) = if tucked {
+        (PAD_END, PAD)
+    } else {
+        (PAD, PAD_END)
+    };
     row()
         .key("recording")
         .center_y()
-        .pl(PAD)
-        .pr(PAD_END)
-        .child(light(p, reading).mr(8.0))
-        .child(
-            text(clock(reading.elapsed_ms))
-                .font(time_style(p))
-                .color(time_ink),
-        )
-        .children(typing)
-        .children(open.then(|| tool_row(p, reading, tools, live)))
-        .child(
-            row()
-                .key("buttons")
-                .ml(GAP)
-                .gap(BUTTON_GAP)
-                .children(pen)
-                .child(button(
-                    p,
-                    "pause",
-                    glyph,
-                    label,
-                    p.text(),
-                    None,
-                    act(Stage::pause_pressed),
-                ))
-                .child(button(
-                    p,
-                    "stop",
-                    &STOP,
-                    "Stop recording",
-                    p.danger(),
-                    None,
-                    act(Stage::stop_pressed),
-                )),
-        )
+        .pl(start)
+        .pr(end)
+        .children(ordered(parts))
 }
 
 /// The tools and colours, `open` of the way out from behind the time.
-fn tool_row(p: Paint, reading: &Reading, open: f32, live: bool) -> El {
+fn tool_row(p: Paint, reading: &Reading, open: f32, live: bool, tucked: bool) -> El {
     let ink = readable(p, reading.color);
     let tools = TOOLS.iter().map(|&(tool, label, glyph)| {
         let on = tool == reading.tool;
@@ -659,6 +683,22 @@ fn tool_row(p: Paint, reading: &Reading, open: f32, live: bool) -> El {
         swatch(p, color, label, on, live.then_some(press))
     });
     let shown = open.clamp(0.0, 1.0);
+    let rule = row().center_y().child(el().w(GAP)).child(
+        el().size(1.0, RULE_H)
+            .mr(GAP)
+            .fill(p.k.c.border_base)
+            .a11y_hidden(),
+    );
+    let choices = row()
+        .center_y()
+        .children(tools)
+        .child(el().w(GAP))
+        .children(swatches);
+    let parts = if tucked {
+        [choices, rule]
+    } else {
+        [rule, choices]
+    };
     el().key("tools")
         .size(TOOLS_W * open, HEIGHT)
         .clip_corners([0.0; 4])
@@ -668,16 +708,7 @@ fn tool_row(p: Paint, reading: &Reading, open: f32, live: bool) -> El {
                 .size(TOOLS_W, HEIGHT)
                 .center_y()
                 .opacity(shown * shown)
-                .child(
-                    el().size(1.0, RULE_H)
-                        .ml(GAP)
-                        .mr(GAP)
-                        .fill(p.k.c.border_base)
-                        .a11y_hidden(),
-                )
-                .children(tools)
-                .child(el().w(GAP))
-                .children(swatches),
+                .children(parts),
         )
 }
 

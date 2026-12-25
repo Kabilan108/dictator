@@ -108,7 +108,8 @@ pub enum Output {
     /// Undo or clear took these strokes back.
     Removed(Vec<u64>),
     /// `active`: the overlay has the pointer and the keyboard, so clicks and
-    /// keys until this is false again are not the app's. `pen`: the pen is on,
+    /// keys until this is false again are not the app's. It is sent before the
+    /// overlay takes either, and after the last stroke. `pen`: the pen is on,
     /// as `State::drawing` reports it.
     Drawing {
         active: bool,
@@ -166,6 +167,14 @@ impl CaptureOverlay {
             tx.request_poll();
         });
         strokes.recv_timeout(FINISH_WAIT).ok()
+    }
+}
+
+impl CaptureOverlay {
+    /// How many frames the overlay has shown, for the harness to see that it
+    /// rests.
+    fn presents(&self) -> u64 {
+        self.handle.surface_stats().totals.presents
     }
 }
 

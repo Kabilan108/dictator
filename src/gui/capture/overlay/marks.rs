@@ -33,7 +33,7 @@ const ARROW_SHOULDER: f32 = 0.05;
 /// An arrow shorter than this many heads is drawn smaller as a whole.
 const ARROW_SHORTEST: f32 = 1.8;
 
-const PIN: f32 = 28.0;
+pub(super) const PIN: f32 = 28.0;
 const PIN_RING: f32 = 1.75;
 /// A pin that has not been dropped yet.
 pub(super) const PIN_WAITING: f32 = 0.62;

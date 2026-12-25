@@ -566,6 +566,19 @@ impl Stage {
         }
     }
 
+    /// Where the next pin waits to be dropped with the pen on. It keeps clear of
+    /// the pins on screen, so it never blurs the number just dropped.
+    fn waiting_pin(&self, reading: &Reading) -> Option<[f32; 2]> {
+        let at = self.pen_at?;
+        let wanted = reading.pen && reading.tool == Tool::Pin && self.board.live().is_none();
+        let clear = self
+            .board
+            .visible(self.now)
+            .filter(|(drawn, _)| drawn.tool == Tool::Pin)
+            .all(|(pin, _)| (pin.to[0] - at[0]).hypot(pin.to[1] - at[1]) > marks::PIN);
+        (wanted && clear).then_some(at)
+    }
+
     /// Global coordinates of a local point, for scenes.
     pub(super) fn to_global(&self, at: [f32; 2]) -> (f64, f64) {
         self.session
@@ -656,16 +669,12 @@ fn recorded(stage: &Stage, session: &Session, p: Paint, reading: &Reading) -> El
         .board
         .visible(now)
         .filter_map(|(drawn, opacity)| marks::view(p, drawn, opacity, now, scale));
-    // The next pin waits at the pointer until it is dropped.
-    let waiting = (reading.pen && reading.tool == Tool::Pin && stage.board.live().is_none())
-        .then_some(stage.pen_at)
-        .flatten()
-        .map(|at| {
-            marks::pin(p, at, stage.board.next_pin(), reading.color, None)
-                .key("waiting")
-                .opacity(marks::PIN_WAITING)
-                .a11y_hidden()
-        });
+    let waiting = stage.waiting_pin(reading).map(|at| {
+        marks::pin(p, at, stage.board.next_pin(), reading.color, None)
+            .key("waiting")
+            .opacity(marks::PIN_WAITING)
+            .a11y_hidden()
+    });
     let lift = lift(session);
     surface
         .children(strokes)
@@ -745,9 +754,9 @@ fn backdrop_view(backdrop: Backdrop, area: &Area) -> El {
         a: 1.0,
     };
     let (desk, page, line) = match backdrop {
-        Backdrop::Dark => (0.03, 0.09, 0.2),
+        Backdrop::Dark => (0.004, 0.012, 0.035),
         Backdrop::Light => (0.8, 0.98, 0.86),
-        Backdrop::Busy => (0.4, 0.5, 0.7),
+        Backdrop::Busy => (0.15, 0.25, 0.7),
     };
     let mut shape = Shape::new();
     let rows = (area.size[1] / 28.0) as usize;
@@ -776,4 +785,508 @@ pub(super) fn on_key(stage: &mut Stage, event: &KeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
     let base = tx.key_base();
     stage.key(event, base, now_ns())
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Mods, Runtime};
+
+    use super::super::drawing::DRAW_HOLD_NS;
+    use super::super::keys::KeyLabel;
+    use super::*;
+    use crate::capture::model::{Rect, Target};
+    use crate::capture::protocol::CaptureResult;
+
+    const MS: u64 = 1_000_000;
+    const START: u64 = 50_000 * MS;
+    const REGION: [f64; 4] = [200.0, 100.0, 800.0, 400.0];
+    const WHOLE: [f64; 4] = [0.0, 0.0, 1280.0, 720.0];
+
+    /// A recording of `frame` on a monitor away from the origin at 150 %.
+    fn recording([x, y, width, height]: [f64; 4]) -> Stage {
+        let mut stage = Stage::new(Some(true));
+        stage.open(&Setup {
+            target: Target {
+                frame: Rect {
+                    x: 2560.0 + x,
+                    y: 180.0 + y,
+                    width,
+                    height,
+                },
+                scale: 1.5,
+                ..Target::default()
+            },
+            output: Rect {
+                x: 2560.0,
+                y: 180.0,
+                width: 1280.0,
+                height: 720.0,
+            },
+            clock: CaptureClock::new(START),
+            keys: KeyDisplay::Shortcuts,
+            can_draw: true,
+        });
+        rest(&mut stage, 0, 1_000);
+        stage
+    }
+
+    /// Steps from `from` to `to`, milliseconds into the recording.
+    fn rest(stage: &mut Stage, from: u64, to: u64) -> Step {
+        let mut step = stage.step(START + from * MS);
+        for ms in (from..=to).step_by(8) {
+            step = stage.step(START + ms * MS);
+        }
+        step
+    }
+
+    fn key(stage: &mut Stage, pressed: bool, ms: u64) {
+        let at_ns = START + ms * MS;
+        stage.input(Input::DrawKey { pressed, at_ns }, at_ns);
+    }
+
+    fn state(stage: &mut Stage, phase: Phase, ms: u64) {
+        let state = State {
+            phase,
+            ..State::default()
+        };
+        stage.input(Input::State(Box::new(state)), START + ms * MS);
+    }
+
+    fn button(stage: &mut Stage, pressed: bool, at: (f64, f64), ms: u64) -> bool {
+        let input = Input::Button {
+            button: Button::Left,
+            pressed,
+            at,
+        };
+        stage.input(input, START + ms * MS)
+    }
+
+    fn strokes(stage: &mut Stage) -> Vec<Stroke> {
+        let out = std::mem::take(&mut stage.out);
+        out.into_iter()
+            .filter_map(|output| match output {
+                Output::Stroke { stroke, .. } => Some(stroke),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Moves the overlay's pointer from `a` to `b` over `ms`..`ms + 200`.
+    fn glide(stage: &mut Stage, a: [f32; 2], b: [f32; 2], ms: u64) {
+        for k in 0..=25 {
+            let u = k as f32 / 25.0;
+            let at = [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+            stage.pointer(at, START + (ms + k * 8) * MS);
+        }
+    }
+
+    fn typed(text: &str, ctrl: bool) -> KeyEvent {
+        KeyEvent {
+            key: Key::Text(text.to_owned()),
+            mods: Mods {
+                ctrl,
+                cmd: ctrl,
+                ..Mods::NONE
+            },
+        }
+    }
+
+    /// Where the overlay takes the pointer, as Rune tells the compositor.
+    fn regions(stage: Stage) -> Vec<[f32; 4]> {
+        let env = Env::new(true, 1.5);
+        let mut runtime = Runtime::new(stage, view, (1280.0, 720.0), env);
+        runtime.frame(0.0);
+        runtime.hit_regions().to_vec()
+    }
+
+    fn takes(regions: &[[f32; 4]], [x, y]: [f32; 2]) -> bool {
+        regions
+            .iter()
+            .any(|&[l, t, w, h]| x >= l && x < l + w && y >= t && y < t + h)
+    }
+
+    const MIDDLE: [f32; 2] = [600.0, 300.0];
+    const OUTSIDE: [f32; 2] = [100.0, 300.0];
+
+    fn capsule_middle(stage: &Stage) -> [f32; 2] {
+        let [x, y, w, h] = stage.capsule_rect().unwrap();
+        [x + w / 2.0, y + h / 2.0]
+    }
+
+    #[test]
+    fn only_the_capsule_takes_the_pointer_until_the_overlay_draws() {
+        let stage = recording(REGION);
+        let capsule = capsule_middle(&stage);
+        let regions = regions(stage);
+        assert!(takes(&regions, capsule));
+        assert!(!takes(&regions, MIDDLE) && !takes(&regions, OUTSIDE));
+    }
+
+    /// Presses the capsule where `at` is, through Rune, and says what came out.
+    fn pressed(stage: Stage, at: [f32; 2]) -> Vec<Output> {
+        let env = Env::new(true, 1.0);
+        let mut runtime = Runtime::new(stage, view, (1280.0, 720.0), env);
+        runtime.frame(0.0);
+        runtime.pointer_move(at[0], at[1]);
+        runtime.frame(0.1);
+        runtime.pointer_down(at[0], at[1]);
+        runtime.frame(0.2);
+        runtime.pointer_up(at[0], at[1]);
+        runtime.frame(0.3);
+        std::mem::take(&mut runtime.state.out)
+    }
+
+    #[test]
+    fn clicking_the_dot_as_it_opens_never_stops_the_recording() {
+        let mut stage = recording(WHOLE);
+        let dot = capsule_middle(&stage);
+        stage.hover(true);
+        rest(&mut stage, 1_000, 2_000);
+        let [left, top, _, height] = stage.capsule_rect().unwrap();
+        assert!(pressed(stage, dot).is_empty());
+
+        let mut stage = recording(WHOLE);
+        stage.hover(true);
+        rest(&mut stage, 1_000, 2_000);
+        let far = [left + height / 2.0, top + height / 2.0];
+        assert_eq!(pressed(stage, far), [Output::Stop]);
+    }
+
+    #[test]
+    fn the_pen_takes_the_recorded_area_and_leaves_the_rest() {
+        let mut stage = recording(REGION);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        rest(&mut stage, 1_000, 2_000);
+        let capsule = capsule_middle(&stage);
+        let regions = regions(stage);
+        assert!(takes(&regions, MIDDLE) && takes(&regions, capsule));
+        assert!(takes(&regions, [201.0, 101.0]) && takes(&regions, [999.0, 499.0]));
+        assert!(!takes(&regions, OUTSIDE));
+    }
+
+    #[test]
+    fn paused_and_finished_overlays_leave_the_recorded_area_alone() {
+        for phase in [Phase::Paused, Phase::Processing] {
+            let mut stage = recording(REGION);
+            stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+            rest(&mut stage, 1_000, 1_500);
+            state(&mut stage, phase, 1_500);
+            rest(&mut stage, 1_500, 2_500);
+            assert!(!takes(&regions(stage), MIDDLE), "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn drawing_takes_the_keyboard_and_every_way_out_gives_it_back() {
+        let exits: [fn(&mut Stage); 5] = [
+            |stage| {
+                stage.input(Input::Draw(Some(false)), START + 1_500 * MS);
+            },
+            |stage| {
+                let escape = KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::NONE,
+                };
+                assert!(stage.key(&escape, None, START + 1_500 * MS));
+            },
+            |stage| {
+                stage.input(
+                    Input::Pause {
+                        at_ns: START + 1_500 * MS,
+                    },
+                    START + 1_500 * MS,
+                );
+            },
+            |stage| {
+                stage.finish(START + 1_500 * MS);
+            },
+            |stage| {
+                stage.input(Input::Hide, START + 1_500 * MS);
+            },
+        ];
+        for (index, exit) in exits.into_iter().enumerate() {
+            let mut stage = recording(REGION);
+            assert!(stage.surface.is_empty());
+            stage.input(Input::Draw(None), START + 1_000 * MS);
+            assert_eq!(stage.surface, [Surface::TakeKeys]);
+            rest(&mut stage, 1_000, 1_496);
+            exit(&mut stage);
+            stage.step(START + 1_500 * MS);
+            let asked = [Surface::TakeKeys, Surface::ReleaseKeys];
+            assert_eq!(stage.surface, asked, "exit {index}");
+            let last = stage
+                .out
+                .iter()
+                .rfind(|out| matches!(out, Output::Drawing { .. }));
+            let off = Output::Drawing {
+                active: false,
+                pen: false,
+            };
+            assert_eq!(last, Some(&off), "exit {index}");
+        }
+    }
+
+    #[test]
+    fn a_held_key_draws_with_no_click_and_ends_when_let_go() {
+        let mut stage = recording(REGION);
+        key(&mut stage, true, 1_000);
+        let step = stage.step(START + 1_000 * MS);
+        assert!(
+            step.wake
+                .is_some_and(|wake| wake <= std::time::Duration::from_nanos(DRAW_HOLD_NS))
+        );
+        assert!(stage.surface.is_empty(), "a tap must not take the keyboard");
+        rest(&mut stage, 1_000, 1_256);
+        assert_eq!(stage.surface, [Surface::TakeKeys]);
+        glide(&mut stage, [80.0, 200.0], [720.0, 200.0], 1_300);
+        key(&mut stage, false, 1_600);
+        let strokes = strokes(&mut stage);
+        assert_eq!(strokes.len(), 1);
+        let points = &strokes[0].points;
+        assert!((points[0].x - 0.1).abs() < 1e-3 && (points[0].y - 0.5).abs() < 1e-3);
+        assert!((points[points.len() - 1].x - 0.9).abs() < 1e-3);
+        assert_eq!((strokes[0].t0, strokes[0].t1), (1_300, 1_500));
+        assert_eq!(stage.surface.last(), Some(&Surface::ReleaseKeys));
+        assert_eq!(stage.finish(START + 2_000 * MS), strokes);
+    }
+
+    /// The host stops logging clicks and keys while the overlay draws, so it
+    /// has to hear of it before the overlay can take any, and after the last.
+    #[test]
+    fn drawing_is_reported_around_every_stroke() {
+        let on = |out: &Output| matches!(out, Output::Drawing { active: true, .. });
+        let off = |out: &Output| matches!(out, Output::Drawing { active: false, .. });
+        for held in [true, false] {
+            let mut stage = recording(REGION);
+            if held {
+                key(&mut stage, true, 1_000);
+            } else {
+                stage.pen_pressed();
+            }
+            rest(&mut stage, 1_000, 1_256);
+            assert!(matches!(&stage.out[..], [first] if on(first)), "{held}");
+            stage.press([10.0, 10.0], START + 1_300 * MS);
+            glide(&mut stage, [10.0, 10.0], [300.0, 90.0], 1_300);
+            if held {
+                key(&mut stage, false, 1_600);
+            } else {
+                stage.input(Input::Draw(Some(false)), START + 1_600 * MS);
+            }
+            let [_, Output::Stroke { .. }, last] = &stage.out[..] else {
+                panic!("{held}: {:?}", stage.out);
+            };
+            assert!(off(last), "{held}");
+        }
+    }
+
+    #[test]
+    fn the_pen_leaves_no_ink_between_strokes() {
+        let mut stage = recording(REGION);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        glide(&mut stage, [0.0, 0.0], [100.0, 100.0], 1_100);
+        assert_eq!(stage.board.visible(stage.now).count(), 0);
+        stage.press([100.0, 100.0], START + 1_400 * MS);
+        glide(&mut stage, [100.0, 100.0], [300.0, 100.0], 1_400);
+        stage.release([300.0, 100.0], START + 1_610 * MS);
+        glide(&mut stage, [300.0, 100.0], [500.0, 300.0], 1_620);
+        assert_eq!(strokes(&mut stage).len(), 1);
+    }
+
+    #[test]
+    fn a_held_key_drops_one_pin_where_it_is_let_go_or_one_per_click() {
+        let mut stage = recording(REGION);
+        stage.set_tool(Tool::Pin);
+        key(&mut stage, true, 1_000);
+        rest(&mut stage, 1_000, 1_300);
+        glide(&mut stage, [10.0, 10.0], [400.0, 200.0], 1_300);
+        key(&mut stage, false, 1_600);
+        let pins = strokes(&mut stage);
+        assert_eq!(pins.len(), 1);
+        assert_eq!((pins[0].points[0].x, pins[0].points[0].y), (0.5, 0.5));
+
+        key(&mut stage, true, 2_000);
+        rest(&mut stage, 2_000, 2_300);
+        for (k, x) in [100.0, 200.0].into_iter().enumerate() {
+            let ms = 2_300 + k as u64 * 100;
+            stage.pointer([x, 50.0], START + ms * MS);
+            stage.press([x, 50.0], START + (ms + 10) * MS);
+            stage.release([x, 50.0], START + (ms + 20) * MS);
+        }
+        stage.pointer([300.0, 50.0], START + 2_600 * MS);
+        key(&mut stage, false, 2_700);
+        let pins: Vec<_> = strokes(&mut stage).iter().map(|pin| pin.pin).collect();
+        assert_eq!(pins, [Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn the_next_pin_waits_beside_the_last_one_never_on_it() {
+        let mut stage = recording(REGION);
+        stage.set_tool(Tool::Pin);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        let waits = |stage: &mut Stage, x: f32, ms: u64| {
+            stage.pointer([x, 50.0], START + ms * MS);
+            stage.step(START + ms * MS);
+            stage.waiting_pin(&stage.reading(START + ms * MS))
+        };
+        assert_eq!(waits(&mut stage, 100.0, 1_100), Some([100.0, 50.0]));
+        stage.press([100.0, 50.0], START + 1_200 * MS);
+        stage.release([100.0, 50.0], START + 1_210 * MS);
+        assert_eq!(waits(&mut stage, 104.0, 1_300), None);
+        assert_eq!(waits(&mut stage, 160.0, 1_400), Some([160.0, 50.0]));
+    }
+
+    #[test]
+    fn a_new_colour_in_the_middle_of_a_line_starts_a_new_stroke() {
+        let mut stage = recording(REGION);
+        key(&mut stage, true, 1_000);
+        rest(&mut stage, 1_000, 1_300);
+        glide(&mut stage, [0.0, 50.0], [200.0, 50.0], 1_300);
+        assert!(stage.key(&typed("2", true), None, START + 1_510 * MS));
+        glide(&mut stage, [200.0, 50.0], [400.0, 50.0], 1_520);
+        key(&mut stage, false, 1_800);
+        let colors: Vec<_> = strokes(&mut stage).iter().map(|s| s.color).collect();
+        assert_eq!(colors, [InkColor::Red, InkColor::Yellow]);
+    }
+
+    #[test]
+    fn drawing_keys_work_with_the_draw_key_down() {
+        for (text, ctrl, wanted) in [
+            ("a", false, Some(KeyCommand::Tool(Tool::Arrow))),
+            ("A", true, Some(KeyCommand::Tool(Tool::Arrow))),
+            ("n", true, Some(KeyCommand::Tool(Tool::Pin))),
+            ("5", true, Some(KeyCommand::Color(InkColor::White))),
+            ("6", false, None),
+            ("c", true, Some(KeyCommand::Clear)),
+            ("z", true, Some(KeyCommand::Undo)),
+            ("z", false, None),
+        ] {
+            assert_eq!(key_command(&typed(text, ctrl), None), wanted, "{text}");
+        }
+        let chord = KeyEvent {
+            key: Key::Command('z'),
+            mods: typed("", true).mods,
+        };
+        assert_eq!(key_command(&chord, None), Some(KeyCommand::Undo));
+        // AltGr as the draw key makes letters type something else.
+        assert_eq!(
+            key_command(&typed("þ", false), Some('p')),
+            Some(KeyCommand::Tool(Tool::Pen))
+        );
+    }
+
+    #[test]
+    fn undo_and_clear_report_what_they_took() {
+        let mut stage = recording(REGION);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        for ms in [1_100, 1_400, 1_700] {
+            stage.press([0.0, 0.0], START + ms * MS);
+            glide(&mut stage, [0.0, 0.0], [90.0, 90.0], ms);
+            stage.release([90.0, 90.0], START + (ms + 201) * MS);
+        }
+        stage.out.clear();
+        stage.key(&typed("z", true), None, START + 1_950 * MS);
+        stage.key(&typed("c", false), None, START + 1_960 * MS);
+        assert_eq!(
+            stage.out,
+            [Output::Removed(vec![3]), Output::Removed(vec![1, 2])]
+        );
+        assert!(stage.finish(START + 2_000 * MS).is_empty());
+    }
+
+    #[test]
+    fn clicks_ripple_only_where_the_app_got_them() {
+        let mut stage = recording(REGION);
+        assert!(button(&mut stage, true, (3000.0, 400.0), 1_000));
+        assert!(button(&mut stage, false, (3000.0, 400.0), 1_050));
+        assert!(!button(&mut stage, true, (2600.0, 400.0), 1_100), "outside");
+        stage.input(Input::Draw(Some(true)), START + 1_200 * MS);
+        assert!(!button(&mut stage, true, (3000.0, 400.0), 1_300), "drawing");
+
+        let mut stage = recording(WHOLE);
+        let [x, y] = capsule_middle(&stage);
+        let on = (2560.0 + f64::from(x), 180.0 + f64::from(y));
+        assert!(!button(&mut stage, true, on, 1_000), "on the capsule");
+    }
+
+    #[test]
+    fn nothing_repaints_while_nothing_moves() {
+        let mut stage = recording(WHOLE);
+        let step = rest(&mut stage, 1_000, 3_000);
+        assert_eq!(
+            step,
+            Step {
+                changed: false,
+                wake: None
+            },
+            "a tucked capsule at rest"
+        );
+        let wander = Input::Pointer((3000.0, 400.0));
+        assert!(!stage.input(wander, START + 3_000 * MS));
+
+        let mut stage = recording(REGION);
+        let changes = (0..500)
+            .filter(|k| stage.step(START + (3_004 + k * 8) * MS).changed)
+            .count();
+        assert!((3..=5).contains(&changes), "{changes} for 4 s of clock");
+
+        button(&mut stage, true, (3000.0, 400.0), 8_000);
+        rest(&mut stage, 8_000, 8_200);
+        let held = (0..50)
+            .filter(|k| stage.step(START + (8_208 + k * 8) * MS).changed)
+            .count();
+        assert!(held <= 1, "a held button rests, not {held}");
+    }
+
+    #[test]
+    fn strokes_made_around_a_pause_keep_capture_time() {
+        let mut stage = recording(REGION);
+        let at = |ms: u64| START + ms * MS;
+        stage.input(Input::Draw(Some(true)), at(1_000));
+        stage.press([0.0, 0.0], at(1_100));
+        glide(&mut stage, [0.0, 0.0], [90.0, 90.0], 1_100);
+        stage.input(Input::Pause { at_ns: at(1_400) }, at(1_400));
+        state(&mut stage, Phase::Paused, 1_401);
+        stage.input(Input::Draw(Some(true)), at(2_000));
+        assert!(!stage.drawing.active(at(2_000)), "no drawing in a pause");
+        stage.input(Input::Resume { at_ns: at(5_400) }, at(5_400));
+        state(&mut stage, Phase::Recording, 5_401);
+        stage.input(Input::Draw(Some(true)), at(5_500));
+        stage.press([0.0, 0.0], at(5_600));
+        glide(&mut stage, [0.0, 0.0], [90.0, 90.0], 5_600);
+        let strokes = stage.finish(at(5_900));
+        let times: Vec<_> = strokes.iter().map(|s| (s.t0, s.t1)).collect();
+        assert_eq!(times, [(1_100, 1_300), (1_600, 1_800)]);
+    }
+
+    #[test]
+    fn an_ending_shows_then_hides_the_surface() {
+        let mut stage = recording(REGION);
+        stage.input(
+            Input::Key(KeyLabel {
+                id: 1,
+                text: "Ctrl+K".into(),
+                count: 1,
+            }),
+            START + 1_000 * MS,
+        );
+        stage.finish(START + 1_100 * MS);
+        let done = State {
+            phase: Phase::Done,
+            result: Some(CaptureResult {
+                copied: true,
+                ..CaptureResult::default()
+            }),
+            ..State::default()
+        };
+        stage.input(Input::State(Box::new(done)), START + 1_200 * MS);
+        rest(&mut stage, 1_200, 2_600);
+        assert!(stage.capsule_rect().is_some());
+        // A later export must not bring it back.
+        state(&mut stage, Phase::Processing, 2_600);
+        let step = rest(&mut stage, 2_600, 5_000);
+        assert!(stage.capsule_rect().is_none());
+        assert_eq!(stage.surface, [Surface::Hide]);
+        assert_eq!(step.wake, None);
+        assert!(stage.board.strokes().is_empty());
+    }
 }

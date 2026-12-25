@@ -90,6 +90,8 @@ impl Fit {
 #[derive(Default)]
 pub(super) struct Keys {
     plates: Vec<Plate>,
+    /// The newest label, shown or gone.
+    last: Option<KeyLabel>,
 }
 
 fn style(p: Paint, scale: f32) -> TextStyle {
@@ -114,11 +116,19 @@ fn fitting(value: &str, max: f32, width: impl Fn(&str) -> f32) -> String {
 }
 
 impl Keys {
+    /// Shows a label or its newer version. One that says nothing new is not a
+    /// key press: the input slice repeats an item once more to close it, which
+    /// must neither keep the label up nor bring it back.
     pub(super) fn put(&mut self, label: KeyLabel, fit: Fit, now: f64) {
+        let last = self.last.as_ref();
+        if last.is_some_and(|last| label.id < last.id || label == *last) {
+            return;
+        }
+        self.last = Some(label.clone());
         let place = self
             .plates
             .iter()
-            .position(|plate| plate.label.id == label.id && !plate.leaving());
+            .position(|plate| plate.label.id == label.id);
         if label.text.is_empty() {
             if let Some(at) = place {
                 self.plates[at].presence.target = 0.0;
@@ -142,6 +152,7 @@ impl Keys {
             plate.label = label;
             plate.shown = shown;
             plate.until = until;
+            plate.presence.target = 1.0;
             plate.width.target = width;
             return;
         }
@@ -259,10 +270,10 @@ fn plate_view(p: Paint, plate: &Plate, k: f32) -> El {
         .a11y_hidden()
         .child(
             row()
-                .pin(Some(PAD * k), Some(0.0), None, None)
-                .h(PLATE_H * k)
+                .pin(Some(0.0), Some(0.0), None, None)
+                .size(plate.width.x, PLATE_H * k)
+                .center()
                 .gap(COUNT_GAP * k)
-                .center_y()
                 .child(
                     text(&plate.shown)
                         .font(style)
@@ -338,6 +349,32 @@ mod tests {
         assert!(keys.plates[0].width.target > narrow, "room for the count");
         run(&mut keys, 1.0, 2.0);
         assert_eq!(standing(&keys), [(1, 0.0)]);
+    }
+
+    #[test]
+    fn the_message_that_closes_a_label_is_not_a_key_press() {
+        for closes_at in [1.0, 1.55, 4.0] {
+            let mut keys = Keys::default();
+            keys.put(label(1, "hello", 1), FIT, 0.0);
+            run(&mut keys, 0.0, closes_at);
+            keys.put(label(1, "hello", 1), FIT, closes_at);
+            run(&mut keys, closes_at, closes_at + 0.02);
+            let up = if closes_at < STAY { 1 } else { 0 };
+            assert_eq!(standing(&keys).len(), up, "closed at {closes_at}");
+            run(&mut keys, closes_at, closes_at.max(STAY) + 0.5);
+            assert!(keys.plates.is_empty(), "closed at {closes_at}");
+        }
+    }
+
+    #[test]
+    fn a_key_brings_back_a_label_that_was_going() {
+        let mut keys = Keys::default();
+        keys.put(label(1, "hell", 1), FIT, 0.0);
+        run(&mut keys, 0.0, STAY + 0.05);
+        assert!(standing(&keys).is_empty());
+        keys.put(label(1, "hello", 1), FIT, STAY + 0.05);
+        assert_eq!(standing(&keys), [(1, 0.0)]);
+        assert_eq!(keys.plates.len(), 1);
     }
 
     #[test]

@@ -131,6 +131,7 @@ fn obey(overlay: &CaptureOverlay, line: &str) -> Result<()> {
         "finish" => println!("finished {:?}", overlay.finish()),
         "done" => overlay.send(phase(Phase::Done)),
         "hide" => overlay.send(Input::Hide),
+        "presents" => println!("presents {}", overlay.presents()),
         "" => {}
         other => bail!("{other}?"),
     }

@@ -1,8 +1,8 @@
 //! Ripples where real clicks land, and a ring that stays while a button is
 //! held.
 //!
-//! White with a dark edge, so they show on anything and are never taken for
-//! ink. The left button is a filled disc and one ring, the right button a
+//! Dark rings between white edges: the dark shows on a light page, the edges on
+//! a dark one, and neither is taken for ink. The left button is a filled disc and one ring, the right button a
 //! hollow ring and two, the middle button a ring around a dot.
 
 use rune::{Color, El, LineCap, Shape, canvas};
@@ -17,9 +17,12 @@ const PRESS: f64 = 0.09;
 const RIPPLE: f64 = 0.46;
 /// How far the right button's second ring runs behind its first.
 const SECOND: f64 = 0.1;
-const LINE: f32 = 2.5;
-const EDGE: f32 = 1.25;
-const EDGE_ALPHA: f32 = 0.38;
+const LINE: f32 = 2.25;
+const LINE_ALPHA: f32 = 0.78;
+const EDGE: f32 = 1.5;
+const EDGE_ALPHA: f32 = 0.92;
+/// The pressed disc: a grey that darkens a light page and lifts a dark one.
+const DISC: f32 = 0.42;
 /// Clicks shown at once. Past this the oldest goes.
 const MOST: usize = 12;
 /// Half the canvas a click is drawn in.
@@ -137,13 +140,13 @@ fn shape(click: &Click, now: f64) -> Shape {
     let radius = HELD * (0.55 + 0.45 * pressed);
     match click.button {
         Button::Left => {
-            shape = disc(shape, radius, Color::BLACK.alpha(0.16 * press));
-            shape = disc(shape, radius, Color::WHITE.alpha(0.42 * press));
+            let grey = Color::BLACK.mix(Color::WHITE, 0.55);
+            shape = disc(shape, radius, grey.alpha(DISC * press));
         }
         Button::Right => {}
         Button::Middle => {
-            shape = disc(shape, 4.0 + EDGE, Color::BLACK.alpha(EDGE_ALPHA * press));
-            shape = disc(shape, 4.0, Color::WHITE.alpha(press));
+            shape = disc(shape, 3.5 + EDGE, Color::WHITE.alpha(EDGE_ALPHA * press));
+            shape = disc(shape, 3.5, Color::BLACK.alpha(LINE_ALPHA * press));
         }
     }
     let rings: &[f64] = match click.button {
@@ -190,14 +193,14 @@ fn ring(shape: Shape, radius: f32, strength: f32) -> Shape {
             true,
             LINE + EDGE * 2.0,
             LineCap::Round,
-            Color::BLACK.alpha(EDGE_ALPHA * strength),
+            Color::WHITE.alpha(EDGE_ALPHA * strength),
         )
         .stroke_with(
             points,
             true,
             LINE,
             LineCap::Round,
-            Color::WHITE.alpha(strength),
+            Color::BLACK.alpha(LINE_ALPHA * strength),
         )
 }
 
