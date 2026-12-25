@@ -153,11 +153,17 @@ type Loaded = Option<(Run, Lane<Tape>)>;
 /// The recorder now running, for requests that cannot wait for the engine. A
 /// pause does not take back pictures that are already in the movie.
 #[derive(Clone, Default)]
-pub(super) struct Reel(Arc<Mutex<Loaded>>);
+pub(super) struct Reel {
+    loaded: Arc<Mutex<Loaded>>,
+    /// Requests still with the engine that may resume the recorder, or pause it
+    /// for the first time. A later pause that went ahead of one would come too
+    /// early to count or leave the wrong time behind.
+    turns: Arc<AtomicU64>,
+}
 
 impl Reel {
     fn current(&self) -> MutexGuard<'_, Loaded> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.loaded.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn load(&self, run: Run, lane: Lane<Tape>) {
@@ -168,14 +174,23 @@ impl Reel {
         *self.current() = None;
     }
 
-    /// The engine asks for the same pause again when it gets to the request,
-    /// which changes nothing, or resumes first when that was asked before.
-    fn pause(&self, asked_by: Option<Run>, at_ns: u64, limit: Duration) {
+    /// Pauses the recorder now if that is in order. The engine asks for the
+    /// same pause when it gets to the request, which then changes nothing.
+    fn pause(&self, asked_by: Option<Run>, at_ns: u64, limit: Duration) -> bool {
         let lane = match &*self.current() {
             Some((run, lane)) if asked_by.is_none_or(|by| by == *run) => lane.clone(),
-            _ => return,
+            _ => return false,
         };
+        if self.turns.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
         pause_tape(&lane, at_ns, limit);
+        true
+    }
+
+    fn turn(&self) -> Turn {
+        self.turns.fetch_add(1, Ordering::SeqCst);
+        Turn(Arc::clone(&self.turns))
     }
 }
 
@@ -197,26 +212,41 @@ impl Drop for Hold {
     }
 }
 
-/// When a request arrived, and the hold it has on the input since.
+/// Keeps later requests from getting to the recorder ahead of the engine until
+/// it is dropped.
+pub(super) struct Turn(Arc<AtomicU64>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// When a request arrived, and what it holds until the engine has done all that
+/// it leads to.
 pub(super) struct Arrival {
     pub at_ns: u64,
     pub hold: Option<Hold>,
+    pub turn: Option<Turn>,
 }
 
-/// What a request puts an end to the moment it arrives.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shuts {
-    Nothing,
-    /// The input and the recording, if it is the one the request is for.
-    Recording(Option<Run>),
+/// What a request may do to the clocks, and for whose recording if it is only
+/// for one.
+#[derive(Clone, Copy)]
+enum Does {
+    Neither,
+    Pause(Option<Run>),
+    Resume,
+    /// Only the engine knows which.
+    Either(Option<Run>),
 }
 
-impl Shuts {
+impl Does {
     fn when(away: bool) -> Self {
         if away {
-            Self::Recording(None)
+            Self::Pause(None)
         } else {
-            Self::Nothing
+            Self::Neither
         }
     }
 }
@@ -248,48 +278,47 @@ impl Door {
     /// order and asks the recorder for every pause and resume with those
     /// times. A pause that was already made changes nothing, and only the
     /// engine resumes, so all clocks end up the same.
-    fn enter(&self, shuts: Shuts, msg: impl FnOnce(Arrival) -> Msg) {
+    fn enter(&self, does: Does, msg: impl FnOnce(Arrival) -> Msg) {
         let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
         let at_ns = monotonic_ns();
-        let hold = match shuts {
-            Shuts::Nothing => None,
-            Shuts::Recording(asked_by) => {
-                let hold = self.input.hold(at_ns);
-                self.reel.pause(asked_by, at_ns, self.input.limit);
-                Some(hold)
-            }
+        let (pauses, resumes) = match does {
+            Does::Neither => (None, false),
+            Does::Pause(asked_by) => (Some(asked_by), false),
+            Does::Either(asked_by) => (Some(asked_by), true),
+            Does::Resume => (None, true),
         };
-        let _ = self.engine.send(msg(Arrival { at_ns, hold }));
+        let hold = pauses.map(|_| self.input.hold(at_ns));
+        let paused = pauses.map(|by| self.reel.pause(by, at_ns, self.input.limit));
+        let turn = (resumes || paused == Some(false)).then(|| self.reel.turn());
+        let _ = self.engine.send(msg(Arrival { at_ns, hold, turn }));
     }
 
     /// `run` is the recording an overlay belongs to; the socket's commands are
     /// for whatever is going on.
     pub fn command(&self, run: Option<Run>, command: Command, answer: Answer) {
-        let shuts = match command {
-            // A toggle of a paused recording finds it paused, and the engine
-            // resumes it.
-            Command::Stop { .. } | Command::Pause | Command::TogglePause | Command::Cancel => {
-                Shuts::Recording(run)
-            }
-            _ => Shuts::Nothing,
+        let does = match command {
+            Command::Stop { .. } | Command::Pause | Command::Cancel => Does::Pause(run),
+            Command::TogglePause => Does::Either(run),
+            Command::Resume => Does::Resume,
+            _ => Does::Neither,
         };
-        self.enter(shuts, |arrival| Msg::Command(run, command, arrival, answer));
+        self.enter(does, |arrival| Msg::Command(run, command, arrival, answer));
     }
 
     pub fn locked(&self, locked: bool) {
-        self.enter(Shuts::when(locked), |arrival| Msg::Locked(locked, arrival));
+        self.enter(Does::when(locked), |arrival| Msg::Locked(locked, arrival));
     }
 
     pub fn asleep(&self, asleep: bool) {
-        self.enter(Shuts::when(asleep), |arrival| Msg::Asleep(asleep, arrival));
+        self.enter(Does::when(asleep), |arrival| Msg::Asleep(asleep, arrival));
     }
 
     pub fn lock_requested(&self) {
-        self.enter(Shuts::Recording(None), Msg::LockRequested);
+        self.enter(Does::Pause(None), Msg::LockRequested);
     }
 
     pub fn died(&self, run: Run, reason: String) {
-        self.enter(Shuts::Nothing, |arrival| {
+        self.enter(Does::Neither, |arrival| {
             Msg::Died(run, arrival.at_ns, reason)
         });
     }
@@ -420,24 +449,30 @@ mod tests {
         assert!(times.is_sorted());
     }
 
+    /// Has every call in the lane done.
+    fn finish<S: Send + 'static>(lane: &Lane<S>) {
+        let (done, is_done) = channel();
+        lane.call("Catching up", LIMIT, move |_| done.send(()).unwrap());
+        is_done.recv_timeout(LIMIT).unwrap();
+    }
+
+    fn recorder(fakes: &Fakes) -> Lane<Tape> {
+        let recording: Box<dyn Recording> = Box::new(fakes.recording());
+        Lane::new("test-recorder", Some(recording), &Calls::default())
+    }
+
     /// Two requests with nobody handling them, as when the engine is busy.
     fn unhandled(first: Command) -> (Fakes, Vec<u64>, u64) {
         let fakes = Fakes::default();
         let (tx, rx) = channel();
         let (input, reel) = (input(), Reel::default());
         let gate = Arc::clone(&input.gate);
-        let lane = Lane::new(
-            "test-recorder",
-            Some(Box::new(fakes.recording()) as Box<dyn Recording>),
-            &Calls::default(),
-        );
+        let lane = recorder(&fakes);
         reel.load(1, lane.clone());
         let door = Door::new(tx, input, reel);
         door.command(None, first, Box::new(|_| {}));
         door.locked(true);
-        let (done, is_done) = channel();
-        lane.call("Catching up", LIMIT, move |_| done.send(()).unwrap());
-        is_done.recv_timeout(LIMIT).unwrap();
+        finish(&lane);
         let times = rx
             .try_iter()
             .map(|msg| match msg {
@@ -446,6 +481,43 @@ mod tests {
             })
             .collect();
         (fakes, times, gate.closed_ns.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn nothing_overtakes_a_request_from_before_the_recorder_was_known() {
+        let fakes = Fakes::default();
+        let (tx, rx) = channel();
+        let reel = Reel::default();
+        let door = Door::new(tx, input(), reel.clone());
+        door.command(None, Command::Pause, Box::new(|_| {}));
+        let lane = recorder(&fakes);
+        reel.load(1, lane.clone());
+        door.locked(true);
+        finish(&lane);
+        assert_eq!(fakes.script().paused_at, [0; 0], "the lock came first");
+
+        // The engine gets to both, and the next one may go ahead again.
+        drop(rx.try_iter().collect::<Vec<_>>());
+        door.locked(true);
+        finish(&lane);
+        assert_eq!(fakes.script().paused_at.len(), 1);
+    }
+
+    #[test]
+    fn nothing_overtakes_a_resume_that_the_engine_has_yet_to_make() {
+        let fakes = Fakes::default();
+        let (tx, rx) = channel();
+        let reel = Reel::default();
+        let door = Door::new(tx, input(), reel.clone());
+        let lane = recorder(&fakes);
+        reel.load(1, lane.clone());
+        for command in [Command::Pause, Command::Resume, Command::Pause] {
+            door.command(None, command, Box::new(|_| {}));
+        }
+        door.locked(true);
+        finish(&lane);
+        assert_eq!(fakes.script().paused_at.len(), 1);
+        drop(rx);
     }
 
     #[test]
@@ -458,6 +530,7 @@ mod tests {
     #[test]
     fn a_lock_cannot_overtake_a_toggle() {
         let (fakes, times, _) = unhandled(Command::TogglePause);
-        assert_eq!(fakes.script().paused_at, times);
+        // The lock's own pause waits for what the engine makes of the toggle.
+        assert_eq!(fakes.script().paused_at, times[..1]);
     }
 }

@@ -54,12 +54,12 @@ impl Cutoff {
         at_ns.saturating_add(MARGIN_NS) <= self.cut_ns()
     }
 
-    pub(super) fn cut_ns(&self) -> u64 {
+    pub(in crate::capture) fn cut_ns(&self) -> u64 {
         self.0.cut_ns.load(SeqCst)
     }
 
     /// Opens again, unless there was a `close` later than `handled_ns`.
-    pub(super) fn open(&self, handled_ns: u64) -> bool {
+    pub(in crate::capture) fn open(&self, handled_ns: u64) -> bool {
         let handled = || self.0.closed_ns.load(SeqCst) <= handled_ns;
         if !handled() {
             return false;

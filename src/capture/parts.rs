@@ -509,7 +509,7 @@ mod tests {
         assert!(!is_broken(&movie), "it is not there now");
         std::fs::write(&movie, "no movie at all").unwrap();
         assert!(is_broken(&movie));
-        std::fs::set_permissions(&movie, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&movie, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(!is_broken(&movie), "it cannot be read now");
         assert!(!is_broken(root.path()), "reading it fails");
     }

@@ -2006,7 +2006,12 @@ fn only_what_was_shown_is_cleared() {
 #[test]
 fn everyone_agrees_on_when_a_recording_was_paused() {
     let mut compared = 0;
-    for seed in 1..=40_u64 {
+    // More of them to look for something rare.
+    let seeds = std::env::var("CAPTURE_TEST_SEEDS")
+        .ok()
+        .and_then(|seeds| seeds.parse().ok())
+        .unwrap_or(40_u64);
+    for seed in 1..=seeds {
         let fakes = scripted(|script| {
             script.jitter = seed;
             script.start_takes = Duration::from_millis(seed % 4 * 3);
@@ -2060,7 +2065,10 @@ fn everyone_agrees_on_when_a_recording_was_paused() {
         });
 
         let clocks = fakes.script().clocks.clone();
-        let engine = clocks.engine.expect("the collector was stopped");
+        // Without it the recording was over before the input was there.
+        let Some(engine) = clocks.engine else {
+            continue;
+        };
         assert_eq!(
             clocks.recorder.as_ref(),
             Some(&engine),

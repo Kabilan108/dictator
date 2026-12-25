@@ -90,6 +90,7 @@ pub struct Clocks {
     /// From when until when input was read.
     pub reads: Vec<(u64, u64)>,
     reading_since: Option<u64>,
+    handled_ns: u64,
 }
 
 #[derive(Clone, Default)]
@@ -398,19 +399,26 @@ impl Collecting for Fakes {
         self.dawdle();
         self.call("input pause");
         let mut script = self.script();
-        // What came after `at_ns` is taken back.
+        script.cutoff.close(at_ns);
+        script.clocks.handled_ns = at_ns;
+        // What came after the first close is taken back.
+        let until = script.cutoff.cut_ns();
         if let Some(since) = script.clocks.reading_since.take()
-            && since < at_ns
+            && since < until
         {
-            script.clocks.reads.push((since, at_ns));
+            script.clocks.reads.push((since, until));
         }
     }
 
     fn resume(&self) -> bool {
         self.dawdle();
         self.call("input resume");
-        self.script().clocks.reading_since = Some(monotonic_ns());
-        true
+        let mut script = self.script();
+        let opened = script.cutoff.open(script.clocks.handled_ns);
+        if opened {
+            script.clocks.reading_since = Some(monotonic_ns());
+        }
+        opened
     }
 
     fn set_drawing(&self, on: bool) {

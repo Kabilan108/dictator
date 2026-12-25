@@ -420,16 +420,16 @@ impl Engine {
 
     fn handle(&mut self, mut msg: Msg) {
         // Kept until the gate is set for what the request led to.
-        let hold = match &mut msg {
+        let held = match &mut msg {
             Msg::Command(_, _, arrival, _)
             | Msg::Locked(_, arrival)
             | Msg::Asleep(_, arrival)
-            | Msg::LockRequested(arrival) => arrival.hold.take(),
-            _ => None,
+            | Msg::LockRequested(arrival) => (arrival.hold.take(), arrival.turn.take()),
+            _ => (None, None),
         };
         self.answer(msg);
         self.input.set_wanted(self.reads_input());
-        drop(hold);
+        drop(held);
     }
 
     /// Whether the recording runs in a session that is known to be unlocked,
