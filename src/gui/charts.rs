@@ -111,7 +111,7 @@ pub(super) fn waveform(
             .min_w(0.0)
             .h(height)
             .center()
-            .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| seek(ui, at, tx))
+            .on_press(move |ui: &mut Ui, tx: &mut Tx| seek(ui, at, tx))
             .child(
                 el().w(2.0)
                     .h(2.0 + peak.clamp(0.0, 1.0) * (height - 2.0))
