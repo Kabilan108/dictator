@@ -47,7 +47,7 @@ const REVIEW: Duration = Duration::from_secs(2);
 const CLOSING_PATIENCE: Duration = Duration::from_secs(3);
 const CLOSING_POLL: Duration = Duration::from_millis(50);
 /// A disk this slow is still taken to be working.
-const SLOW_DISK_BYTES_PER_SECOND: u64 = 4_000_000;
+const SLOW_DISK_BYTES_PER_SECOND: u64 = 20_000_000;
 /// How long the overlay waits to hear about the clipboard.
 const COPY_PATIENCE: Duration = Duration::from_secs(2);
 /// How long a new recording waits for the last one's overlay to go.
@@ -72,7 +72,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             part: Duration::from_secs(20),
-            stop: Duration::from_secs(5 * 60),
+            stop: Duration::from_secs(30),
             analysis: Duration::from_secs(10 * 60),
             shut_down: Duration::from_secs(45),
         }
@@ -1478,11 +1478,12 @@ fn is_news(last: Option<&State>, state: &State) -> bool {
     })
 }
 
-/// Taking out what came after the stop copies the movie once, which takes as
-/// long as the movie is large.
+/// Taking out what came after a stop that was handled late copies the whole
+/// movie, and repairing it if that failed copies it again. Being ended during
+/// either is safe: the movie stays, and recovery finishes it.
 fn stop_limit(spec: &RecordingSpec, at_least: Duration) -> Duration {
     let bytes = std::fs::metadata(&spec.movie).map_or(0, |file| file.len());
-    at_least + Duration::from_secs(bytes / SLOW_DISK_BYTES_PER_SECOND)
+    at_least + Duration::from_secs(2 * bytes / SLOW_DISK_BYTES_PER_SECOND)
 }
 
 fn salvage(recorder: &dyn Recorder, spec: &RecordingSpec, error: String) -> Result<Movie, String> {

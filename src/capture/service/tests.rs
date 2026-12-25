@@ -1799,3 +1799,42 @@ fn copying_says_whether_it_worked_to_whoever_is_waiting() {
     assert_eq!(fakes.script().ending_copied, Some(false));
     assert!(done.elapsed() > Duration::from_secs(1));
 }
+
+#[test]
+fn an_ending_is_shown_even_when_the_overlay_never_opened() {
+    let fakes = scripted(|script| script.overlay_shows = Act::Fail);
+    let rig = Rig::new();
+    let _service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Record)).unwrap();
+    wait_for(&mut client, "the overlay is given up", |state| {
+        state.phase == Phase::Recording
+    });
+    eventually("the overlay fails", || fakes.called("opening"));
+    std::thread::sleep(Duration::from_millis(100));
+    client.send(STOP).unwrap();
+    let warning = wait_phase(&mut client, Phase::Done).result.unwrap().warning;
+    assert!(warning.unwrap().contains("could not be opened"));
+    eventually("the overlay hears of the ending", || {
+        fakes.script().phases.last() == Some(&Phase::Done)
+    });
+}
+
+#[test]
+fn an_overlay_that_did_not_open_before_the_stop_is_no_failure() {
+    let fakes = scripted(|script| {
+        script.overlay_shows = Act::Fail;
+        script.overlay_opens_in = Duration::from_millis(600);
+    });
+    let rig = Rig::new();
+    let _service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    eventually("the overlay is opening", || fakes.called("opening"));
+    client.send(STOP).unwrap();
+    let state = wait_phase(&mut client, Phase::Done);
+    let result = state.result.unwrap();
+    assert!(result.bundle.is_some());
+    let warning = result.warning.unwrap_or_default();
+    assert!(!warning.contains("overlay"), "{warning}");
+}

@@ -351,11 +351,11 @@ impl Overlay for Fakes {
         let how = self.script().overlay;
         act(how, "overlay", None)?;
         self.call("opening");
-        let how = self.script().overlay_shows;
-        act(how, "overlay", None)?;
         self.block();
         let opens_in = self.script().overlay_opens_in;
         std::thread::sleep(opens_in);
+        let how = self.script().overlay_shows;
+        act(how, "overlay", None)?;
         self.script().overlay_handle = Some(service);
         self.call("show");
         Ok(())

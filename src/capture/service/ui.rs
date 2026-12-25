@@ -20,7 +20,9 @@ use crate::capture::protocol::State;
 
 const SHOW_LIMIT: Duration = Duration::from_secs(5);
 const CLEAR_LIMIT: Duration = Duration::from_secs(2);
-const FINISH_LIMIT: Duration = Duration::from_secs(2);
+/// The overlay itself gives up on a stuck UI after 2 seconds, and still has the
+/// strokes that were done by then.
+const FINISH_LIMIT: Duration = Duration::from_secs(4);
 const CANCEL_POLL: Duration = Duration::from_millis(30);
 
 /// The same type as Rune's `Waker`.

@@ -208,7 +208,8 @@ pub trait Overlay: Send + Sync {
     /// [`ServiceHandle::strokes`] and the capsule's buttons through
     /// [`ServiceHandle::send`].
     fn show(&self, setup: OverlaySetup, service: ServiceHandle) -> Result<(), String>;
-    /// The same state every client gets, for the capsule.
+    /// The same state every client gets, for the capsule. An ending is shown
+    /// even if the overlay never opened.
     fn state(&self, state: &State);
     /// Turns the pen on or off because a client asked, or because a pause
     /// puts it down. Never repeats what the overlay reported itself: `true`
