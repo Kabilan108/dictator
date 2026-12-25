@@ -21,7 +21,7 @@ impl<T> Default for Log<T> {
     }
 }
 
-impl<T> Log<T> {
+impl<T: Clone> Log<T> {
     pub(super) fn push(&mut self, item: T) {
         if self.tail.len() == CHUNK {
             self.chunks.push(Arc::new(std::mem::take(&mut self.tail)));
@@ -37,9 +37,14 @@ impl<T> Log<T> {
         self.tail.last_mut()
     }
 
-    /// Takes the last item back, if it is not in a full chunk by now.
     pub(super) fn pop(&mut self) -> Option<T> {
-        self.tail.pop()
+        let last = self.tail.pop();
+        if self.tail.is_empty()
+            && let Some(chunk) = self.chunks.pop()
+        {
+            self.tail = Arc::unwrap_or_clone(chunk);
+        }
+        last
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
@@ -71,5 +76,9 @@ mod tests {
         let mut shared = copy.chunks.iter().zip(&log.chunks);
         assert!(shared.all(|(ours, theirs)| Arc::ptr_eq(ours, theirs)));
         assert_eq!(log.pop(), Some(1_000));
+        // Back into chunks that were full, without touching the copy.
+        assert_eq!(log.pop(), Some(0));
+        assert!((0..999).rev().all(|n| log.pop() == Some(n)));
+        assert_eq!((log.pop(), copy.iter().count()), (None, 1_000));
     }
 }

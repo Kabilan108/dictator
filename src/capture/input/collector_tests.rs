@@ -1,9 +1,11 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use serde_json::json;
 
 use super::super::keymap::{Modifier, keycode};
-use super::super::keys::tests::{a_programs_own, announced, remembers_typing};
+use super::super::keys::tests::{Calm, a_programs_own, announced, remembers_typing};
 use super::super::niri::tests::{fake_niri, window};
 use super::*;
 use crate::capture::model::{Button, Rect, TargetMode};
@@ -92,12 +94,12 @@ impl Bench {
     fn read(&mut self, input: Input, looked_ns: u64) {
         let mut batch = Batch::default();
         batch.inputs.push(input);
-        self.reader.take(&mut batch, looked_ns);
+        self.reader.take(&mut batch, looked_ns, &Calm);
     }
 
     /// Nothing more happens for a while.
     fn look(&mut self, ms: u64) {
-        self.reader.take(&mut Batch::default(), ms * MS);
+        self.reader.take(&mut Batch::default(), ms * MS, &Calm);
     }
 
     fn tap(&mut self, code: u16, ms: u64) {
@@ -383,7 +385,7 @@ fn an_unread_keyboard_is_warned_of_while_it_is_there() {
             unseen,
             ..Batch::default()
         };
-        bench.reader.take(&mut batch, ms * MS);
+        bench.reader.take(&mut batch, ms * MS, &Calm);
     };
     look(&mut bench, true, 50);
     assert_eq!(warnings(&bench), 1);
@@ -556,7 +558,7 @@ fn a_button_read_late_lands_where_the_pointer_was_then() {
     });
     let mut batch = Batch::default();
     batch.inputs.extend([button(false, 30), button(true, 20)]);
-    bench.reader.take(&mut batch, 60 * MS);
+    bench.reader.take(&mut batch, 60 * MS, &Calm);
     let events = bench.finish(&CaptureClock::new(0)).events;
     assert!(matches!(events[..], [Event::Click { t: 20, x, .. }] if x == 0.2));
 }
@@ -584,7 +586,7 @@ fn a_touchpad_rests_while_someone_types_but_not_because_of_a_pause() {
         batch
             .inputs
             .extend([typed(100), tap(true, 50), tap(false, 60)]);
-        bench.reader.take(&mut batch, 110 * MS);
+        bench.reader.take(&mut batch, 110 * MS, &Calm);
         for (pressed, ms) in [(true, 200), (false, 210)] {
             bench.send(tap(pressed, ms), ms * MS);
         }
@@ -814,14 +816,124 @@ fn a_pause_can_be_dated_back_and_takes_back_what_came_after_it() {
     assert_eq!(collected.events.len(), 1);
 }
 
+/// The first pause ends "ace", the second one finds that only "a" was typed
+/// before it.
 #[test]
 fn a_second_pause_dated_before_the_first_wins() {
     let bench = typed_across_a_cut();
     bench.act(|core| core.pause(400 * MS));
     bench.act(|core| core.pause(250 * MS));
+    let live = bench.feed.drain();
+    let texts: Vec<_> = live
+        .iter()
+        .filter_map(|live| match live {
+            Live::Keys(item) => Some((item.text.as_str(), item.closed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, [("a", true)]);
     let collected = bench.finish(&CaptureClock::new(0));
     assert_eq!(key_texts(&collected), ["a"]);
     assert_eq!(collected.events.len(), 1);
+}
+
+/// Chords are items of their own, so several can lie after the earlier pause.
+#[test]
+fn an_earlier_pause_empties_every_item_that_came_after_it() {
+    let mut bench = Bench::new(KeyDisplay::Shortcuts);
+    bench.tap(ENTER, 100);
+    bench.key(CTRL, Motion::Press, 200);
+    for (code, ms) in [(C, 300), (A, 400)] {
+        bench.tap(code, ms);
+        bench.look(ms + 60);
+    }
+    assert_eq!(bench.live_keys(), ["Enter", "Ctrl+C", "Ctrl+A"]);
+    bench.act(|core| core.pause(500 * MS));
+    bench.act(|core| core.pause(250 * MS));
+    let emptied = bench.feed.drain();
+    assert_eq!(emptied.len(), 2);
+    for live in emptied {
+        assert!(matches!(live, Live::Keys(item) if item.text.is_empty() && item.closed));
+    }
+    assert_eq!(key_texts(&bench.finish(&CaptureClock::new(0))), ["Enter"]);
+}
+
+/// A notice of a pause that is older than the last one, which is over: its
+/// pause has not come yet, and the release of Ctrl was cut off.
+#[test]
+fn a_close_earlier_than_the_last_pause_still_needs_one_of_its_own() {
+    let mut bench = Bench::new(KeyDisplay::Shortcuts);
+    let resume = |bench: &Bench, ms: u64| lock(&bench.core).resume(ms * MS);
+    bench.act(|core| core.pause(100 * MS));
+    assert!(resume(&bench, 150));
+    bench.key(CTRL, Motion::Press, 170);
+    bench.feed.cutoff().close(90 * MS);
+    bench.key(CTRL, Motion::Release, 190);
+    assert!(!resume(&bench, 200));
+    bench.tap(A, 210);
+    bench.look(300);
+    bench.act(|core| core.pause(90 * MS));
+    assert!(resume(&bench, 310));
+    bench.tap(A, 320);
+    bench.look(400);
+    assert_eq!(bench.live_keys(), [""; 0]);
+    assert_eq!(key_texts(&bench.finish(&CaptureClock::new(0))), [""; 0]);
+}
+
+/// Saving cannot be undone, and a pause can still turn out to have come
+/// sooner, also one that is over.
+#[test]
+fn a_snapshot_leaves_out_the_end_of_a_span_that_is_over_too() {
+    let mut bench = Bench::new(KeyDisplay::Shortcuts);
+    for ms in [400, 900] {
+        bench.tap(ENTER, ms);
+        bench.look(ms + 60);
+    }
+    bench.act(|core| core.pause(1_000 * MS));
+    bench.act(|core| core.resume(1_050 * MS));
+    let saved = |ms: u64| {
+        let copy = lock(&bench.core).copy(ms * MS);
+        key_texts(&copy.collect(&CaptureClock::new(0))).concat()
+    };
+    assert_eq!(saved(600), "Enter");
+    assert_eq!(saved(1_100), "Enter ×2");
+}
+
+/// niri swapped Ctrl and Caps Lock at 0 ms, and only tells at 100 ms.
+#[test]
+fn a_keymap_told_of_late_still_comes_before_the_chord() {
+    struct Slow(Cell<u64>);
+    impl Witness for Slow {
+        fn now_ns(&self) -> u64 {
+            62 * MS
+        }
+        fn ask(&self) -> Option<u64> {
+            self.0.set(self.0.get() + 1);
+            Some(self.0.get())
+        }
+        fn is_down(&self, _: u32, _: u16) -> Option<bool> {
+            Some(true)
+        }
+    }
+    for changes in [true, false] {
+        let mut bench = Bench::new(KeyDisplay::Shortcuts);
+        bench.key(CTRL, Motion::Press, 10);
+        bench.key(A, Motion::Press, 30);
+        let slow = Slow(Cell::new(0));
+        let mut look = |ms: u64| {
+            let reader = &mut bench.reader;
+            reader.take(&mut Batch::default(), ms * MS, &slow);
+            bench.feed.drain().len()
+        };
+        assert_eq!(look(64) + look(99), 0);
+        if changes {
+            let swapped = announced("us", "", "ctrl:swapcaps");
+            lock(&bench.core).keymap_changed(Ok(swapped), 100 * MS);
+        }
+        lock(&bench.core).answered = 1;
+        assert_eq!(look(101) + look(400), usize::from(!changes));
+        assert_eq!(slow.0.get(), 1);
+    }
 }
 
 /// The other thread needs no lock: here the core is locked all along.
@@ -1024,6 +1136,8 @@ struct Pressed {
     stamped_ns: u64,
     /// Super, Ctrl, Alt and Shift, as they were then.
     mods: [bool; 4],
+    /// The same, by the keys that somebody really held.
+    really: [bool; 4],
     /// What it is called in a shortcut.
     name: Option<String>,
     types: bool,
@@ -1053,13 +1167,18 @@ impl Compositor {
         };
     }
 
-    fn press(&mut self, code: u16, stamped_ns: u64) {
+    /// `held` is what is down on every keyboard, also where niri cannot hear.
+    fn press(&mut self, code: u16, stamped_ns: u64, held: &[u16]) {
         let mods = [
             ("Mod4", Modifier::Super),
             ("Control", Modifier::Ctrl),
             ("Mod1", Modifier::Alt),
             ("Shift", Modifier::Shift),
         ];
+        let really = mods.map(|(_, modifier)| {
+            let mut held = held.iter();
+            held.any(|code| self.keymap.modifier(*code) == Some(modifier))
+        });
         let mods = mods.map(|(name, modifier)| {
             let effective = xkbcommon::xkb::STATE_MODS_EFFECTIVE;
             let mut again = self.stale.iter().filter(|(_, again)| **again);
@@ -1070,6 +1189,7 @@ impl Compositor {
             code,
             stamped_ns,
             mods,
+            really,
             name: match code {
                 ENTER => self.keymap.named(code).map(str::to_owned),
                 code => self.keymap.chord_key(code, 0),
@@ -1102,20 +1222,52 @@ struct Board {
     stamped_ns: u64,
     /// With when each arrives; `Err` is the loss of a device's events.
     queue: VecDeque<(u64, Result<KeyInput, u32>)>,
+    /// Another program has it to itself: neither niri nor the recorder hears.
+    grabbed: bool,
+    /// What went up unheard, and when.
+    let_go: Vec<(u16, u64)>,
 }
 
 impl Board {
-    fn toggle(&mut self, code: u16, stamped_ns: u64, niri: &mut Compositor) -> Motion {
+    fn new(device: u32) -> Self {
+        Self {
+            device,
+            down: Vec::new(),
+            stamped_ns: 0,
+            queue: VecDeque::new(),
+            grabbed: false,
+            let_go: Vec::new(),
+        }
+    }
+
+    fn toggle(
+        &mut self,
+        code: u16,
+        stamped_ns: u64,
+        niri: &mut Compositor,
+        held: &[u16],
+    ) -> Option<Motion> {
         match self.down.iter().position(|down| *down == code) {
             Some(index) => {
                 self.down.swap_remove(index);
-                niri.release(code);
-                Motion::Release
+                if self.grabbed {
+                    self.let_go.push((code, stamped_ns));
+                } else {
+                    niri.release(code);
+                }
+                Some(Motion::Release)
             }
             None => {
+                // Nobody presses again at once what they let go of.
+                let recent = |&(up, at): &(u16, u64)| up == code && stamped_ns < at + 300 * MS;
+                if self.let_go.iter().any(recent) {
+                    return None;
+                }
                 self.down.push(code);
-                niri.press(code, stamped_ns);
-                Motion::Press
+                if !self.grabbed {
+                    niri.press(code, stamped_ns, held);
+                }
+                Some(Motion::Press)
             }
         }
     }
@@ -1130,8 +1282,121 @@ impl Board {
     }
 }
 
+/// What the compositor sends, in order.
+enum Sent {
+    Keymap(String),
+    Answer(u64),
+}
+
+/// The connection to the compositor, and the keyboards' own word on their keys.
+#[derive(Default)]
+struct Outside {
+    now: Cell<u64>,
+    /// How long what is sent now takes to be heard.
+    delay: Cell<u64>,
+    asked: Cell<u64>,
+    /// With when each is heard.
+    sent: RefCell<VecDeque<(u64, Sent)>>,
+    down: RefCell<Vec<(u32, Vec<u16>)>>,
+}
+
+impl Outside {
+    fn send(&self, sent: Sent) {
+        let mut queue = self.sent.borrow_mut();
+        let last = queue.back().map_or(0, |(at, _)| *at);
+        queue.push_back((last.max(self.now.get() + self.delay.get()), sent));
+    }
+
+    fn heard(&self) -> Option<(u64, Sent)> {
+        let mut queue = self.sent.borrow_mut();
+        queue.pop_front_if(|(at, _)| *at <= self.now.get())
+    }
+}
+
+impl Witness for Outside {
+    fn now_ns(&self) -> u64 {
+        self.now.get()
+    }
+
+    fn ask(&self) -> Option<u64> {
+        self.asked.set(self.asked.get() + 1);
+        self.send(Sent::Answer(self.asked.get()));
+        Some(self.asked.get())
+    }
+
+    fn is_down(&self, device: u32, code: u16) -> Option<bool> {
+        let down = self.down.borrow();
+        let (_, down) = down.iter().find(|(known, _)| *known == device)?;
+        Some(down.contains(&code))
+    }
+}
+
+/// What may be known of, going by every close and resume there was.
+#[derive(Clone, Default)]
+struct Spans(Vec<(u64, u64)>);
+
+impl Spans {
+    fn hold(&self, at_ns: u64) -> bool {
+        let mut spans = self.0.iter();
+        spans.any(|&(from, to)| at_ns >= from + 2 * MS && at_ns.saturating_add(2 * MS) <= to)
+    }
+
+    /// For times that were cut to a millisecond.
+    fn hold_ms(&self, ms: u64) -> bool {
+        self.hold(ms * MS) || self.hold((ms + 1) * MS)
+    }
+
+    fn cut(&mut self, at_ns: u64) {
+        self.0 = until(&self.0, at_ns);
+    }
+}
+
+/// What the test's two threads share.
+struct Common {
+    now: AtomicU64,
+    spans: Mutex<Spans>,
+    over: AtomicBool,
+}
+
+impl Common {
+    /// What the feed hands out has to be allowed before or after, as both can
+    /// change meanwhile.
+    fn drain(&self, feed: &LiveFeed) -> Vec<Live> {
+        let before = lock(&self.spans).clone();
+        let live = feed.drain();
+        let after = lock(&self.spans).clone();
+        for live in &live {
+            let at_ns = match live {
+                Live::Keys(item) if !item.text.is_empty() => item.last_ns,
+                Live::DrawKey {
+                    pressed: true,
+                    at_ns,
+                } => *at_ns,
+                _ => continue,
+            };
+            let allowed = before.hold(at_ns) || after.hold(at_ns);
+            assert!(allowed, "handed out {at_ns} from a pause: {:?}", after.0);
+        }
+        live
+    }
+
+    /// Saves and reads as other threads do, for as long as the test runs.
+    fn keep_reading(&self, core: &Mutex<Core>, feed: &LiveFeed) -> (Vec<Live>, Vec<Collected>) {
+        let (mut shown, mut saved) = (Vec::new(), Vec::new());
+        let clock = CaptureClock::new(0);
+        while !self.over.load(SeqCst) {
+            shown.extend(self.drain(feed));
+            let settled_ns = self.now.load(SeqCst).saturating_sub(WITHDRAWABLE_NS);
+            let copy = lock(core).copy(settled_ns);
+            saved.push(copy.collect(&clock));
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        (shown, saved)
+    }
+}
+
 /// Everything that types, and what of it is still on its way to the recorder.
-struct World {
+struct World<'a> {
     bench: Bench,
     display: KeyDisplay,
     niri: Compositor,
@@ -1140,13 +1405,17 @@ struct World {
     unread: Option<Vec<u16>>,
     /// Whether the recorder knows of that one.
     unseen: bool,
-    /// Keymaps niri has changed to, with when it tells.
-    keymaps: VecDeque<(u64, String)>,
+    outside: Outside,
     now: u64,
+    common: &'a Common,
+    /// Pauses that the recorder has been told of only by `close`.
+    pauses: VecDeque<u64>,
+    /// The latest of those with no pause as late yet.
+    open_ended: Option<u64>,
     shown: Vec<Live>,
 }
 
-impl World {
+impl World<'_> {
     /// Lets the recorder look at every keyboard: only after that can anything
     /// be decided.
     fn look(&mut self) {
@@ -1155,27 +1424,28 @@ impl World {
             unseen: self.unseen,
             ..Batch::default()
         };
+        let down = self.boards.iter();
+        let down = down.map(|board| (board.device, board.down.clone()));
+        self.outside.down.replace(down.collect());
         for board in &mut self.boards {
-            while board.queue.front().is_some_and(|(at, _)| *at <= self.now) {
-                batch
-                    .inputs
-                    .extend(match board.queue.pop_front().unwrap().1 {
-                        Err(device) => Some(Input::Lost {
-                            device,
-                            at_ns: self.now,
-                        }),
-                        // As the decoder has it.
-                        Ok(key) if self.display == KeyDisplay::Off && key.code != RIGHT_CTRL => {
-                            (key.motion == Motion::Press).then_some(Input::AnotherKey {
-                                types: true,
-                                at_ns: key.at_ns,
-                            })
-                        }
-                        Ok(key) => Some(Input::Key(key)),
-                    });
+            while let Some((_, event)) = board.queue.pop_front_if(|(at, _)| *at <= self.now) {
+                batch.inputs.extend(match event {
+                    Err(device) => Some(Input::Lost {
+                        device,
+                        at_ns: self.now,
+                    }),
+                    // As the decoder has it.
+                    Ok(key) if self.display == KeyDisplay::Off && key.code != RIGHT_CTRL => {
+                        (key.motion == Motion::Press).then_some(Input::AnotherKey {
+                            types: true,
+                            at_ns: key.at_ns,
+                        })
+                    }
+                    Ok(key) => Some(Input::Key(key)),
+                });
             }
         }
-        self.bench.reader.take(&mut batch, self.now);
+        self.bench.reader.take(&mut batch, self.now, &self.outside);
     }
 
     /// The reader wakes by itself when something can be decided, and then
@@ -1187,13 +1457,60 @@ impl World {
             let next = next_ns(&mut self.bench);
             assert!(next.is_none_or(|next| next + MARGIN_NS > self.now));
         }
-        self.shown.extend(self.bench.feed.drain());
+        self.shown.extend(self.common.drain(&self.bench.feed));
     }
 
-    fn hear_of_keymaps(&mut self) {
-        while self.keymaps.front().is_some_and(|(at, _)| *at <= self.now) {
-            let (at, keymap) = self.keymaps.pop_front().unwrap();
-            self.bench.act(|core| core.keymap_changed(Ok(keymap), at));
+    fn advance(&mut self, by_ns: u64) {
+        self.now += by_ns;
+        self.outside.now.set(self.now);
+        self.common.now.store(self.now, SeqCst);
+        let mut answered = false;
+        while let Some((at, sent)) = self.outside.heard() {
+            match sent {
+                Sent::Keymap(keymap) => {
+                    self.bench.act(|core| core.keymap_changed(Ok(keymap), at));
+                }
+                Sent::Answer(number) => {
+                    self.bench.act(|core| core.answered = number);
+                    answered = true;
+                }
+            }
+        }
+        if answered {
+            self.look();
+        }
+    }
+
+    fn held(&self) -> Vec<u16> {
+        let boards = self.boards.iter().flat_map(|board| &board.down);
+        boards
+            .chain(self.unread.iter().flatten())
+            .copied()
+            .collect()
+    }
+
+    /// Something closes the recorder, as of a moment that can be past.
+    fn close(&mut self, at_ns: u64) {
+        self.bench.feed.cutoff().close(at_ns);
+        lock(&self.common.spans).cut(at_ns);
+        self.pauses.push_back(at_ns);
+        self.open_ended = self.open_ended.max(Some(at_ns));
+    }
+
+    fn pause(&mut self) {
+        if let Some(at_ns) = self.pauses.pop_front() {
+            self.bench.act(|core| core.pause(at_ns));
+            lock(&self.common.spans).cut(at_ns);
+            self.open_ended = self.open_ended.filter(|closed| *closed > at_ns);
+        }
+    }
+
+    fn resume(&mut self) {
+        let resumed = lock(&self.bench.core).resume(self.now);
+        assert_eq!(resumed, self.open_ended.is_none());
+        let mut spans = lock(&self.common.spans);
+        if resumed && spans.0.last().is_none_or(|(_, to)| *to != u64::MAX) {
+            spans.0.push((self.now, u64::MAX));
         }
     }
 }
@@ -1210,75 +1527,146 @@ const LAYOUTS: [(&str, &str, &str); 8] = [
 ];
 
 /// Two keyboards type at random, at intervals from nothing to a tenth of a
-/// second, while recordings pause, events get lost, keyboards come and go with
-/// keys held, one of them unreadable, niri changes its keymap, and everything
-/// arrives late and in any order. Whatever is shown is then checked against
-/// what niri made of the same keys.
-fn check(display: KeyDisplay, (layout, variant, options): (&str, &str, &str)) {
-    let own = announced(layout, variant, options);
-    let other = if options.is_empty() {
+/// second, while events get lost, keyboards come and go with keys held, one of
+/// them unreadable, other programs grab them, niri changes its keymap, and
+/// everything arrives late and in any order, the compositor's word by up to
+/// half a second. Pauses are told of as late as that too, and an earlier one
+/// can follow. Whatever is shown is then checked against what niri made of the
+/// same keys and who held which, and what a second thread read and saved
+/// against the pauses.
+fn check(display: KeyDisplay, layout: (&str, &str, &str)) {
+    let own = announced(layout.0, layout.1, layout.2);
+    let other = if layout.2.is_empty() {
         announced("us,ru", "", "ctrl:swapcaps")
     } else {
         announced("br", "thinkpad", "")
     };
     let keymaps = [own.clone(), other, own, a_programs_own()];
     let shown: usize = (1..=8)
-        .map(|seed| interleave(&mut Random(seed), display, &keymaps))
+        .map(|seed| {
+            let _named = Named(display, layout, seed);
+            interleave(&mut Random(seed), display, &keymaps)
+        })
         .sum();
-    assert!(shown > 40, "only {shown} shown on {layout} {variant}");
+    assert!(shown > 40, "only {shown} shown on {layout:?}");
+}
+
+/// Says which run it was if that fails.
+struct Named<'a>(KeyDisplay, (&'a str, &'a str, &'a str), u64);
+
+impl Drop for Named<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "failed with {:?}, layout {:?}, seed {}",
+                self.0, self.1, self.2
+            );
+        }
+    }
+}
+
+fn check_all(display: KeyDisplay) {
+    std::thread::scope(|scope| {
+        for layout in LAYOUTS {
+            scope.spawn(move || check(display, layout));
+        }
+    });
 }
 
 #[test]
 fn no_interleaving_shows_or_keeps_a_character_typed_without_a_modifier() {
-    std::thread::scope(|scope| {
-        for layout in LAYOUTS {
-            scope.spawn(move || check(KeyDisplay::Shortcuts, layout));
-        }
-    });
+    check_all(KeyDisplay::Shortcuts);
 }
 
 #[test]
 fn with_keys_off_only_a_draw_key_that_types_nothing_shows() {
-    std::thread::scope(|scope| {
-        for layout in LAYOUTS {
-            scope.spawn(move || check(KeyDisplay::Off, layout));
-        }
-    });
+    check_all(KeyDisplay::Off);
 }
 
-/// How many chords or draw keys showed.
-fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -> usize {
-    let mut world = World {
-        bench: Bench::with(display, Ok(keymaps[0].clone())),
-        display,
-        niri: Compositor::new(&keymaps[0]),
-        boards: [1, 2].map(|device| Board {
-            device,
-            down: Vec::new(),
-            stamped_ns: 0,
-            queue: VecDeque::new(),
-        }),
-        unread: None,
-        unseen: false,
-        keymaps: VecDeque::new(),
-        now: 100 * MS,
-        shown: Vec::new(),
-    };
-    world.bench.act(|core| core.resume(0));
-    let mut devices = 2;
-    let mut spans = vec![(0, u64::MAX)];
-    let modifier = |random: &mut Random| MODIFIERS[random.below(9) as usize];
+#[test]
+fn nothing_typed_in_a_pause_shows_or_is_saved_with_all_keys_on() {
+    check_all(KeyDisplay::All);
+}
 
+/// How many items or draw keys showed.
+fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -> usize {
+    let bench = Bench::with(display, Ok(keymaps[0].clone()));
+    let (core, feed) = (Arc::clone(&bench.core), bench.feed.clone());
+    let common = Common {
+        now: AtomicU64::new(0),
+        spans: Mutex::default(),
+        over: AtomicBool::new(false),
+    };
+    /// Lets the other thread end, whatever happens.
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+    std::thread::scope(|scope| {
+        let reading = scope.spawn(|| common.keep_reading(&core, &feed));
+        let over = Over(&common.over);
+        let mut world = World {
+            bench,
+            display,
+            niri: Compositor::new(&keymaps[0]),
+            boards: [Board::new(1), Board::new(2)],
+            unread: None,
+            unseen: false,
+            outside: Outside::default(),
+            now: 0,
+            common: &common,
+            pauses: VecDeque::new(),
+            open_ended: None,
+            shown: Vec::new(),
+        };
+        world.resume();
+        world.advance(600 * MS);
+        run(random, &mut world, keymaps);
+        drop(over);
+        let (shown, saved) = reading.join().unwrap();
+        world.shown.extend(shown);
+        judge(world, &saved)
+    })
+}
+
+fn run(random: &mut Random, world: &mut World<'_>, keymaps: &[String; 4]) {
+    let mut devices = 2;
+    let modifier = |random: &mut Random| MODIFIERS[random.below(9) as usize];
     for _ in 0..2_500 {
-        world.now += match random.below(6) {
+        let by_ns = match random.below(6) {
             0 => 0,
             1 => 1_000,
             2 => 1_000 * random.below(3_000),
             3 | 4 => MS * random.below(12),
             _ => MS * random.below(100),
         };
-        world.hear_of_keymaps();
+        world.advance(by_ns);
         let now = world.now;
+        // The draw key does not wait for the compositor's word.
+        world
+            .outside
+            .delay
+            .set(match (world.display, random.below(60)) {
+                (KeyDisplay::Off, _) => 0,
+                (_, 0) => MS * random.below(500),
+                _ => 1_000 * random.below(3_000),
+            });
+        let held = world.held();
+        match random.below(60) {
+            0 => {
+                let back = match random.below(3) {
+                    0 => 0,
+                    1 => MS * random.below(20),
+                    _ => MS * random.below(500),
+                };
+                world.close(now - back);
+            }
+            1..=20 => world.pause(),
+            21..=24 => world.resume(),
+            _ => {}
+        }
         let board = &mut world.boards[random.below(2) as usize];
         let niri = &mut world.niri;
         let arrives = |random: &mut Random| now + 1_000 * random.below(25_000);
@@ -1286,14 +1674,10 @@ fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -
             0 | 1 => {
                 let keymap = &keymaps[random.below(4) as usize];
                 niri.set_keymap(keymap);
-                // The draw key does not wait long enough for a late word.
-                let late = match display {
-                    KeyDisplay::Off => 0,
-                    _ => arrives(random) - now,
-                };
-                let last = world.keymaps.back().map_or(0, |(at, _)| *at);
-                let at = last.max(now + late);
-                world.keymaps.push_back((at, keymap.clone()));
+                if world.display != KeyDisplay::Off && random.one_in(2) {
+                    world.outside.delay.set(MS * random.below(500));
+                }
+                world.outside.send(Sent::Keymap(keymap.clone()));
             }
             2 => match world.unread.take() {
                 None => world.unread = Some(Vec::new()),
@@ -1307,43 +1691,35 @@ fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -
                         Some(index) => niri.release(down.swap_remove(index)),
                         None => {
                             down.push(code);
-                            niri.press(code, now);
+                            niri.press(code, now, &held);
                         }
                     }
                 }
             }
+            31..=36 => board.grabbed = !board.grabbed,
             _ => {}
         }
         match random.below(40) {
             0 => {
-                let paused = spans.last().is_some_and(|span| span.1 != u64::MAX);
-                if paused {
-                    spans.push((now, u64::MAX));
-                    world.bench.act(|core| core.resume(now));
-                } else {
-                    spans.last_mut().unwrap().1 = now;
-                    world.bench.act(|core| core.pause(now));
+                board.lose(arrives(random));
+                for _ in 0..random.below(4) {
+                    board.toggle(modifier(random), now, niri, &held);
                 }
             }
             1 => {
-                board.lose(arrives(random));
-                for _ in 0..random.below(4) {
-                    board.toggle(modifier(random), now, niri);
-                }
-            }
-            2 => {
                 for code in std::mem::take(&mut board.down) {
                     niri.release(code);
                 }
                 board.lose(arrives(random));
                 devices += 1;
                 board.device = devices;
+                board.grabbed = false;
                 // It comes back with something already held.
                 if random.one_in(2) {
-                    board.toggle(modifier(random), now, niri);
+                    board.toggle(modifier(random), now, niri, &held);
                 }
             }
-            3..=14 => world.look(),
+            2..=14 => world.look(),
             choice => {
                 let code = match choice {
                     15..=27 => TYPED[random.below(4) as usize],
@@ -1355,51 +1731,59 @@ fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -
                 let late = now - 1_000 * random.below(2_000);
                 let at_ns = late.max(board.stamped_ns) / 1_000 * 1_000;
                 board.stamped_ns = at_ns;
-                let motion = board.toggle(code, at_ns, niri);
-                let mut at = arrives(random);
-                if let Some((last, _)) = board.queue.back() {
-                    at = at.max(*last);
-                }
-                board.queue.push_back((
-                    at,
-                    Ok(KeyInput {
+                let motion = board.toggle(code, at_ns, niri, &held);
+                if let Some(motion) = motion.filter(|_| !board.grabbed) {
+                    let mut at = arrives(random);
+                    if let Some((last, _)) = board.queue.back() {
+                        at = at.max(*last);
+                    }
+                    let key = KeyInput {
                         device: board.device,
                         code,
                         motion,
                         at_ns,
-                    }),
-                ));
+                    };
+                    board.queue.push_back((at, Ok(key)));
+                }
             }
         }
         world.wake();
     }
-    world.now += 200 * MS;
-    world.hear_of_keymaps();
-    world.look();
-    world.wake();
+    for _ in 0..4 {
+        world.advance(300 * MS);
+        world.look();
+        world.wake();
+    }
+}
+
+fn judge(world: World<'_>, saved: &[Collected]) -> usize {
     let keys = world.bench.reader.keys.as_ref();
     assert!(
-        !keys.is_some_and(remembers_typing),
+        world.display != KeyDisplay::Shortcuts || !keys.is_some_and(remembers_typing),
         "something typed is still kept"
     );
-    let recorded = |at: u64| {
-        let mut spans = spans.iter();
-        spans.any(|&(from, to)| at >= from + 2 * MS && at + 2 * MS <= to)
-    };
+    let spans = lock(&world.common.spans).clone();
+    let recorded = lock(&world.bench.core).copy(world.now);
+    let end = recorded.collect(&CaptureClock::new(0));
+    for event in saved.iter().chain([&end]).flat_map(|c| &c.events) {
+        let Event::Keys { t, t1, .. } = event else {
+            continue;
+        };
+        let kept = spans.hold_ms(*t) && spans.hold_ms(*t1);
+        assert!(kept, "saved {t} to {t1} from a pause: {:?}", spans.0);
+    }
     let pressed = |at: u64| {
-        world
-            .niri
-            .pressed
-            .iter()
-            .filter(move |p| p.stamped_ns == at)
+        let pressed = world.niri.pressed.iter();
+        pressed.filter(move |p| p.stamped_ns == at)
     };
     let mut count = 0;
     for live in world.shown {
         match live {
-            Live::Keys(item) => {
-                assert!(display == KeyDisplay::Shortcuts, "a key with keys off");
+            Live::Keys(item) if world.display == KeyDisplay::Shortcuts => {
+                if item.text.is_empty() {
+                    continue;
+                }
                 let at = item.last_ns;
-                assert!(recorded(at), "shown from a pause or its edge");
                 let (mods, key) = item.text.rsplit_once('+').unwrap_or(("", &item.text));
                 let said = ["Super", "Ctrl", "Alt", "Shift"];
                 let said = said.map(|name| mods.split('+').any(|m| m == name));
@@ -1408,23 +1792,34 @@ fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -
                     count += 1;
                 }
                 let explained = pressed(at).any(|pressed| {
-                    let mut mods = said.iter().zip(pressed.mods);
+                    // A named key by itself does not wait to hear whether the
+                    // keymap has just changed.
+                    if item.text == "Enter" {
+                        return pressed.code == ENTER;
+                    }
+                    let was = pressed.mods.iter().zip(pressed.really);
+                    let mut mods = said.iter().zip(was.map(|(niri, really)| *niri && really));
                     pressed.name.as_deref() == Some(key) && mods.all(|(said, was)| !said || was)
                 });
                 let near = world.niri.pressed.iter();
                 let near = near.filter(|p| p.stamped_ns.abs_diff(at) < 400 * MS);
-                let near: Vec<_> = near.map(|p| (p.code, p.stamped_ns, p.mods)).collect();
+                let near: Vec<_> = near
+                    .map(|p| (p.code, p.stamped_ns, p.mods, p.really))
+                    .collect();
                 assert!(
                     explained,
                     "{} at {at} was something else to niri: {near:?}",
                     item.text
                 );
             }
+            Live::Keys(_) => {
+                assert!(world.display == KeyDisplay::All, "a key with keys off");
+                count += 1;
+            }
             Live::DrawKey {
                 pressed: true,
                 at_ns,
-            } if display == KeyDisplay::Off => {
-                assert!(recorded(at_ns), "shown from a pause or its edge");
+            } if world.display == KeyDisplay::Off => {
                 let silent = |p: &Pressed| p.code == RIGHT_CTRL && !p.types;
                 assert!(pressed(at_ns).any(silent), "a draw key that types");
                 count += 1;
@@ -1652,17 +2047,32 @@ fn live_session() {
     println!("warnings {:?}", collector.warnings());
     println!("ready");
     let feed = collector.feed();
+    let (wake, woken) = mpsc::channel();
+    feed.set_waker(Arc::new(move || {
+        let _ = wake.send(());
+    }));
     let (mut moves, mut items) = (0, 0);
+    // How long after a chord its label is there.
+    let mut later_ms = Vec::new();
+    let mut known = 0;
     let stop = std::env::var_os("CAPTURE_INPUT_STOP").map(PathBuf::from);
-    for _ in 0..seconds * 20 {
+    let end = std::time::Instant::now() + Duration::from_secs(seconds);
+    while std::time::Instant::now() < end {
         if stop.as_ref().is_some_and(|stop| stop.exists()) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let _ = woken.recv_timeout(Duration::from_millis(50));
+        let now_ns = monotonic_ns();
         for live in feed.drain() {
             match live {
                 Live::Pointer(Some(_)) => moves += 1,
-                Live::Keys(_) => items += 1,
+                Live::Keys(item) => {
+                    items += 1;
+                    if item.id > known {
+                        known = item.id;
+                        later_ms.push((now_ns - item.last_ns) as f64 / MS as f64);
+                    }
+                }
                 other => println!("live {other:?}"),
             }
         }
@@ -1670,6 +2080,12 @@ fn live_session() {
     let warnings = collector.warnings();
     let collected = collector.stop(&CaptureClock::new(started));
     println!("moves {moves} key items {items}");
+    later_ms.sort_by(f64::total_cmp);
+    if let (Some(first), Some(last)) = (later_ms.first(), later_ms.last()) {
+        let middle = later_ms[later_ms.len() / 2];
+        let count = later_ms.len();
+        println!("labels after {first:.1} {middle:.1} {last:.1} ms, of {count}");
+    }
     println!("warnings by the end {warnings:?}");
     println!("cursor samples {}", collected.cursor.len());
     for snapshot in &collected.windows {
