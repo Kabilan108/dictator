@@ -6,6 +6,7 @@
 //! with a warning.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -147,8 +148,8 @@ pub fn build(
         .is_some();
 
     step("Choosing frames", None);
-    let analysis = sampler
-        .finish(&session, &transcript)
+    let analysis = catch_unwind(AssertUnwindSafe(|| sampler.finish(&session, &transcript)))
+        .unwrap_or_else(|_| Err(anyhow!("the analysis crashed")))
         .unwrap_or_else(|error| {
             warn!(err = %format!("{error:#}"), "capture analysis failed");
             warnings.push(format!("The recording could not be analysed: {error:#}"));
@@ -197,6 +198,9 @@ pub fn build(
             None => {
                 annotation.keyframes.clear();
                 annotation.autocrop = None;
+                for mark in &mut annotation.marks {
+                    mark.frame = None;
+                }
             }
         }
     }
@@ -590,7 +594,7 @@ mod tests {
     impl Sampler for Broken {
         fn push(&mut self, _: &Frame) {}
         fn finish(self: Box<Self>, _: &Session, _: &Transcript) -> Result<Analysis> {
-            bail!("nothing to see")
+            panic!("nothing to see")
         }
     }
 
@@ -637,7 +641,7 @@ mod tests {
         );
 
         let no_analysis = run(&Screen, &Broken, Reply::ok(r#"{"text":"look here"}"#));
-        assert!(no_analysis.warnings[0].contains("nothing to see"));
+        assert!(no_analysis.warnings[0].contains("the analysis crashed"));
         assert_eq!(no_analysis.annotation.keyframes.len(), 1);
         assert_eq!(no_analysis.annotation.strokes.len(), 3);
         assert!(no_analysis.clipboard.contains("look"));
