@@ -1,14 +1,373 @@
 //! Records an output region and audio to a movie, and reads movies back.
+//!
+//! [`Recorder::start`] returns once the encoder is open. The recording starts
+//! with its first picture, which [`Event::Started`] announces. Three kinds of
+//! thread do the work: one asks the compositor for pictures (`screen`), one
+//! per audio source reads `parec` (`audio`), and one puts both on capture time
+//! and encodes them (`engine`).
 
+mod audio;
 mod decode;
+mod engine;
 mod export;
 mod ffi;
 mod movie;
+mod narration;
+mod screen;
 mod video;
 
 #[cfg(test)]
 mod tests;
 
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, PoisonError};
+use std::thread::JoinHandle;
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use self::audio::{Listener, Source};
+use self::engine::{Engine, Input, Parts, SharedClock, abandoned};
+use self::movie::{AudioFormat, Movie};
+use self::narration::Narration;
+use self::screen::{Control, Screen};
+use self::video::VideoFormat;
+use super::clock::{CaptureClock, monotonic_ns};
+use super::model::Target;
+
 pub use decode::{AudioInfo, MovieInfo, frames_at, frames_every, probe};
 pub use export::export;
 pub use video::Encoder;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// The most pictures a second; a still screen gives fewer.
+    pub fps: u32,
+    pub microphone: bool,
+    pub desktop_audio: bool,
+    pub cursor: bool,
+    /// Tried in order until one opens.
+    pub encoders: Vec<Encoder>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            fps: 60,
+            microphone: false,
+            desktop_audio: false,
+            cursor: true,
+            encoders: Encoder::ALL.to_vec(),
+        }
+    }
+}
+
+/// Files to write; neither may exist yet.
+#[derive(Clone, Debug)]
+pub struct Outputs {
+    pub movie: PathBuf,
+    /// The microphone as 16 kHz mono WAV; unused without a microphone.
+    pub narration: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The first picture, at this `CLOCK_MONOTONIC` time: capture time zero.
+    Started { start_ns: u64 },
+    /// Something is missing, but the recording goes on.
+    Warning(String),
+    /// Nothing more is recorded. `stop` still returns what there is.
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioRole {
+    Mixed,
+    Desktop,
+    Microphone,
+}
+
+/// One audio track of the movie, as meeting commands expect to be told.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioTrack {
+    /// Counts audio tracks only.
+    pub index: usize,
+    pub role: AudioRole,
+    pub sources: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Recording {
+    pub movie: PathBuf,
+    pub narration: Option<PathBuf>,
+    pub duration_ms: u64,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub encoder: Encoder,
+    pub audio_tracks: Vec<AudioTrack>,
+    /// Pictures in the movie, repeats of a still screen included.
+    pub pictures: u64,
+    /// Refreshes missed because the encoder was behind.
+    pub dropped: u64,
+    /// Converts event times to the movie's.
+    pub clock: CaptureClock,
+    /// Why the recording ended before `stop`, if it did.
+    pub ended_early: Option<String>,
+}
+
+/// A recording in progress. Dropping it stops it and keeps the movie.
+pub struct Recorder {
+    clock: SharedClock,
+    control: Arc<Control>,
+    inputs: Sender<Input>,
+    engine: Option<JoinHandle<Result<Option<Recording>>>>,
+}
+
+impl Recorder {
+    /// Starts recording `target.frame` of `target.output`, or all of the
+    /// output when the mode is `Display` and the frame empty.
+    pub fn start(
+        target: &Target,
+        options: &Options,
+        outputs: Outputs,
+    ) -> Result<(Self, Receiver<Event>)> {
+        let screen = Screen::connect(target, options.cursor)?;
+        let size = screen.size();
+        let sources: Vec<Source> = [
+            (options.desktop_audio, Source::Desktop),
+            (options.microphone, Source::Microphone),
+        ]
+        .into_iter()
+        .filter_map(|(wanted, source)| wanted.then_some(source))
+        .collect();
+        let layout = audio_layout(&sources);
+
+        create_private(&outputs.movie)
+            .with_context(|| format!("create {}", outputs.movie.display()))?;
+        let mut created = Created(vec![outputs.movie.clone()]);
+        let movie = Movie::create(
+            &outputs.movie,
+            VideoFormat {
+                width: size.0,
+                height: size.1,
+                pixels: screen.pixels()?,
+                fps: options.fps,
+            },
+            &options.encoders,
+            &layout.iter().map(AudioTrack::format).collect::<Vec<_>>(),
+        )?;
+        let narration = match outputs.narration.filter(|_| options.microphone) {
+            Some(path) => {
+                let narration = Narration::create(&path)?;
+                created.0.push(path.clone());
+                Some((narration, path))
+            }
+            None => None,
+        };
+
+        let (inputs, engine_inputs) = channel();
+        let (events, receiver) = channel();
+        let clock = SharedClock::default();
+        let control = Control::new()?;
+        let screen = {
+            let (inputs, control, fps) = (inputs.clone(), Arc::clone(&control), options.fps);
+            std::thread::Builder::new()
+                .name("capture-screen".into())
+                .spawn(move || {
+                    let result = screen.run(fps, &control, |picture| {
+                        let _ = inputs.send(Input::Picture(picture));
+                    });
+                    let _ = inputs.send(Input::ScreenEnded(result));
+                })
+                .context("could not start the capture thread")?
+        };
+        // From here on an early return has to stop the capture thread.
+        let started = sources
+            .iter()
+            .map(|&source| {
+                let inputs = inputs.clone();
+                Listener::start(source, move |heard| {
+                    let _ = inputs.send(Input::Heard(source, heard));
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+            .and_then(|listeners| {
+                let engine = Engine::new(Parts {
+                    movie,
+                    movie_path: outputs.movie,
+                    narration,
+                    size,
+                    layout,
+                    sources,
+                    clock: Arc::clone(&clock),
+                    control: Arc::clone(&control),
+                    listeners,
+                    screen,
+                    events,
+                    inputs: engine_inputs,
+                });
+                std::thread::Builder::new()
+                    .name("capture-encode".into())
+                    .spawn(move || engine.run())
+                    .context("could not start the encoding thread")
+            });
+        let engine = match started {
+            Ok(engine) => engine,
+            Err(err) => {
+                control.stop();
+                return Err(err);
+            }
+        };
+        created.0.clear();
+        Ok((
+            Self {
+                clock,
+                control,
+                inputs,
+                engine: Some(engine),
+            },
+            receiver,
+        ))
+    }
+
+    /// The recording's clock so far, or `None` before the first picture.
+    pub fn clock(&self) -> Option<CaptureClock> {
+        self.clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Pauses now, and returns the clock with the pause in it. Pausing twice
+    /// changes nothing.
+    pub fn pause(&self) -> Result<CaptureClock> {
+        let clock = self.change(|clock| clock.pause(monotonic_ns()))?;
+        self.control.pause();
+        Ok(clock)
+    }
+
+    /// Resumes now, and returns the clock with the whole pause in it.
+    pub fn resume(&self) -> Result<CaptureClock> {
+        let mut resumed = false;
+        let clock = self.change(|clock| {
+            resumed = clock.is_paused();
+            clock.resume(monotonic_ns());
+        })?;
+        if resumed {
+            self.control.capture();
+        }
+        Ok(clock)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut CaptureClock)) -> Result<CaptureClock> {
+        let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
+        let clock = clock.as_mut().context("the recording has not started")?;
+        change(clock);
+        Ok(clock.clone())
+    }
+
+    /// Ends the recording now and finishes its files, which can take a moment.
+    /// On an error the movie, if there is one, holds what was written.
+    pub fn stop(mut self) -> Result<Recording> {
+        self.end(Input::Stop {
+            at_ns: monotonic_ns(),
+        })?
+        .context("the recording was cancelled")
+    }
+
+    /// Ends the recording and deletes its files.
+    pub fn cancel(mut self) -> Result<()> {
+        self.end(Input::Cancel).map(drop)
+    }
+
+    fn end(&mut self, how: Input) -> Result<Option<Recording>> {
+        let engine = self.engine.take().context("the recording has ended")?;
+        let _ = self.inputs.send(how);
+        engine.join().map_err(|_| abandoned())?
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if self.engine.is_some()
+            && let Err(err) = self.end(Input::Stop {
+                at_ns: monotonic_ns(),
+            })
+        {
+            tracing::warn!(err = %err, "could not finish an abandoned recording");
+        }
+    }
+}
+
+impl AudioTrack {
+    fn format(&self) -> AudioFormat<'static> {
+        match self.role {
+            AudioRole::Mixed => AudioFormat {
+                channels: 2,
+                title: "Mix",
+            },
+            AudioRole::Desktop => AudioFormat {
+                channels: 2,
+                title: "Desktop",
+            },
+            AudioRole::Microphone => AudioFormat {
+                channels: 1,
+                title: "Microphone",
+            },
+        }
+    }
+}
+
+/// With two sources the first track is their mix, which is the one players
+/// choose; the separate tracks keep the voices apart for meeting notes.
+fn audio_layout(sources: &[Source]) -> Vec<AudioTrack> {
+    let input = |source: &Source| match source {
+        Source::Desktop => (AudioRole::Desktop, "default_output"),
+        Source::Microphone => (AudioRole::Microphone, "default_input"),
+    };
+    let mut tracks: Vec<(AudioRole, Vec<String>)> = sources
+        .iter()
+        .map(input)
+        .map(|(role, name)| (role, vec![name.to_owned()]))
+        .collect();
+    if tracks.len() > 1 {
+        let all = tracks.iter().flat_map(|(_, names)| names.clone()).collect();
+        tracks.insert(0, (AudioRole::Mixed, all));
+    }
+    tracks
+        .into_iter()
+        .enumerate()
+        .map(|(index, (role, sources))| AudioTrack {
+            index,
+            role,
+            sources,
+        })
+        .collect()
+}
+
+/// A new file only the user can read. An existing one is an error, never
+/// overwritten.
+fn create_private(path: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    ensure!(path.is_absolute(), "a recording needs an absolute path");
+    Ok(File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?)
+}
+
+/// Files made for a recording that may yet fail to start.
+struct Created(Vec<PathBuf>);
+
+impl Drop for Created {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
