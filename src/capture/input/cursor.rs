@@ -45,7 +45,7 @@ pub(super) fn display_path() -> Option<PathBuf> {
 }
 
 /// The caller keeps a clone of the socket: shutting that down is what ends a
-/// wait for a compositor that does not answer.
+/// start that a compositor does not answer.
 pub(super) fn connect(path: &Path, deadline: Deadline) -> io::Result<(Connection, UnixStream)> {
     let stream = socket::connect(path, deadline)?;
     let clone = stream.try_clone()?;
@@ -53,11 +53,12 @@ pub(super) fn connect(path: &Path, deadline: Deadline) -> io::Result<(Connection
     Ok((connection, clone))
 }
 
-/// Runs until the compositor goes away or the socket is shut down. `ready` hears
+/// Runs until `stop` is sent or the compositor goes away. `ready` hears
 /// once whether the pointer can be followed.
 pub(super) fn run(
     connection: &Connection,
     output_name: String,
+    stop: &Signal,
     ready: &Sender<Result<(), String>>,
     on_moved: OnMoved,
 ) {
@@ -75,7 +76,7 @@ pub(super) fn run(
         }
     };
     let _ = ready.send(problem.map_or(Ok(()), Err));
-    while queue.blocking_dispatch(&mut session).is_ok() {}
+    while turn(&mut queue, &mut session, stop) {}
     (session.on_moved)(None);
 }
 
@@ -135,6 +136,27 @@ fn follow(
         captures.create_pointer_cursor_session(&source, pointer, handle, ());
     source.destroy();
     Ok(())
+}
+
+/// Waits for news and hands it out; false to stop.
+fn turn(queue: &mut EventQueue<Session>, session: &mut Session, stop: &Signal) -> bool {
+    if queue.dispatch_pending(session).is_err() || queue.flush().is_err() {
+        return false;
+    }
+    let Some(guard) = queue.prepare_read() else {
+        return true;
+    };
+    let mut polled = [stop.raw(), guard.connection_fd().as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: `polled` is a valid array of two entries.
+    let ready = unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) };
+    if ready < 0 {
+        return io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+    }
+    polled[0].revents == 0 && guard.read().is_ok()
 }
 
 impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for Session {

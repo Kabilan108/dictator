@@ -1101,7 +1101,7 @@ fn a_silent_compositor_delays_neither_start_nor_stop_for_long() {
         collector.stop(&CaptureClock::new(0));
         done.send(warnings).unwrap();
     });
-    let limit = START_TIMEOUT + Duration::from_secs(1);
+    let limit = START_TIMEOUT * 2 - Duration::from_millis(500);
     assert!(
         is_done
             .recv_timeout(limit)
@@ -1245,6 +1245,27 @@ fn a_changed_device_setting_wakes_the_reader() {
         assert!(!woken());
         assert!(soon(woken));
     }
+}
+
+/// Says whether shortcuts and the draw key would work in this session. It asks
+/// niri and locale1, opens no device and prints no title.
+#[test]
+#[ignore = "asks the niri session it is started in"]
+fn is_this_session_trusted() {
+    let options = Options {
+        keys: KeyDisplay::Shortcuts,
+        ..Options::default()
+    };
+    let places = Places {
+        wayland: None,
+        devices: false,
+        ..Places::session()
+    };
+    let collector = Collector::start_in(options, places);
+    let core = lock(&collector.core);
+    println!("trusted {}", matches!(core.trust, Trust::Holds));
+    println!("draw key works {}", core.draw_key.is_some());
+    println!("warnings {:?}", core.warnings);
 }
 
 /// Runs against the session it is started in. For a throwaway compositor

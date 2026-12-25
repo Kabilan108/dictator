@@ -791,13 +791,23 @@ pub struct Collector {
     threads: Threads,
 }
 
-#[derive(Default)]
 struct Threads {
-    stop: Option<Arc<Signal>>,
+    stop: Arc<Signal>,
     layout: Option<Arc<Notify>>,
     /// Shut down to end a thread that waits for the other side.
     sockets: Vec<UnixStream>,
     running: Vec<JoinHandle<()>>,
+}
+
+impl Default for Threads {
+    fn default() -> Self {
+        Self {
+            stop: Arc::new(Signal::new()),
+            layout: None,
+            sockets: Vec::new(),
+            running: Vec::new(),
+        }
+    }
 }
 
 impl Threads {
@@ -813,9 +823,7 @@ impl Threads {
 
 impl Drop for Threads {
     fn drop(&mut self) {
-        if let Some(stop) = &self.stop {
-            stop.send();
-        }
+        self.stop.send();
         if let Some(layout) = &self.layout {
             layout.notify_one();
         }
@@ -984,17 +992,23 @@ impl Collector {
         })
     }
 
+    /// Without it a thread could never be told to end.
+    fn stop_signal(&self) -> Result<Arc<Signal>, String> {
+        let stop = &self.threads.stop;
+        if stop.works() {
+            Ok(Arc::clone(stop))
+        } else {
+            Err("Too many files are open to follow keyboards and mice.".into())
+        }
+    }
+
     fn follow_devices(
         &mut self,
         setup: ReaderSetup,
         news: Arc<Mutex<DeviceNews>>,
         deadline: Deadline,
     ) -> Result<(), String> {
-        let stop = Arc::new(Signal::new());
-        if !stop.works() {
-            return Err("Too many files are open to follow keyboards and mice.".into());
-        }
-        self.threads.stop = Some(Arc::clone(&stop));
+        let stop = self.stop_signal()?;
         let core = Arc::clone(&self.core);
         lock(&core).dwt = setup.settings.touchpad.dwt;
         let (ready, is_ready) = mpsc::channel();
@@ -1028,6 +1042,7 @@ impl Collector {
         output: String,
         deadline: Deadline,
     ) -> Result<(), String> {
+        let stop = self.stop_signal()?;
         let missing = "Could not connect to the Wayland compositor, \
                        so this recording has no clicks or pointer.";
         let (connection, interrupt) = display
@@ -1039,16 +1054,14 @@ impl Collector {
         });
         let (ready, is_ready) = mpsc::channel();
         self.threads.spawn("pointer", move || {
-            cursor::run(&connection, output, &ready, on_moved);
+            cursor::run(&connection, output, &stop, &ready, on_moved);
         })?;
-        let result = trust::receive(&is_ready, deadline).unwrap_or_else(|| {
+        trust::receive(&is_ready, deadline).unwrap_or_else(|| {
             let _ = interrupt.shutdown(Shutdown::Both);
             Err("The Wayland compositor took too long to answer, \
                  so this recording has no clicks or pointer."
                 .into())
-        });
-        self.threads.sockets.push(interrupt);
-        result
+        })
     }
 
     /// Pointer, buttons, draw key and shown keys as they happen.

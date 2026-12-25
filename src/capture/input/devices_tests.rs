@@ -291,5 +291,7 @@ fn what_is_missing_is_said_with_its_reason() {
     says(false, false, false, true, "\"input\" group");
     says(true, false, false, true, "no clicks");
     says(false, true, true, false, "not keyd's");
+    // The remapper has the physical one to itself, which does not show here.
+    says(true, true, true, false, "not keyd's");
     says(false, false, false, false, "Found no keyboard");
 }

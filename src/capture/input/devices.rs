@@ -687,6 +687,13 @@ fn known_devices() -> io::Result<Vec<udev::Device>> {
 /// What a recording goes without, given whether it has a keyboard that
 /// counts, one that does not, and a pointer.
 fn missing(keyboard: bool, doubtful: bool, pointer: bool, denied: bool) -> Option<String> {
+    if keyboard && doubtful && !denied {
+        return Some(
+            "There is a virtual keyboard that is not keyd's. If the keys come from it, as \
+             with another key remapper, this recording has no shortcuts or draw key."
+                .into(),
+        );
+    }
     let missing = match (keyboard, pointer) {
         (true, true) => return None,
         (false, false) => "clicks, shortcuts or draw key",
