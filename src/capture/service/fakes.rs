@@ -43,6 +43,12 @@ pub struct Script {
     pub discard: Act,
     /// How long everything that may block does.
     pub blocks: Duration,
+    /// Ink the overlay hands over from after the stop.
+    pub late_ink: bool,
+    pub overlay_shows: Act,
+    pub input_stop: Act,
+    /// Whether the text was copied when the overlay was told of the ending.
+    pub ending_copied: Option<bool>,
     /// How long the engine itself is held up by a resume.
     pub resume_takes: Duration,
     /// The time the recorder was told to stop at.
@@ -59,6 +65,7 @@ pub struct Script {
     pub bundle_finished: bool,
     pub export: Act,
     pub copy: Act,
+    pub copy_takes: Duration,
     /// What was asked of the parts, in order.
     pub calls: Vec<String>,
     pub session: Option<Session>,
@@ -122,25 +129,26 @@ fn act(act: Act, what: &str, cancel: Option<&CancellationToken>) -> Result<(), S
 }
 
 pub fn stroke() -> Stroke {
+    stroke_until(1)
+}
+
+fn stroke_until(t1: u64) -> Stroke {
+    let point = |t| StrokePoint { t, x: 0.5, y: 0.5 };
     Stroke {
-        t0: 10,
-        t1: 20,
+        t0: 0,
+        t1,
         tool: Default::default(),
         color: Default::default(),
         pin: None,
-        points: vec![StrokePoint {
-            t: 10,
-            x: 0.5,
-            y: 0.5,
-        }],
+        points: vec![point(0), point(t1)],
     }
 }
 
 fn collected() -> Collected {
     Collected {
         events: vec![Event::Keys {
-            t: 1,
-            t1: 2,
+            t: 0,
+            t1: 1,
             text: "Ctrl+K".into(),
         }],
         ..Collected::default()
@@ -219,6 +227,7 @@ impl Recorder for Fakes {
             let script = self.script();
             (script.recover, !script.recovers_later)
         };
+        self.call("recovering");
         act(how, "repair", None)
             .and_then(|()| append(&spec.movie, " repaired"))
             .map_err(|message| Unrecovered { message, useless })?;
@@ -323,6 +332,8 @@ impl Collecting for Fakes {
 
     fn stop(self: Box<Self>, _clock: &CaptureClock) -> Collected {
         self.block();
+        let how = self.script().input_stop;
+        act(how, "input", None).expect("the input stops");
         collected()
     }
 }
@@ -337,6 +348,8 @@ impl Overlay for Fakes {
         let how = self.script().overlay;
         act(how, "overlay", None)?;
         self.call("opening");
+        let how = self.script().overlay_shows;
+        act(how, "overlay", None)?;
         self.block();
         let opens_in = self.script().overlay_opens_in;
         std::thread::sleep(opens_in);
@@ -346,7 +359,13 @@ impl Overlay for Fakes {
     }
 
     fn state(&self, state: &State) {
-        self.script().phases.push(state.phase);
+        let mut script = self.script();
+        script.phases.push(state.phase);
+        if script.ending_copied.is_none()
+            && let Some(result) = &state.result
+        {
+            script.ending_copied = Some(result.copied);
+        }
     }
 
     fn draw(&self, on: bool) {
@@ -366,7 +385,17 @@ impl Overlay for Fakes {
     fn finish(&self) -> Option<Vec<Stroke>> {
         self.call("finish");
         self.block();
-        Some(vec![stroke()])
+        let mut strokes = vec![stroke()];
+        if self.script().late_ink {
+            // One that went on after the stop, and one from after it.
+            let hour = 60 * 60 * 1000;
+            strokes.push(stroke_until(hour));
+            let mut late = stroke();
+            (late.t0, late.t1) = (hour, hour);
+            late.points.iter_mut().for_each(|point| point.t = hour);
+            strokes.push(late);
+        }
+        Some(strokes)
     }
 }
 
@@ -431,7 +460,11 @@ impl Exporter for Fakes {
 impl Desktop for Fakes {
     fn copy(&self, text: &str) -> Result<(), String> {
         self.block();
-        let how = self.script().copy;
+        let (how, takes) = {
+            let script = self.script();
+            (script.copy, script.copy_takes)
+        };
+        std::thread::sleep(takes);
         act(how, "copy", None)?;
         self.script().clipboard = text.to_string();
         Ok(())

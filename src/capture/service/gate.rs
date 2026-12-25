@@ -9,13 +9,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::engine::{Answer, Msg};
 use super::lane::Lane;
 use super::machine::Run;
-use super::ports::Collecting;
+use super::ports::{Collecting, Recording};
 use crate::capture::clock::monotonic_ns;
 use crate::capture::protocol::Command;
 
@@ -110,6 +110,46 @@ impl Input {
     }
 }
 
+/// The recorder of one recording, on its lane, until it is stopped.
+pub(super) type Tape = Option<Box<dyn Recording>>;
+
+/// The recorder now running, for requests that cannot wait for the engine. A
+/// pause does not take back pictures that are already in the movie.
+#[derive(Clone, Default)]
+pub(super) struct Reel(Arc<Mutex<Option<(Run, Lane<Tape>)>>>);
+
+impl Reel {
+    fn current(&self) -> MutexGuard<'_, Option<(Run, Lane<Tape>)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn load(&self, run: Run, lane: Lane<Tape>) {
+        *self.current() = Some((run, lane));
+    }
+
+    pub fn unload(&self) {
+        *self.current() = None;
+    }
+
+    /// The engine asks for the same pause again when it gets to the request,
+    /// which changes nothing, or resumes first when that was asked before.
+    fn pause(&self, asked_by: Option<Run>, at_ns: u64, limit: Duration) {
+        let lane = match &*self.current() {
+            Some((run, lane)) if asked_by.is_none_or(|by| by == *run) => lane.clone(),
+            _ => return,
+        };
+        pause_tape(&lane, at_ns, limit);
+    }
+}
+
+pub(super) fn pause_tape(lane: &Lane<Tape>, at_ns: u64, limit: Duration) {
+    lane.call("Pausing the recorder", limit, move |tape| {
+        if let Some(recording) = tape {
+            recording.pause(at_ns);
+        }
+    });
+}
+
 /// Keeps the gate shut until it is dropped.
 pub(super) struct Hold(Input);
 
@@ -126,58 +166,84 @@ pub(super) struct Arrival {
     pub hold: Option<Hold>,
 }
 
+/// What a request puts an end to the moment it arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shuts {
+    Nothing,
+    Input,
+    /// The input and the recording, if it is the one the request is for.
+    Recording(Option<Run>),
+}
+
+impl Shuts {
+    fn when(away: bool) -> Self {
+        if away {
+            Self::Recording(None)
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
 /// The way in to the engine from every other thread.
 #[derive(Clone)]
 pub(super) struct Door {
     engine: Sender<Msg>,
     input: Input,
+    reel: Reel,
     /// Held to stamp a request and queue it in one step, and never while
     /// waiting, so the queue is in the order of the stamps.
     order: Arc<Mutex<()>>,
 }
 
 impl Door {
-    pub fn new(engine: Sender<Msg>, input: Input) -> Self {
+    pub fn new(engine: Sender<Msg>, input: Input, reel: Reel) -> Self {
         Self {
             engine,
             input,
+            reel,
             order: Arc::default(),
         }
     }
 
-    fn enter(&self, shuts_input: bool, msg: impl FnOnce(Arrival) -> Msg) {
-        let hold = shuts_input.then(|| self.input.hold());
+    fn enter(&self, shuts: Shuts, msg: impl FnOnce(Arrival) -> Msg) {
+        let hold = (shuts != Shuts::Nothing).then(|| self.input.hold());
         let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
         let at_ns = monotonic_ns();
+        if let Shuts::Recording(asked_by) = shuts {
+            self.reel.pause(asked_by, at_ns, self.input.limit);
+        }
         let _ = self.engine.send(msg(Arrival { at_ns, hold }));
     }
 
     /// `run` is the recording an overlay belongs to; the socket's commands are
     /// for whatever is going on.
     pub fn command(&self, run: Option<Run>, command: Command, answer: Answer) {
-        let shuts_input = matches!(
-            command,
-            Command::Stop { .. } | Command::Pause | Command::TogglePause | Command::Cancel
-        );
-        self.enter(shuts_input, |arrival| {
-            Msg::Command(run, command, arrival, answer)
-        });
+        let shuts = match command {
+            Command::Stop { .. } | Command::Pause | Command::Cancel => Shuts::Recording(run),
+            // Only the engine knows which way it goes.
+            Command::TogglePause => Shuts::Input,
+            _ => Shuts::Nothing,
+        };
+        self.enter(shuts, |arrival| Msg::Command(run, command, arrival, answer));
     }
 
     pub fn locked(&self, locked: bool) {
-        self.enter(locked, |arrival| Msg::Locked(locked, arrival));
+        self.enter(Shuts::when(locked), |arrival| Msg::Locked(locked, arrival));
     }
 
     pub fn asleep(&self, asleep: bool) {
-        self.enter(asleep, |arrival| Msg::Asleep(asleep, arrival));
+        self.enter(Shuts::when(asleep), |arrival| Msg::Asleep(asleep, arrival));
     }
 
     pub fn lock_requested(&self) {
-        self.enter(true, Msg::LockRequested);
+        self.enter(Shuts::Recording(None), Msg::LockRequested);
     }
 
     pub fn died(&self, run: Run, reason: String) {
-        self.enter(false, |arrival| Msg::Died(run, arrival.at_ns, reason));
+        self.enter(Shuts::Nothing, |arrival| {
+            Msg::Died(run, arrival.at_ns, reason)
+        });
     }
 
     /// For what has no time of its own.
@@ -262,7 +328,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(2));
         });
         let (tx, rx) = channel();
-        let door = Door::new(tx, input);
+        let door = Door::new(tx, input, Reel::default());
         assert!(door.input_is_open());
         let asked = Instant::now();
         door.locked(true);
@@ -273,5 +339,25 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_secs(1));
         drop(arrival);
         assert!(door.input_is_open());
+    }
+
+    #[test]
+    fn requests_from_many_threads_queue_in_the_order_of_their_times() {
+        let (tx, rx) = channel();
+        let door = Door::new(tx, input(), Reel::default());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| (0..300).for_each(|_| door.lock_requested()));
+            }
+        });
+        let times: Vec<u64> = rx
+            .try_iter()
+            .map(|msg| match msg {
+                Msg::LockRequested(arrival) => arrival.at_ns,
+                _ => panic!("not a lock"),
+            })
+            .collect();
+        assert_eq!(times.len(), 1200);
+        assert!(times.is_sorted());
     }
 }

@@ -70,6 +70,9 @@ pub struct Journal {
     pub strokes: Vec<Stroke>,
     /// `None` until the collector has said what it saw.
     pub collected: Option<Collected>,
+    /// Capture time when the stop arrived; nothing after it counts.
+    #[serde(default)]
+    pub end_ms: Option<u64>,
     /// The movie to delete, once `reached` is `Discarded`.
     #[serde(default)]
     pub discarded: Option<FileId>,
@@ -278,6 +281,7 @@ impl Journals {
                 movie: None,
                 strokes: Vec::new(),
                 collected: None,
+                end_ms: None,
                 discarded: None,
                 bundle: None,
                 filesystem,
@@ -363,5 +367,42 @@ mod tests {
         assert!(journals.unfinished().is_empty());
         assert!(root.path().join("new").exists());
         assert!(!root.path().join("old").exists());
+    }
+
+    #[test]
+    fn a_file_in_place_of_a_missing_drive_is_not_the_movie() {
+        let root = tempfile::tempdir().unwrap();
+        let movie = root.path().join("demo.mp4");
+        let spec = RecordingSpec {
+            id: "1".into(),
+            created_at_ms: 1,
+            preset: Default::default(),
+            title: "demo".into(),
+            target: Default::default(),
+            output: Default::default(),
+            movie: movie.clone(),
+            narration: None,
+            microphone: false,
+            desktop_audio: false,
+            tracks: Vec::new(),
+            keys: Default::default(),
+            fps: 60,
+        };
+        let journals = Journals::new(root.path().join("journals"));
+        let mut journal = journals.create(spec, After::Keep).unwrap().journal;
+        assert_eq!(journal.content(), Content::None);
+        for text in ["", "frames"] {
+            fs::write(&movie, text).unwrap();
+            let there = if text.is_empty() {
+                Content::None
+            } else {
+                Content::Some
+            };
+            assert_eq!(journal.content(), there);
+            let real = journal.filesystem;
+            journal.filesystem = real.map(|id| id ^ 1);
+            assert_eq!(journal.content(), Content::Unreachable);
+            journal.filesystem = real;
+        }
     }
 }

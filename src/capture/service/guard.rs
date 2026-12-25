@@ -218,11 +218,27 @@ mod tests {
                 .unwrap()
         };
         for (changed, invalidated, expected) in [
-            (vec![(LOCKED, Value::from(true))], vec![], LockChange::Now(true)),
-            (vec![(LOCKED, Value::from(false))], vec![], LockChange::Now(false)),
-            (vec![(LOCKED, Value::from("odd"))], vec![], LockChange::Unsaid),
+            (
+                vec![(LOCKED, Value::from(true))],
+                vec![],
+                LockChange::Now(true),
+            ),
+            (
+                vec![(LOCKED, Value::from(false))],
+                vec![],
+                LockChange::Now(false),
+            ),
+            (
+                vec![(LOCKED, Value::from("odd"))],
+                vec![],
+                LockChange::Unsaid,
+            ),
             (vec![], vec![LOCKED], LockChange::Unsaid),
-            (vec![("IdleHint", Value::from(true))], vec!["Active"], LockChange::None),
+            (
+                vec![("IdleHint", Value::from(true))],
+                vec!["Active"],
+                LockChange::None,
+            ),
         ] {
             assert_eq!(lock_change(&message(&changed, &invalidated)), expected);
         }

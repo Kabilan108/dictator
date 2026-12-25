@@ -235,8 +235,7 @@ impl Recording for ScreenRecording {
             Err(error) => {
                 // What was written before it failed is often still a movie.
                 let why = sentence(error);
-                let saved =
-                    recovered(&movie, narration.as_deref()).map_err(|_| why.clone())?;
+                let saved = recovered(&movie, narration.as_deref()).map_err(|_| why.clone())?;
                 return Ok(Movie {
                     warnings: all_warnings(Some(&why)),
                     ..saved

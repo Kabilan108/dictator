@@ -90,7 +90,7 @@ impl Rig {
             guard: crate::capture::service::guard::Guard::Off,
             limits: Default::default(),
         };
-        Service::start(fakes.parts(), options, || {}).unwrap()
+        Service::start(fakes.parts(), options, |_| {}).unwrap()
     }
 
     /// `systemctl` stands in for systemd and notes how it was called.

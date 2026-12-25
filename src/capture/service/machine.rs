@@ -510,6 +510,7 @@ impl Machine {
         };
         self.stage = Stage::Selecting;
         let pick = Effect::Pick(PickRequest {
+            id: self.run,
             kind: request.target,
             output: request.output,
         });

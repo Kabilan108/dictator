@@ -710,6 +710,7 @@ fn a_target_kind_reaches_the_picker() {
     assert_eq!(
         machine.command(Command::Start(request), at(0)).unwrap(),
         [Effect::Pick(PickRequest {
+            id: 1,
             kind: TargetKind::Window,
             output: Some("DP-2".into())
         })]

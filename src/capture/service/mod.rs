@@ -29,7 +29,7 @@ use tracing::warn;
 
 pub use self::engine::Limits;
 use self::engine::{Engine, Msg, Wiring};
-use self::gate::{Door, Ears, Input};
+use self::gate::{Door, Ears, Input, Reel};
 use self::guard::Guard;
 use self::journal::Journals;
 use self::lane::{Calls, Lane};
@@ -50,10 +50,10 @@ pub mod guard;
 pub mod input;
 pub mod jobs;
 pub mod journal;
+mod lane;
 pub mod machine;
 pub mod naming;
 pub mod ports;
-mod lane;
 mod socket;
 pub mod ui;
 
@@ -177,12 +177,13 @@ impl Service {
 
         let (tx, rx) = channel();
         let calls = Calls::default();
+        let reel = Reel::default();
         let input = Input {
             gate: Arc::default(),
             ears: Lane::new("capture-input", Ears::default(), &calls),
             limit: options.limits.part,
         };
-        let door = Door::new(tx.clone(), input.clone());
+        let door = Door::new(tx.clone(), input.clone(), reel.clone());
         let hub = Arc::new(Hub::default());
         let engine = Engine::new(
             parts,
@@ -192,6 +193,7 @@ impl Service {
                 tx,
                 door: door.clone(),
                 input,
+                reel,
                 calls,
             },
             Box::new({
