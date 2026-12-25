@@ -29,7 +29,7 @@ impl Default for OverlayLook {
     fn default() -> Self {
         Self {
             ink_reach: 6.0,
-            badge_reach: 28.0,
+            badge_reach: 44.0,
             ripple_reach: 33.0,
             ripple_ms: 700,
             keys_linger_ms: 2_000,
