@@ -217,14 +217,16 @@ impl Script {
 }
 
 impl Script {
-    /// Whether the picture from `at` has to be in the movie. Of those between a
-    /// pause and word of it, some from after its end can be missing.
+    /// Whether the picture from `at` has to be in the movie, at its own time. Of
+    /// those between a pause and word of it, some from after its end can be
+    /// missing. A pause that came too late to be taken back leaves what follows
+    /// it uncertain, but not what was before.
     fn is_expected(&self, at: u64) -> bool {
         self.begin
             .is_none_or(|begin| begin <= self.acts.last().unwrap().done)
             && at < self.stop()
             && self.pauses().iter().all(|&(from, to, done)| {
-                done - from <= HOLD && !(from..to).contains(&at) && !(from..=done).contains(&at)
+                at < from || (done - from <= HOLD && at >= to && at > done)
             })
     }
 }
@@ -461,12 +463,8 @@ fn check(seed: u64) {
         assert!(pair[0].1 <= pair[1].1, "pictures go back: {pair:?}");
     }
     assert_eq!(done.pictures, shown.len() as u64, "pictures reported");
-    let in_time = script
-        .pauses()
-        .iter()
-        .all(|(from, _, done)| done - from <= HOLD);
     for (number, &at) in script.pictures.iter().enumerate() {
-        if !in_time || !script.is_expected(at) {
+        if !script.is_expected(at) {
             continue;
         }
         // Then it is there, at its own time.
