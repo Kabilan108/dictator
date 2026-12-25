@@ -14,7 +14,7 @@ use crate::capture::model;
 
 /// Requests further apart than this seek instead of decoding everything
 /// between them; the recorder writes a keyframe every two seconds.
-const SEEK_BEYOND_MS: i64 = 4_000;
+const SEEK_BEYOND_MS: i64 = 2_000;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MovieInfo {
@@ -189,13 +189,13 @@ impl RgbaConverter {
     }
 }
 
-struct Input {
+pub(super) struct Input {
     context: *mut ff::AVFormatContext,
     video: usize,
 }
 
 impl Input {
-    fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
         quiet_log();
         let c_path = c_path(path)?;
         let mut context = ptr::null_mut();
@@ -229,12 +229,12 @@ impl Input {
         Ok(input)
     }
 
-    fn stream_count(&self) -> usize {
+    pub fn stream_count(&self) -> usize {
         // SAFETY: the context is open.
         unsafe { (*self.context).nb_streams as usize }
     }
 
-    fn stream(&self, index: usize) -> *mut ff::AVStream {
+    pub fn stream(&self, index: usize) -> *mut ff::AVStream {
         assert!(index < self.stream_count());
         // SAFETY: the context is open and the index in range.
         unsafe { *(*self.context).streams.add(index) }
@@ -245,7 +245,7 @@ impl Input {
         unsafe { (*self.stream(index)).time_base }
     }
 
-    fn read(&mut self, packet: &mut Packet) -> Result<bool> {
+    pub fn read(&mut self, packet: &mut Packet) -> Result<bool> {
         packet.unref();
         // SAFETY: the context is open and the packet empty.
         match unsafe { ff::av_read_frame(self.context, packet.as_ptr()) } {
