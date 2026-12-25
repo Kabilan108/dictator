@@ -77,6 +77,18 @@ pub(super) fn is_out_of_space(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Something failed because of what is in the file, and will fail again.
+pub(super) fn is_damage(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<Failure>())
+        .any(|failure| {
+            matches!(
+                failure.code,
+                ff::AVERROR_INVALIDDATA | ff::AVERROR_EOF | ff::AVERROR_STREAM_NOT_FOUND
+            )
+        })
+}
+
 pub(super) fn c_path(path: &Path) -> Result<CString> {
     use std::os::unix::ffi::OsStrExt as _;
     // The `file:` protocol keeps a name with a colon from being read as a URL.
@@ -868,6 +880,20 @@ impl Drop for Output {
                 ff::avio_context_free(io);
             }
             ff::avformat_free_context(self.context);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_in_the_file_counts_as_damage() {
+        let is_damage = |code| is_damage(&check(code, "read").unwrap_err().context("probe"));
+        assert!(is_damage(ff::AVERROR_INVALIDDATA));
+        for code in [libc::EMFILE, libc::ENOMEM, libc::EIO, libc::EACCES] {
+            assert!(!is_damage(-code), "{code}");
         }
     }
 }

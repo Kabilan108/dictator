@@ -62,6 +62,17 @@ impl Provider {
                 answer(stream.unwrap(), &reply, &log);
             }
         });
+        Self::at(endpoint, sent)
+    }
+
+    /// Takes requests and never answers.
+    pub fn mute() -> Self {
+        let listener = Box::leak(Box::new(TcpListener::bind("127.0.0.1:0").unwrap()));
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        Self::at(endpoint, Arc::default())
+    }
+
+    fn at(endpoint: String, sent: Arc<Mutex<Vec<Sent>>>) -> Self {
         let glossary = tempfile::tempdir().unwrap();
         std::fs::write(
             glossary.path().join("glossary.json"),

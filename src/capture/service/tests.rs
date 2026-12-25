@@ -8,6 +8,7 @@ use std::process::{Child, Stdio};
 use serde_json::{Value, json};
 
 use super::client::Client;
+use super::engine::REVIEW;
 use super::fakes::{Act, Fakes, Script, quick_dir, stroke};
 use super::*;
 use crate::capture::clock::monotonic_ns;
@@ -79,6 +80,15 @@ impl Rig {
         folder
             .and_then(|folder| std::fs::read_to_string(folder.path().join("journal.json")).ok())
             .unwrap_or_default()
+    }
+
+    /// Keeps the one journal from being saved.
+    fn lock_journal(&self, locked: bool) {
+        let mode = if locked { 0o500 } else { 0o700 };
+        for folder in std::fs::read_dir(self.path("journals")).unwrap() {
+            let folder = folder.unwrap().path();
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
     }
 
     fn journals(&self) -> usize {
@@ -2000,26 +2010,111 @@ fn a_paused_recording_is_saved_once() {
 
 #[test]
 fn a_bundle_that_hangs_again_is_given_up_and_holds_nothing_up() {
-    let rig = killed_while_analysing();
     let short = Duration::from_millis(500);
-    for _ in 0..2 {
-        let options = Options {
-            limits: Limits {
-                analysis: short,
-                shut_down: short,
-                ..Limits::default()
-            },
-            ..rig.options()
-        };
-        let fakes = scripted(|script| script.pipeline = Act::Stall);
-        let service = Service::start(fakes.parts(), options, |_| {}).unwrap();
-        let error = service.wait().unwrap_err();
-        assert!(error.to_string().contains("got stuck"), "{error}");
+    for hang in [Act::Stall, Act::Hang] {
+        let rig = killed_while_analysing();
+        for _ in 0..2 {
+            let options = Options {
+                limits: Limits {
+                    analysis: short,
+                    shut_down: short,
+                    ..Limits::default()
+                },
+                ..rig.options()
+            };
+            let fakes = scripted(|script| script.pipeline = hang);
+            let service = Service::start(fakes.parts(), options, |_| {}).unwrap();
+            let error = service.wait().unwrap_err();
+            assert!(error.to_string().contains("got stuck"), "{error}");
+        }
+        let _service = rig.serve(&scripted(|script| script.pipeline = hang));
+        let error = wait_phase(&mut rig.client(), Phase::Error).error.unwrap();
+        assert!(error.contains("could not be recovered"), "{error}");
+        assert!(rig.movie().is_some());
     }
-    let _service = rig.serve(&scripted(|script| script.pipeline = Act::Stall));
+}
+
+#[test]
+fn ending_the_service_does_not_count_against_a_bundle() {
+    let rig = killed_while_analysing();
+    for _ in 0..3 {
+        let fakes = scripted(|script| script.pipeline = Act::Hang);
+        let service = rig.serve(&fakes);
+        eventually("the bundle is under way", || {
+            fakes.script().session.is_some()
+        });
+        service.handle().shut_down();
+        service.wait().unwrap();
+    }
+    let _service = rig.serve(&Fakes::default());
+    let state = wait_phase(&mut rig.client(), Phase::Done);
+    assert!(state.result.unwrap().bundle.is_some());
+}
+
+#[test]
+fn a_bundle_waits_until_its_attempts_can_be_counted() {
+    let rig = killed_while_analysing();
+    let fakes = Fakes::default();
+    rig.lock_journal(true);
+    let service = rig.serve(&fakes);
     let error = wait_phase(&mut rig.client(), Phase::Error).error.unwrap();
-    assert!(error.contains("could not be recovered"), "{error}");
-    assert!(rig.movie().is_some());
+    assert!(error.contains("could not be noted"), "{error}");
+    assert!(fakes.script().session.is_none(), "the bundle was begun");
+    service.handle().shut_down();
+    service.wait().unwrap();
+
+    rig.lock_journal(false);
+    let _service = rig.serve(&fakes);
+    let state = wait_phase(&mut rig.client(), Phase::Done);
+    assert!(state.result.unwrap().bundle.is_some());
+}
+
+#[test]
+fn a_cancelled_start_that_ends_late_leaves_the_next_recorder_alone() {
+    let fakes = scripted(|script| script.start_takes = Duration::from_secs(2));
+    let rig = Rig::new();
+    let service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    eventually("the recorder starts", || fakes.called("starting"));
+    client.send(Command::Cancel).unwrap();
+    wait_phase(&mut client, Phase::Idle);
+    fakes.script().start_takes = Duration::ZERO;
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    assert!(!fakes.called("discard"), "the first one ended too early");
+    eventually("the first one ends", || fakes.called("discard"));
+    // The engine is done with that once it has done something else.
+    client.send(Command::Draw { on: Some(true) }).unwrap();
+    assert_eq!(service.handle().door.loaded_for(), Some(2));
+}
+
+#[test]
+fn a_stroke_that_ends_after_the_pause_is_saved_too() {
+    let fakes = Fakes::default();
+    let (rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    let saved = || {
+        let journal: serde_json::Value = serde_json::from_str(&rig.journal()).unwrap_or_default();
+        journal["strokes"].as_array().map_or(0, Vec::len)
+    };
+    let draw = |count| {
+        let script = fakes.script();
+        let overlay = script.overlay_handle.as_ref().unwrap();
+        overlay.strokes(vec![stroke(); count]);
+    };
+    client.send(Command::Pause).unwrap();
+    wait_phase(&mut client, Phase::Paused);
+    let a_checkpoint_later = || std::thread::sleep(REVIEW * 2);
+    a_checkpoint_later();
+    draw(2);
+    eventually("the stroke is saved", || saved() == 2);
+
+    rig.lock_journal(true);
+    draw(3);
+    a_checkpoint_later();
+    assert_eq!(saved(), 2);
+    rig.lock_journal(false);
+    eventually("it is tried again", || saved() == 3);
 }
 
 #[test]

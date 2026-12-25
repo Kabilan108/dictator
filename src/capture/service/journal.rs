@@ -164,10 +164,13 @@ impl Entry {
     }
 
     /// Saves without failing the recording it is there to protect.
-    pub fn save_or_warn(&self) {
-        if let Err(error) = self.save() {
+    /// Whether it was saved.
+    pub fn save_or_warn(&self) -> bool {
+        let saved = self.save();
+        if let Err(error) = &saved {
             warn!(error = %format!("{error:#}"), "the recording could not be recovered after a crash");
         }
+        saved.is_ok()
     }
 
     /// Makes sure that nothing brings a cancelled recording back, before it

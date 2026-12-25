@@ -310,6 +310,12 @@ impl Door {
         self.enter(does, |arrival| Msg::Command(run, command, arrival, answer));
     }
 
+    /// Whose recorder a pause goes to.
+    #[cfg(test)]
+    pub fn loaded_for(&self) -> Option<Run> {
+        self.reel.current().as_ref().map(|(run, _)| *run)
+    }
+
     pub fn locked(&self, locked: bool) {
         self.enter(Does::when(locked), |arrival| Msg::Locked(locked, arrival));
     }

@@ -38,6 +38,12 @@ pub struct Reply<T> {
 }
 
 impl<T> Reply<T> {
+    /// What to drop once the UI got to the request, when only that is watched
+    /// and not the answer.
+    pub fn until_taken(&mut self) -> Option<Watched> {
+        self.watched.take()
+    }
+
     pub fn send(self, answer: T) {
         let Self {
             answer: to,
@@ -180,14 +186,12 @@ impl Picker for UiPort {
         request: &PickRequest,
         cancel: &CancellationToken,
     ) -> Result<Option<Picked>, String> {
-        // The user may take any time over it, so nothing watches this one.
-        let (answer_to, answer) = channel();
+        // The user may take any time over it, so the UI ends the watch when it
+        // opens the picker. Nothing else would tell that it hangs.
+        let (reply, answer) = self.reply("Opening the picker");
         self.ask(UiRequest::Pick {
             request: request.clone(),
-            reply: Reply {
-                answer: answer_to,
-                watched: None,
-            },
+            reply,
         });
         loop {
             match answer.recv_timeout(CANCEL_POLL) {
@@ -258,6 +262,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::capture::service::lane::Calls;
 
     fn request(id: u64) -> PickRequest {
         PickRequest {
@@ -307,6 +312,44 @@ mod tests {
         drop(inbox);
         assert!(port.pick(&request(2), &CancellationToken::new()).is_err());
         assert!(port.finish().is_none());
+    }
+
+    #[test]
+    fn a_pick_is_watched_until_the_ui_has_taken_it() {
+        let (port, inbox) = ui_channel();
+        let (calls, limit) = (Calls::default(), Duration::from_millis(40));
+        port.watched_by(Watchdog::new(calls.clone(), limit));
+        let cancel = CancellationToken::new();
+        let pick = |id| {
+            std::thread::spawn({
+                let (port, cancel) = (port.clone(), cancel.clone());
+                move || port.pick(&request(id), &cancel)
+            })
+        };
+        let next = || loop {
+            if let Some(UiRequest::Pick { reply, .. }) = inbox.next() {
+                break reply;
+            }
+            std::thread::yield_now();
+        };
+
+        let picking = pick(1);
+        let mut chosen_late = next();
+        drop(chosen_late.until_taken());
+        std::thread::sleep(limit * 3);
+        assert_eq!(calls.overdue(), None, "the user may take any time");
+        chosen_late.send(Ok(None));
+        assert_eq!(picking.join().unwrap(), Ok(None));
+
+        let picking = pick(2);
+        let mut hung = next();
+        let never_taken = hung.until_taken();
+        cancel.cancel();
+        assert_eq!(picking.join().unwrap(), Ok(None));
+        drop(hung);
+        std::thread::sleep(limit * 3);
+        assert!(calls.overdue().unwrap().starts_with("Opening the picker"));
+        drop(never_taken);
     }
 
     #[test]

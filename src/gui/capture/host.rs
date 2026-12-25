@@ -14,8 +14,8 @@ use tokio::sync::{Notify, oneshot};
 
 use super::overlay::{self, CaptureOverlay, KeyLabel, Output, Setup};
 use super::picker::{self, Choice, Picker};
-use crate::capture::input::{Desktop, DesktopWindow, Live, LiveFeed};
-use crate::capture::model::{Rect, Stroke, Target, TargetMode};
+use crate::capture::input::{self, Desktop, DesktopWindow, Live, LiveFeed};
+use crate::capture::model::{Rect, Stroke};
 use crate::capture::parts::{Bundles, MovieExporter, ScreenRecorder};
 use crate::capture::protocol::{Command, TargetKind};
 use crate::capture::recorder;
@@ -230,7 +230,7 @@ impl Bridge {
         }
     }
 
-    fn pick(&mut self, request: &PickRequest, reply: PickReply) {
+    fn pick(&mut self, request: &PickRequest, mut reply: PickReply) {
         // Gone before the answer to this one can start a recording.
         if self.picking.take().is_some() {
             self.picker.cancel();
@@ -242,37 +242,24 @@ impl Bridge {
                 return;
             }
         };
-        if request.kind == TargetKind::Monitor {
-            reply.send(monitor(&desktop, request.output.as_deref()).map(Some));
-            return;
-        }
-        let focused_output = request
-            .output
-            .clone()
-            .or_else(|| desktop.focused_output().map(|output| output.name.clone()));
-        let choice = self.picker.pick(picker::PickRequest {
-            kind: request.kind,
-            outputs: desktop
-                .outputs()
-                .iter()
-                .map(|output| picker::Output {
-                    name: output.name.clone(),
-                    frame: output.frame,
-                    scale: output.scale,
-                })
-                .collect(),
-            windows: desktop.windows().into_iter().map(offered).collect(),
-            focused_output,
-        });
+        let offered = match on_offer(&desktop, request) {
+            Ok(offered) => offered,
+            Err(error) => {
+                reply.send(Err(error));
+                return;
+            }
+        };
+        let outputs = offered
+            .outputs
+            .iter()
+            .map(|output| (output.name.clone(), output.frame))
+            .collect();
+        let watched = reply.until_taken();
         self.picking = Some(Picking {
             id: request.id,
-            choice,
+            choice: self.picker.pick(offered, move || drop(watched)),
             reply,
-            outputs: desktop
-                .outputs()
-                .iter()
-                .map(|output| (output.name.clone(), output.frame))
-                .collect(),
+            outputs,
         });
     }
 
@@ -373,7 +360,15 @@ fn overlay_input(live: Live) -> Option<overlay::Input> {
     })
 }
 
-fn offered(window: DesktopWindow) -> picker::Window {
+fn offered_output(output: &input::Output) -> picker::Output {
+    picker::Output {
+        name: output.name.clone(),
+        frame: output.frame,
+        scale: output.scale,
+    }
+}
+
+fn offered_window(window: DesktopWindow) -> picker::Window {
     picker::Window {
         id: window.id,
         app: window.app,
@@ -384,30 +379,47 @@ fn offered(window: DesktopWindow) -> picker::Window {
     }
 }
 
-/// The named output, or the focused one, as a whole.
-fn monitor(desktop: &Desktop, name: Option<&str>) -> Result<Picked, String> {
-    let output = match name {
+/// What the picker lets the user choose from. A monitor is settled already, and
+/// goes through the picker all the same: only it knows when an earlier one has
+/// left the screen.
+fn on_offer(desktop: &Desktop, request: &PickRequest) -> Result<picker::PickRequest, String> {
+    let named = request.output.as_deref();
+    let (outputs, windows) = if request.kind == TargetKind::Monitor {
+        (vec![monitor(desktop, named)?], Vec::new())
+    } else {
+        (
+            desktop.outputs().iter().map(offered_output).collect(),
+            desktop.windows().into_iter().map(offered_window).collect(),
+        )
+    };
+    let focused = || desktop.focused_output().map(|output| output.name.clone());
+    Ok(picker::PickRequest {
+        kind: request.kind,
+        outputs,
+        windows,
+        focused_output: named.map(str::to_owned).or_else(focused),
+    })
+}
+
+/// The named output, or the focused one.
+fn monitor(desktop: &Desktop, name: Option<&str>) -> Result<picker::Output, String> {
+    match name {
         Some(name) => desktop
             .output(name)
-            .ok_or_else(|| format!("There is no monitor called {name}."))?,
-        None => desktop.focused_output().ok_or("No monitor is focused.")?,
-    };
-    Ok(Picked {
-        target: Target {
-            mode: TargetMode::Display,
-            output: output.name.clone(),
-            frame: output.frame,
-            scale: output.scale,
-            ..Target::default()
-        },
-        output: output.frame,
-    })
+            .map(offered_output)
+            .ok_or_else(|| format!("There is no monitor called {name}.")),
+        None => desktop
+            .focused_output()
+            .map(offered_output)
+            .ok_or_else(|| "No monitor is focused.".to_string()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::capture::input::PointerPosition;
+    use crate::capture::model::Target;
 
     #[test]
     fn a_pointer_that_left_says_nothing_to_the_overlay() {
