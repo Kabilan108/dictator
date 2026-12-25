@@ -44,6 +44,10 @@ impl Opening {
         self.shows
     }
 
+    pub(super) fn pending(&self) -> bool {
+        self.waiting.is_some()
+    }
+
     pub(super) fn waits_for(&self, show: u64) -> bool {
         self.waiting.is_some() && self.shows == show
     }

@@ -308,9 +308,26 @@ pub(super) fn pin_centre([x, y]: [f32; 2], area: [f32; 2]) -> [f32; 2] {
     [inside(centre[0], area[0]), inside(centre[1], area[1])]
 }
 
+/// How large a pin is drawn `landed` of the way into landing: no larger than
+/// the recorded area has room for around `centre`.
+fn landing_scale(landed: f32, centre: [f32; 2], area: [f32; 2]) -> f32 {
+    let room = (0..2)
+        .map(|axis| centre[axis].min(area[axis] - centre[axis]))
+        .fold(f32::INFINITY, f32::min);
+    let largest = (room / (PIN / 2.0)).max(1.0);
+    (1.0 + 0.28 * (1.0 - landed).powi(3)).min(largest)
+}
+
 /// A numbered disc centred on `at`, dropped `since` seconds ago or, with
 /// none, still following the pointer.
-pub(super) fn pin(p: Paint, at: [f32; 2], number: u32, color: InkColor, since: Option<f64>) -> El {
+pub(super) fn pin(
+    p: Paint,
+    at: [f32; 2],
+    number: u32,
+    color: InkColor,
+    since: Option<f64>,
+    area: [f32; 2],
+) -> El {
     let ring = match color {
         InkColor::White => Color::BLACK.alpha(0.55),
         _ => Color::WHITE,
@@ -338,7 +355,7 @@ pub(super) fn pin(p: Paint, at: [f32; 2], number: u32, color: InkColor, since: O
                 .color(on_ink(color)),
         );
     if since.is_some() && landed < 1.0 {
-        disc.scale(1.0 + 0.28 * (1.0 - landed).powi(3))
+        disc.scale(landing_scale(landed, at, area))
     } else {
         disc
     }
@@ -364,6 +381,7 @@ pub(super) fn view(
             drawn.pin.unwrap_or_default(),
             drawn.color,
             drawn.ended.map(|at| now - at),
+            area,
         ),
     };
     let waiting = drawn.tool == Tool::Pin && drawn.ended.is_none();
@@ -449,6 +467,31 @@ mod tests {
         }
         assert!(from_spot([5.0, 250.0])[0] > 0.0, "at the left edge");
         assert!(from_spot([400.0, 5.0])[1] > 0.0, "at the top edge");
+    }
+
+    #[test]
+    fn a_landing_pin_stays_inside_the_recording() {
+        let mut largest = 1.0_f32;
+        for spot in [
+            [0.0, 0.0],
+            [799.0, 499.0],
+            [400.0, 3.0],
+            [2.0, 250.0],
+            [400.0, 250.0],
+        ] {
+            let centre = pin_centre(spot, AREA);
+            for step in 0..=20 {
+                let scale = landing_scale(step as f32 / 20.0, centre, AREA);
+                largest = largest.max(scale);
+                for axis in 0..2 {
+                    let reach = PIN / 2.0 * scale;
+                    assert!(centre[axis] >= reach, "{spot:?} at {scale}");
+                    assert!(centre[axis] + reach <= AREA[axis], "{spot:?} at {scale}");
+                }
+            }
+            assert_eq!(landing_scale(1.0, centre, AREA), 1.0);
+        }
+        assert!(largest > 1.25, "with room it still lands with a bounce");
     }
 
     /// The analysis covers this much around a pin's point.

@@ -198,7 +198,8 @@ impl<'a> Play<'a> {
             keys,
             can_draw: true,
         };
-        stage.open(&setup, Opened::new(|_| {}));
+        let show = stage.open(&setup, Opened::new(|_| {}));
+        stage.presented(show);
         let mut play = Self {
             stage,
             now_ns: START_NS,
