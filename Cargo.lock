@@ -941,6 +941,9 @@ dependencies = [
  "unicode-normalization",
  "unicode-properties",
  "uuid",
+ "wayland-client",
+ "wayland-protocols",
+ "xkbcommon",
  "zbus 5.19.0",
 ]
 
