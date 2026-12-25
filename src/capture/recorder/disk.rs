@@ -2,21 +2,50 @@
 //!
 //! A write to a busy disk can block for seconds, during which the encoder
 //! would drop pictures. Here writes only queue; a thread does the waiting.
+//!
+//! When a write fails, most likely because the disk is full, the file is cut
+//! back to the last point its writer said was complete. That needs no space
+//! and leaves a file that ends well.
 
 use std::fs::File;
-use std::os::unix::fs::FileExt as _;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, anyhow};
+use tracing::warn;
 
 /// Minutes of recording. Only a disk that stopped for that long holds the
 /// encoder up.
 const MOST_QUEUED: usize = 256 << 20;
 
+/// What a [`DiskFile`] writes to.
+pub(super) trait Storage: Send + 'static {
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> std::io::Result<()>;
+    fn set_len(&self, length: u64) -> std::io::Result<()>;
+}
+
+impl Storage for File {
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(self, bytes, at)
+    }
+
+    fn set_len(&self, length: u64) -> std::io::Result<()> {
+        Self::set_len(self, length)
+    }
+}
+
+enum Work {
+    Write {
+        at: u64,
+        bytes: Vec<u8>,
+    },
+    /// The file is complete up to here once everything before is written.
+    Mark(u64),
+}
+
 pub(super) struct DiskFile {
-    writes: Option<Sender<(u64, Vec<u8>)>>,
+    writes: Option<Sender<Work>>,
     state: Arc<State>,
     thread: Option<JoinHandle<()>>,
 }
@@ -34,7 +63,7 @@ struct Progress {
 }
 
 impl DiskFile {
-    pub fn new(file: File) -> Result<Self> {
+    pub fn new(file: impl Storage) -> Result<Self> {
         let (writes, queue) = channel();
         let state = Arc::new(State::default());
         let thread = std::thread::Builder::new()
@@ -66,14 +95,24 @@ impl DiskFile {
         }
         progress.queued += bytes.len();
         drop(progress);
+        let bytes = bytes.to_vec();
         self.writes
             .as_ref()
-            .and_then(|writes| writes.send((at, bytes.to_vec())).ok())
+            .and_then(|writes| writes.send(Work::Write { at, bytes }).ok())
             .ok_or_else(|| std::io::Error::other("the writing thread ended"))
     }
 
+    /// Says that what was written so far is a complete file of `length` bytes,
+    /// to fall back on when a later write fails.
+    pub fn mark(&self, length: u64) {
+        if let Some(writes) = &self.writes {
+            // A thread that ended has failed, which the next write reports.
+            let _ = writes.send(Work::Mark(length));
+        }
+    }
+
     /// Waits until everything is written.
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(&mut self) -> Result<()> {
         self.join()?;
         match self.lock().failed.take() {
             Some(err) => Err(err.into()),
@@ -110,15 +149,26 @@ fn copy(err: &std::io::Error) -> std::io::Error {
     }
 }
 
-fn write_all(file: &File, queue: &Receiver<(u64, Vec<u8>)>, state: &State) {
-    for (at, bytes) in queue {
+fn write_all(file: &impl Storage, queue: &Receiver<Work>, state: &State) {
+    let mut complete = 0;
+    for work in queue {
+        let (at, bytes) = match work {
+            Work::Write { at, bytes } => (at, bytes),
+            Work::Mark(length) => {
+                complete = length;
+                continue;
+            }
+        };
         let result = file.write_all_at(&bytes, at);
+        let failed = result.is_err();
+        if failed && let Err(err) = file.set_len(complete) {
+            warn!(err = %err, "could not cut an incomplete file");
+        }
         let mut progress = state
             .progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         progress.queued -= bytes.len();
-        let failed = result.is_err();
         if let Err(err) = result {
             progress.failed = Some(err);
         }
@@ -130,15 +180,53 @@ fn write_all(file: &File, queue: &Receiver<(u64, Vec<u8>)>, state: &State) {
     }
 }
 
+/// A file on a disk with room for `room` bytes.
+#[cfg(test)]
+pub(super) struct SmallDisk {
+    pub file: File,
+    pub room: u64,
+}
+
+#[cfg(test)]
+impl Storage for SmallDisk {
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> std::io::Result<()> {
+        let fits = (self.room.saturating_sub(at) as usize).min(bytes.len());
+        Storage::write_all_at(&self.file, &bytes[..fits], at)?;
+        if fits < bytes.len() {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        Ok(())
+    }
+
+    fn set_len(&self, length: u64) -> std::io::Result<()> {
+        self.file.set_len(length)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn a_full_disk_leaves_the_last_complete_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        let file = File::create(&path).unwrap();
+        let mut disk = DiskFile::new(SmallDisk { file, room: 10 }).unwrap();
+        disk.write_at(0, b"whole").unwrap();
+        disk.mark(5);
+        let _ = disk.write_at(5, b"half of this fits");
+        disk.mark(22);
+        let _ = disk.write_at(22, b"more");
+        assert!(disk.finish().is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"whole");
+    }
+
+    #[test]
     fn writes_land_in_order_where_they_belong() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("file");
-        let file = DiskFile::new(File::create(&path).unwrap()).unwrap();
+        let mut file = DiskFile::new(File::create(&path).unwrap()).unwrap();
         file.write_at(0, b"....").unwrap();
         file.write_at(4, b"tail").unwrap();
         file.write_at(0, b"head").unwrap();
@@ -149,7 +237,7 @@ mod tests {
     #[test]
     fn a_failed_write_is_reported() {
         let full = File::options().write(true).open("/dev/full").unwrap();
-        let file = DiskFile::new(full).unwrap();
+        let mut file = DiskFile::new(full).unwrap();
         file.write_at(0, b"lost").unwrap();
         let err = file.finish().unwrap_err();
         assert!(err.to_string().contains("No space left"), "{err}");

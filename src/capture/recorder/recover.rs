@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use ffmpeg_sys_next as ff;
+use tracing::warn;
 
 use super::decode::{Input, MovieInfo, probe};
-use super::ffi::{Options, Output, Packet};
+use super::ffi::{Options, Output, Packet, is_out_of_space};
 
 /// How much shorter a copied track may look, by rounding and the encoder's
 /// lead-in. More means the copy went wrong.
@@ -17,12 +18,34 @@ const TOLERATED_LOSS_MS: u64 = 100;
 /// Turns the fragments a killed recording left into an ordinary movie, in
 /// place. A movie that is finished already is left alone. The original is only
 /// replaced by a complete, checked copy, so an error or another kill never
-/// costs what was recorded. Do not call it on a recording in progress.
+/// costs what was recorded. Without room for a copy, a torn end is cut off
+/// instead, which leaves a movie that plays but is
+/// [`unfinished`](MovieInfo::unfinished); try again when there is room. Do not
+/// call it on a recording in progress.
 pub fn recover(movie: &Path) -> Result<MovieInfo> {
+    recover_with(movie, replace_by_copy)
+}
+
+fn recover_with(movie: &Path, finish: impl Fn(&Path) -> Result<()>) -> Result<MovieInfo> {
     let movie = &std::path::absolute(movie)?;
-    if !is_unfinished(movie).with_context(|| format!("read {}", movie.display()))? {
-        return probe(movie);
+    let boxes = scan(movie).with_context(|| format!("read {}", movie.display()))?;
+    if boxes.unfinished {
+        match finish(movie) {
+            Err(err) if is_out_of_space(&err) && boxes.complete > 0 => {
+                warn!(err = format!("{err:#}"), "no room to finish a movie");
+                let file = File::options().write(true).open(movie)?;
+                if file.metadata()?.len() > boxes.complete {
+                    file.set_len(boxes.complete)?;
+                    file.sync_all()?;
+                }
+            }
+            finished => finished?,
+        }
     }
+    probe(movie)
+}
+
+fn replace_by_copy(movie: &Path) -> Result<()> {
     let copy = Copy::beside(movie)?;
     let read = remux(movie, &copy.0)?;
     let written = Input::open(&copy.0)
@@ -43,41 +66,50 @@ pub fn recover(movie: &Path) -> Result<MovieInfo> {
     if let Some(directory) = movie.parent() {
         File::open(directory)?.sync_all()?;
     }
-    probe(movie)
+    Ok(())
 }
 
-/// Fragments lie open in the file until finishing hides them.
-fn is_unfinished(movie: &Path) -> std::io::Result<bool> {
+/// What a movie file's outermost boxes tell.
+#[derive(Default)]
+pub(super) struct Boxes {
+    /// Fragments lie open in the file, which finishing it would hide.
+    pub unfinished: bool,
+    /// Where the last fragment that is all there ends.
+    pub complete: u64,
+}
+
+pub(super) fn scan(movie: &Path) -> std::io::Result<Boxes> {
     let mut file = File::open(movie)?;
     let length = file.metadata()?.len();
-    let mut at = 0;
+    let mut boxes = Boxes::default();
+    let mut at = 0u64;
     while at + 8 <= length {
         file.seek(SeekFrom::Start(at))?;
         let mut header = [0; 8];
         file.read_exact(&mut header)?;
         let [a, b, c, d, kind @ ..] = header;
-        if &kind == b"moof" {
-            return Ok(true);
-        }
         let size = match u32::from_be_bytes([a, b, c, d]) {
-            // To the end of the file.
-            0 => return Ok(false),
-            1 => {
+            1 if at + 16 <= length => {
                 let mut size = [0; 8];
-                if at + 16 > length {
-                    return Ok(false);
-                }
                 file.read_exact(&mut size)?;
                 u64::from_be_bytes(size)
             }
             size => u64::from(size),
         };
-        if size < 8 {
-            return Ok(false);
+        // Smaller sizes mean "to the end" or nonsense.
+        let end = if size >= 8 {
+            at.saturating_add(size)
+        } else {
+            u64::MAX
+        };
+        match &kind {
+            b"moof" => boxes.unfinished = true,
+            b"mdat" if boxes.unfinished && end <= length => boxes.complete = end,
+            _ => {}
         }
-        at = at.saturating_add(size);
+        at = end;
     }
-    Ok(false)
+    Ok(boxes)
 }
 
 /// Copies every complete packet, and returns when each track's last one ends.
@@ -127,4 +159,11 @@ impl Drop for Copy {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+#[cfg(test)]
+pub(super) fn recover_on_a_full_disk(movie: &Path) -> Result<MovieInfo> {
+    recover_with(movie, |_| {
+        Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context("write the movie")
+    })
 }

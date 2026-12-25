@@ -70,7 +70,8 @@ pub struct Options {
     pub encoders: Vec<Encoder>,
     /// Record nothing until [`Recorder::begin`]. The clock still starts with
     /// the first picture, so a caller that learns of [`Event::Started`] can
-    /// pause from that very moment before any picture is in the movie.
+    /// pause from that very moment before any picture is in the movie. Stopping
+    /// or dropping a recorder that never began keeps nothing.
     pub hold: bool,
     /// Makes a [`Recorder::start`] in progress give up. It means nothing to a
     /// recording that has started.
@@ -148,7 +149,8 @@ pub struct Recording {
     pub ended_early: Option<String>,
 }
 
-/// A recording in progress. Dropping it stops it and keeps the movie.
+/// A recording in progress. Dropping it stops it and keeps the movie, unless
+/// it was held and never began.
 pub struct Recorder {
     clock: SharedClock,
     control: Arc<Control>,
@@ -326,7 +328,10 @@ impl Recorder {
     }
 
     /// Ends the recording now and finishes its files, which can take a moment.
-    /// On an error the movie, if there is one, holds what was written.
+    /// If they could not be written to the end, say because the disk filled up,
+    /// this still returns the movie of what was, with
+    /// [`Recording::ended_early`] set. Such a movie may need [`recover`] once
+    /// there is room; [`probe`] tells. An error means nothing playable is left.
     pub fn stop(mut self) -> Result<Recording> {
         self.end(Input::Stop {
             at_ns: monotonic_ns(),

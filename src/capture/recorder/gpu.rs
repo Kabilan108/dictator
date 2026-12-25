@@ -61,8 +61,10 @@ impl Vulkan {
         // SAFETY: loads the system's Vulkan loader.
         let entry = unsafe { ash::Entry::load() }.context("Vulkan is not installed")?;
         let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+        // Unloading the loader again could pull it from under someone else.
+        std::mem::forget(entry.clone());
         // SAFETY: valid creation parameters; the instance lives as long as the
-        // process does.
+        // process does, or is destroyed below.
         let instance = unsafe {
             entry.create_instance(
                 &vk::InstanceCreateInfo::default().application_info(&application),
@@ -71,8 +73,13 @@ impl Vulkan {
         }
         .context("start Vulkan")?;
         // Asking for the GPUs is what makes the drivers finish their setup.
-        // SAFETY: the instance was just made.
-        unsafe { instance.enumerate_physical_devices() }.context("find a GPU")?;
+        // SAFETY: the instance was just made, and nothing uses it yet.
+        unsafe {
+            if let Err(err) = instance.enumerate_physical_devices() {
+                instance.destroy_instance(None);
+                return Err(err).context("find a GPU");
+            }
+        }
         Ok(Self {
             _entry: entry,
             instance,
