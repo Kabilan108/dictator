@@ -1502,7 +1502,7 @@ mod tests {
             press_escape(&mut runtime);
             assert!(!runtime.state.drawing.active(now_ns()), "{tool:?}");
             assert_eq!(runtime.state.surface.last(), Some(&Surface::ReleaseKeys));
-            assert!(!takes(&runtime.hit_regions().to_vec(), MIDDLE), "{tool:?}");
+            assert!(!takes(runtime.hit_regions(), MIDDLE), "{tool:?}");
             runtime.pointer_up(600.0, 300.0);
             runtime.frame(0.016);
             assert!(!runtime.state.drawing.active(now_ns()), "{tool:?}");
