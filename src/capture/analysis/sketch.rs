@@ -370,6 +370,7 @@ fn mark_of(id: String, group: Vec<usize>, strokes: &[Stroke], size: [f32; 2]) ->
             .max()
             .unwrap_or(first.t1),
         box_norm: bounds(&all),
+        tool: first.tool,
         shape: Shape::Mark,
         color: first.color,
         from: None,
@@ -1219,6 +1220,17 @@ mod tests {
                 Shape::Rectangle,
                 Shape::Pin,
                 Shape::Underline
+            ]
+        );
+        let tools: Vec<_> = marks.iter().map(|m| m.tool).collect();
+        assert_eq!(
+            tools,
+            [
+                Tool::Pen,
+                Tool::Arrow,
+                Tool::Rectangle,
+                Tool::Pin,
+                Tool::Pen
             ]
         );
         assert_eq!(marks[1].from, Some([0.605, 0.5]));
