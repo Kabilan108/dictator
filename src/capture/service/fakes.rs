@@ -64,6 +64,7 @@ pub struct Script {
     pub overlay_opens_in: Duration,
     pub cutoff: Cutoff,
     pub input: Act,
+    pub input_warnings: Vec<String>,
     pub pipeline: Act,
     /// Whether an earlier process had published the bundle.
     pub bundle_finished: bool,
@@ -386,7 +387,7 @@ impl Collecting for Fakes {
     }
 
     fn warnings(&self) -> Vec<String> {
-        Vec::new()
+        self.script().input_warnings.clone()
     }
 
     fn cutoff(&self) -> Cutoff {

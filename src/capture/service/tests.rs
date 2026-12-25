@@ -2084,3 +2084,18 @@ fn everyone_agrees_on_when_a_recording_was_paused() {
     }
     assert!(compared > 20, "the overlay was up in only {compared}");
 }
+
+#[test]
+fn what_the_input_goes_without_by_the_stop_is_said_once() {
+    let fakes = scripted(|script| {
+        script.input_warnings = vec!["There is no mouse".into(), "Keys rest".into()];
+    });
+    let (_rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    fakes.script().input_warnings = vec!["There is no mouse".into(), "A keyboard left".into()];
+    client.send(STOP).unwrap();
+    let result = wait_phase(&mut client, Phase::Done).result.unwrap();
+    let warning = result.warning.unwrap();
+    for once in ["There is no mouse", "Keys rest", "A keyboard left"] {
+        assert_eq!(warning.matches(once).count(), 1, "{warning}");
+    }
+}

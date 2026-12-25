@@ -144,7 +144,13 @@ pub(super) enum Part {
     Movie(Finish),
     Ink(Option<Vec<Stroke>>),
     /// `Some(None)` when there was no collector.
-    Input(Option<Option<Collected>>),
+    Input(Option<Option<Heard>>),
+}
+
+pub(super) struct Heard {
+    collected: Collected,
+    /// What it goes without by now, which can be more than at the start.
+    warnings: Vec<String>,
 }
 
 /// A recording that was stopped and whose parts are coming in.
@@ -154,6 +160,7 @@ struct Ending {
     /// Whether it arrived, once that is known.
     ink: Option<bool>,
     input: Option<bool>,
+    warnings: Vec<String>,
 }
 
 /// How the engine is connected to everything else.
@@ -1077,6 +1084,7 @@ impl Engine {
             movie: None,
             ink: None,
             input: None,
+            warnings: Vec::new(),
         });
         self.workers += 3;
         let tx = self.tx.clone();
@@ -1111,8 +1119,10 @@ impl Engine {
             .ears
             .call("Stopping the input", self.limits.part, move |ears| {
                 let input = attempt(|| {
-                    let collector = ears.take_off(&gate);
-                    Ok(collector.map(|collector| collector.stop(&clock)))
+                    Ok(ears.take_off(&gate).map(|collector| Heard {
+                        warnings: collector.warnings(),
+                        collected: collector.stop(&clock),
+                    }))
                 });
                 let _ = tx.send(Msg::Ended(run, Part::Input(input.ok())));
             });
@@ -1149,8 +1159,12 @@ impl Engine {
             Part::Input(input) => {
                 ending.input = Some(input.is_some());
                 match (input, &mut self.entry) {
-                    (Some(collected), Some(entry)) => {
-                        entry.journal.collected = Some(collected.unwrap_or_default());
+                    (Some(heard), Some(entry)) => {
+                        let (collected, warnings) = heard
+                            .map(|heard| (heard.collected, heard.warnings))
+                            .unwrap_or_default();
+                        ending.warnings = warnings;
+                        entry.journal.collected = Some(collected);
                         true
                     }
                     _ => false,
@@ -1192,7 +1206,9 @@ impl Engine {
         };
         if let Some(entry) = &mut self.entry {
             // Part of the movie's warnings, so that a restart before the bundle
-            // is built does not forget them.
+            // is built does not forget them. One that was already given at the
+            // start is shown once.
+            movie.0.warnings.extend(ending.warnings);
             if ending.ink != Some(true) {
                 let lost = "The overlay did not answer, so the last ink may be missing";
                 movie.0.warnings.push(lost.to_string());

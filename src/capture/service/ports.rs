@@ -166,7 +166,8 @@ pub trait Input: Send + Sync {
 pub trait Collecting: Send {
     /// What the overlay shows as it happens.
     fn feed(&self) -> LiveFeed;
-    /// What this recording goes without.
+    /// What this recording goes without at this moment. Asked at the start and
+    /// again before the stop.
     fn warnings(&self) -> Vec<String>;
     /// Closes the input at once, from any thread and without waiting. Every
     /// close is followed by [`Collecting::pause_at`] with its time.
