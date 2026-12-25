@@ -4,7 +4,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Stdio};
-use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -49,6 +48,7 @@ impl Rig {
                 runtime: self.path("runtime.json"),
             },
             journals: self.path("journals"),
+            guard: Guard::Off,
         }
     }
 
@@ -504,6 +504,7 @@ fn service_child() {
             runtime: dir.join("runtime.json"),
         },
         journals: dir.join("journals"),
+        guard: Guard::Off,
     };
     let fakes = scripted(|script| {
         if std::env::var_os("CAPTURE_TEST_HANG").is_some() {
@@ -663,7 +664,7 @@ fn messages_reach_followers_in_order() {
     client.send(STOP).unwrap();
     let mut phases = Vec::new();
     while phases.last() != Some(&Phase::Done) {
-        if let Some(Message::State(state)) = follower.next().unwrap()
+        if let Some(Message::State(state)) = follower.receive().unwrap()
             && phases.last() != Some(&state.phase)
         {
             phases.push(state.phase);
@@ -694,4 +695,219 @@ fn a_setting_changed_while_idle_reaches_the_defaults() {
         state.defaults.keys == KeyDisplay::Off
     });
     assert_eq!(state.phase, Phase::Idle);
+}
+
+/// Just enough of logind, on a bus of its own.
+mod logind {
+    use zbus::object_server::SignalEmitter;
+    use zbus::zvariant::OwnedObjectPath;
+
+    pub const SESSION: &str = "/org/freedesktop/login1/session/_34";
+    pub const USER: &str = "/org/freedesktop/login1/user/self";
+    pub const MANAGER: &str = "/org/freedesktop/login1";
+
+    pub struct Manager;
+
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl Manager {
+        fn get_user(&self, _uid: u32) -> OwnedObjectPath {
+            USER.try_into().unwrap()
+        }
+
+        #[zbus(signal)]
+        pub async fn prepare_for_sleep(
+            emitter: &SignalEmitter<'_>,
+            start: bool,
+        ) -> zbus::Result<()>;
+    }
+
+    pub struct User;
+
+    #[zbus::interface(name = "org.freedesktop.login1.User")]
+    impl User {
+        #[zbus(property)]
+        fn display(&self) -> (String, OwnedObjectPath) {
+            ("4".into(), SESSION.try_into().unwrap())
+        }
+    }
+
+    pub struct Session {
+        pub locked: bool,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.login1.Session")]
+    impl Session {
+        #[zbus(property)]
+        fn locked_hint(&self) -> bool {
+            self.locked
+        }
+
+        #[zbus(signal)]
+        pub async fn lock(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+    }
+}
+
+#[test]
+#[ignore = "run on a private bus by the next test"]
+fn locking_child() {
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime
+        .block_on(async {
+            zbus::connection::Builder::address(address.as_str())?
+                .serve_at(logind::MANAGER, logind::Manager)?
+                .serve_at(logind::USER, logind::User)?
+                .serve_at(logind::SESSION, logind::Session { locked: false })?
+                .name("org.freedesktop.login1")?
+                .build()
+                .await
+        })
+        .unwrap();
+    let set_locked = |locked: bool| {
+        runtime.block_on(async {
+            let session = bus
+                .object_server()
+                .interface::<_, logind::Session>(logind::SESSION)
+                .await
+                .unwrap();
+            let mut inside = session.get_mut().await;
+            inside.locked = locked;
+            inside
+                .locked_hint_changed(session.signal_emitter())
+                .await
+                .unwrap();
+        });
+    };
+    let sleep = |asleep: bool| {
+        let emitter = zbus::object_server::SignalEmitter::new(&bus, logind::MANAGER).unwrap();
+        runtime
+            .block_on(logind::Manager::prepare_for_sleep(&emitter, asleep))
+            .unwrap();
+    };
+
+    let rig = Rig::new();
+    let fakes = Fakes::default();
+    let options = Options {
+        guard: Guard::Bus(address),
+        ..rig.options()
+    };
+    let _service = Service::start(fakes.parts(), options, || {}).unwrap();
+    let mut client = rig.client();
+
+    // Until the watcher is connected there is nothing to see it by, so lock
+    // until it is noticed.
+    set_locked(true);
+    wait_for(&mut client, "no start while locked", |state| {
+        !state.actions.contains(&Action::Start)
+    });
+    assert!(client.send(start(Preset::Record)).is_err());
+    set_locked(false);
+    wait_for(&mut client, "a start after unlocking", |state| {
+        state.actions.contains(&Action::Start)
+    });
+
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    set_locked(true);
+    let state = wait_phase(&mut client, Phase::Paused);
+    assert_eq!(state.actions, [Action::Stop, Action::Cancel]);
+    assert!(client.send(Command::Resume).is_err());
+    assert!(client.send(Command::TogglePause).is_err());
+    let calls = fakes.script().calls.clone();
+    assert!(
+        calls.ends_with(&["input pause".into(), "pause".into()]),
+        "{calls:?}"
+    );
+
+    set_locked(false);
+    let state = wait_for(&mut client, "it can be resumed", |state| {
+        state.actions.contains(&Action::Resume)
+    });
+    assert_eq!(state.phase, Phase::Paused, "only the user resumes");
+    client.send(Command::Resume).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    let calls = fakes.script().calls.clone();
+    assert!(
+        calls.ends_with(&["resume".into(), "input resume".into()]),
+        "{calls:?}"
+    );
+
+    sleep(true);
+    wait_phase(&mut client, Phase::Paused);
+    sleep(false);
+    wait_for(&mut client, "awake", |state| {
+        state.actions.contains(&Action::Resume)
+    });
+    client.send(Command::Resume).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+
+    let emitter = zbus::object_server::SignalEmitter::new(&bus, logind::SESSION).unwrap();
+    runtime.block_on(logind::Session::lock(&emitter)).unwrap();
+    wait_phase(&mut client, Phase::Paused);
+    client.send(STOP).unwrap();
+    let result = wait_phase(&mut client, Phase::Done).result.unwrap();
+    let warning = result.warning.unwrap();
+    assert!(
+        warning.contains("paused when the session locked"),
+        "{warning}"
+    );
+    assert!(!warning.contains("would not have"), "{warning}");
+}
+
+#[test]
+fn locking_and_sleeping_pause_until_the_user_resumes() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("bus.conf");
+    std::fs::write(
+        &config,
+        r#"<busconfig>
+            <type>session</type>
+            <listen>unix:tmpdir=/tmp</listen>
+            <auth>EXTERNAL</auth>
+            <policy context="default">
+                <allow own="*"/>
+                <allow send_destination="*"/>
+                <allow receive_sender="*"/>
+            </policy>
+        </busconfig>"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new("dbus-run-session")
+        .arg("--config-file")
+        .arg(&config)
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "capture::service::tests::locking_child"])
+        .arg("--ignored")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_recording_nobody_guards_says_so() {
+    let fakes = Fakes::default();
+    let rig = Rig::new();
+    let options = Options {
+        guard: Guard::Bus("unix:path=/nonexistent/bus".into()),
+        ..rig.options()
+    };
+    let _service = Service::start(fakes.parts(), options, || {}).unwrap();
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    std::thread::sleep(Duration::from_millis(300));
+    client.send(STOP).unwrap();
+    let result = wait_phase(&mut client, Phase::Done).result.unwrap();
+    assert!(
+        result
+            .warning
+            .unwrap()
+            .contains("Locking the screen would not have paused")
+    );
 }

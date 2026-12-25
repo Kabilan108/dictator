@@ -88,6 +88,17 @@ A meeting command may print `{"recording":"/new/path.mp4","job_id":"…"}` when 
 moved the file. A publish command prints the link, as `{"url":"…"}` or on a line
 of its own, and the link is copied.
 
+## Locking and sleep
+
+Locking the session or suspending pauses a recording, meetings included. It
+stays paused after unlocking until you resume it, and while the session is
+locked neither `start` nor `resume` is accepted. The result says that it
+happened.
+
+The service follows `LockedHint` on the user's graphical session, which niri
+sets for any locker, and logind's `Lock` and `PrepareForSleep` signals. If logind
+cannot be followed, recordings that read keys carry a warning.
+
 ## After a crash or a restart
 
 Every recording has a folder in `$XDG_STATE_HOME/dictator/capture/` until its
@@ -112,7 +123,8 @@ let ui = Arc::new(port.clone());
 let parts = Parts {
     picker: ui.clone(),
     overlay: ui,
-    recorder, input, pipeline, exporter,
+    input: Arc::new(SessionInput),
+    recorder, pipeline, exporter,
     desktop: Arc::new(SessionDesktop),
 };
 let service = Service::start(parts, Options::default(), move || port.quit())?;
@@ -134,3 +146,6 @@ The Rune app must:
    changes, and `strokes(all)` whenever a stroke is finished, undone or cleared.
    `Draw` repeats a change the app reported itself; applying it twice must be
    harmless.
+6. Read `setup.feed` for the pointer, buttons, shown keys and the draw key, and
+   give it the waker. The overlay decides when a held draw key means drawing and
+   says so with `set_drawing`; the service passes that on to the collector.

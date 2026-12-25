@@ -53,10 +53,20 @@ pub(super) enum Msg {
     Picked(Run, Result<Option<Target>, String>),
     Started(Run, Result<Box<dyn Recording>, String>),
     Died(Run, String),
+    Locked(bool),
+    Asleep(bool),
+    LockRequested,
+    /// Whether locking is noticed at all, or why not.
+    Guarded(Result<(), String>),
     Stopped(Run, Result<Stopped, String>),
     Progress(Run, Progress),
     Analysed(Run, Result<PipelineOutput, String>),
-    JobFinished(JobId, Option<Entry>, PathBuf, Result<JobOutput, String>),
+    JobFinished(
+        JobId,
+        Option<Box<Entry>>,
+        PathBuf,
+        Result<JobOutput, String>,
+    ),
     Discarded,
     Recovered(Result<Option<Box<Recovery>>, String>),
     RecoveryEnded,
@@ -94,6 +104,8 @@ pub(super) struct Engine {
     closing: CancellationToken,
     early_death: Option<(Run, String)>,
     settings_stamp: Stamp,
+    /// Why a locked session would go unnoticed.
+    unguarded: Option<String>,
     workers: usize,
 }
 
@@ -125,6 +137,7 @@ impl Engine {
             closing: CancellationToken::new(),
             early_death: None,
             settings_stamp,
+            unguarded: None,
             workers: 0,
         }
     }
@@ -206,8 +219,10 @@ impl Engine {
         }
         active.checkpoint = Instant::now();
         entry.journal.strokes.clone_from(&active.strokes);
-        if let Some(input) = &active.input {
-            entry.journal.collected = input.so_far();
+        if let (Some(input), Some(clock)) = (&active.input, self.machine.clock())
+            && let Some(collected) = input.so_far(clock)
+        {
+            entry.journal.collected = collected;
         }
         entry.save_or_warn();
     }
@@ -251,6 +266,20 @@ impl Engine {
                 } else {
                     self.machine.died(run, reason, monotonic_ns())
                 }
+            }
+            Msg::Locked(locked) => self.machine.set_locked(locked, monotonic_ns()),
+            Msg::Asleep(asleep) => self.machine.set_asleep(asleep, monotonic_ns()),
+            Msg::LockRequested => self.machine.hold(monotonic_ns()),
+            Msg::Guarded(guarded) => {
+                self.unguarded = guarded.err();
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.input.is_some())
+                {
+                    self.warn_unguarded();
+                }
+                Vec::new()
             }
             Msg::Stopped(run, stopped) => {
                 self.workers -= 1;
@@ -345,24 +374,37 @@ impl Engine {
             Effect::ShowRecording { start_ns } => return Ok(self.show(run, start_ns)),
             Effect::Pause { at_ns } => {
                 if let Some(active) = &mut self.active {
-                    active.recording.pause(at_ns);
-                    if let Some(input) = &mut active.input {
-                        input.pause(at_ns);
+                    if let Some(input) = &active.input {
+                        input.pause();
                     }
+                    active.recording.pause(at_ns);
                 }
                 self.parts.overlay.pause(at_ns);
             }
             Effect::Resume { at_ns } => {
                 if let Some(active) = &mut self.active {
                     active.recording.resume(at_ns);
-                    if let Some(input) = &mut active.input {
-                        input.resume(at_ns);
-                    }
                 }
                 self.parts.overlay.resume(at_ns);
+                if let Some(active) = &self.active
+                    && let Some(input) = &active.input
+                {
+                    input.resume();
+                }
             }
-            Effect::Draw(on) => self.parts.overlay.draw(on),
-            Effect::Finish { after, at_ns } => self.finish(run, after, at_ns),
+            Effect::Draw(on) => {
+                if let Some(active) = &self.active
+                    && let Some(input) = &active.input
+                {
+                    input.set_drawing(on);
+                }
+                self.parts.overlay.draw(on);
+            }
+            Effect::Finish {
+                after,
+                at_ns,
+                clock,
+            } => self.finish(run, after, at_ns, clock),
             Effect::Discard => self.discard(),
             Effect::Analyse => self.analyse(run),
             Effect::Settle => {
@@ -550,18 +592,51 @@ impl Engine {
         let Some(spec) = self.entry.as_ref().map(|entry| entry.journal.spec.clone()) else {
             return Vec::new();
         };
-        let handle = super::ServiceHandle::for_run(self.tx.clone(), run);
-        let clock = CaptureClock::new(start_ns);
-        let shown = self.parts.overlay.show(
-            OverlaySetup {
-                clock: clock.clone(),
-                preset: spec.preset,
+        let clock = self
+            .machine
+            .clock()
+            .cloned()
+            .unwrap_or_else(|| CaptureClock::new(start_ns));
+        // A meeting shows no keys and has no drawing, so nothing is read.
+        let input = (spec.preset != Preset::Meeting).then(|| {
+            self.parts.input.start(InputSetup {
                 target: spec.target.clone(),
                 keys: spec.keys,
+                draw_key: self.machine.settings().draw_key.clone(),
+            })
+        });
+        let input = match input {
+            Some(Ok(input)) => {
+                if clock.is_paused() {
+                    input.pause();
+                }
+                for warning in input.warnings() {
+                    self.machine.warn(warning);
+                }
+                self.warn_unguarded();
+                Some(input)
+            }
+            Some(Err(error)) => {
+                self.machine
+                    .warn(format!("Clicks and keys were not recorded: {error}"));
+                None
+            }
+            None => None,
+        };
+        let shown = self.parts.overlay.show(
+            OverlaySetup {
+                clock,
+                preset: spec.preset,
+                target: spec.target,
+                keys: spec.keys,
                 can_draw: self.machine.can_draw(),
+                feed: input.as_ref().map(|input| input.feed()).unwrap_or_default(),
             },
-            handle.clone(),
+            super::ServiceHandle::for_run(self.tx.clone(), run),
         );
+        if let Some(active) = &mut self.active {
+            active.input = input;
+        }
         if let Err(error) = shown {
             if spec.preset == Preset::Annotate {
                 return self
@@ -571,30 +646,18 @@ impl Engine {
             self.machine
                 .warn(format!("The overlay could not be opened: {error}"));
         }
-        // A meeting shows no keys and has no drawing, so nothing is read.
-        if spec.preset == Preset::Meeting {
-            return Vec::new();
-        }
-        let input = self.parts.input.start(
-            InputSetup {
-                clock,
-                target: spec.target,
-                keys: spec.keys,
-                draw_key: self.machine.settings().draw_key.clone(),
-            },
-            handle,
-        );
-        match (input, &mut self.active) {
-            (Ok(input), Some(active)) => active.input = Some(input),
-            (Ok(input), None) => drop(input.stop()),
-            (Err(error), _) => self
-                .machine
-                .warn(format!("Clicks and keys were not recorded: {error}")),
-        }
         Vec::new()
     }
 
-    fn finish(&mut self, run: Run, after: After, at_ns: u64) {
+    fn warn_unguarded(&mut self) {
+        if let Some(reason) = &self.unguarded {
+            self.machine.warn(format!(
+                "Locking the screen would not have paused this recording: {reason}"
+            ));
+        }
+    }
+
+    fn finish(&mut self, run: Run, after: After, at_ns: u64, clock: CaptureClock) {
         let (Some(mut active), Some(entry)) = (self.active.take(), &mut self.entry) else {
             self.work(
                 "capture-stop",
@@ -605,10 +668,10 @@ impl Engine {
         };
         // Nothing after the command belongs in the movie, least of all the
         // overlay going away. Pausing twice changes nothing.
-        active.recording.pause(at_ns);
-        if let Some(input) = &mut active.input {
-            input.pause(at_ns);
+        if let Some(input) = &active.input {
+            input.pause();
         }
+        active.recording.pause(at_ns);
         let strokes = self.parts.overlay.finish().unwrap_or(active.strokes);
         entry.journal.after = after;
         entry.journal.strokes = strokes;
@@ -619,7 +682,7 @@ impl Engine {
         self.work(
             "capture-stop",
             move || {
-                let collected = input.map(|input| input.stop()).unwrap_or_default();
+                let collected = input.map(|input| input.stop(&clock)).unwrap_or_default();
                 let finished = catch_unwind(AssertUnwindSafe(|| recording.stop()))
                     .unwrap_or_else(|_| Err("The recorder failed".to_string()));
                 let movie = finished.or_else(|error| {
@@ -673,7 +736,7 @@ impl Engine {
         self.work(
             "capture-discard",
             move || {
-                drop(input.map(|input| input.stop()));
+                drop(input);
                 recording.discard();
                 if let Some(entry) = entry {
                     entry.remove();
@@ -737,14 +800,14 @@ impl Engine {
                     jobs::meeting(&settings.meeting_command, &context, jobs::MEETING_LIMIT)
                 }
             },
-            move |finished| Msg::JobFinished(id, entry, recording, finished),
+            move |finished| Msg::JobFinished(id, entry.map(Box::new), recording, finished),
         );
     }
 
     fn job_finished(
         &mut self,
         id: JobId,
-        entry: Option<Entry>,
+        entry: Option<Box<Entry>>,
         recording: PathBuf,
         finished: Result<JobOutput, String>,
     ) -> Vec<Effect> {
@@ -848,6 +911,10 @@ impl Engine {
                 | Msg::Drawing(..)
                 | Msg::Strokes(..)
                 | Msg::Died(..)
+                | Msg::Locked(_)
+                | Msg::Asleep(_)
+                | Msg::LockRequested
+                | Msg::Guarded(_)
                 | Msg::Progress(..)
                 | Msg::ShutDown => {}
             }

@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::ServiceHandle;
 use super::ports::*;
-use crate::capture::clock::monotonic_ns;
+use crate::capture::clock::{CaptureClock, monotonic_ns};
+use crate::capture::input::LiveFeed;
 use crate::capture::model::{Event, Rect, Session, Stroke, StrokePoint, Target, TargetMode};
 use crate::capture::protocol::{ExportFormat, Phase, Progress, State};
 
@@ -221,11 +222,7 @@ impl Recording for FakeRecording {
 }
 
 impl Input for Fakes {
-    fn start(
-        &self,
-        _setup: InputSetup,
-        _service: ServiceHandle,
-    ) -> Result<Box<dyn Collecting>, String> {
+    fn start(&self, _setup: InputSetup) -> Result<Box<dyn Collecting>, String> {
         let how = self.script().input;
         act(how, "input", None)?;
         self.call("input");
@@ -234,15 +231,29 @@ impl Input for Fakes {
 }
 
 impl Collecting for Fakes {
-    fn pause(&mut self, _at_ns: u64) {}
-
-    fn resume(&mut self, _at_ns: u64) {}
-
-    fn so_far(&self) -> Collected {
-        collected()
+    fn feed(&self) -> LiveFeed {
+        LiveFeed::default()
     }
 
-    fn stop(self: Box<Self>) -> Collected {
+    fn warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn pause(&self) {
+        self.call("input pause");
+    }
+
+    fn resume(&self) {
+        self.call("input resume");
+    }
+
+    fn set_drawing(&self, _on: bool) {}
+
+    fn so_far(&self, _clock: &CaptureClock) -> Option<Collected> {
+        Some(collected())
+    }
+
+    fn stop(self: Box<Self>, _clock: &CaptureClock) -> Collected {
         collected()
     }
 }

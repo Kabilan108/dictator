@@ -87,6 +87,7 @@ impl Rig {
                 runtime: self.dir.path().join("runtime.json"),
             },
             journals: self.dir.path().join("journals"),
+            guard: crate::capture::service::guard::Guard::Off,
         };
         Service::start(fakes.parts(), options, || {}).unwrap()
     }

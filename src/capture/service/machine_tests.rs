@@ -151,6 +151,10 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
     gone.check_movie(|_| false);
     let mut gone_with_bundle = done(Preset::Annotate);
     gone_with_bundle.check_movie(|_| false);
+    let locked = |mut machine: Machine| {
+        machine.set_locked(true, 4000 * MS);
+        machine
+    };
     let mut unpublishable = done(Preset::Record);
     unpublishable.configure(CaptureSettings::default());
     vec![
@@ -262,6 +266,19 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             vec![Start, Dismiss, Copy],
         ),
         ("failed", failed(), Phase::Error, vec![Start, Dismiss]),
+        ("idle, locked", locked(machine()), Phase::Idle, vec![]),
+        (
+            "recording, locked",
+            locked(recording(Preset::Annotate)),
+            Phase::Paused,
+            vec![Stop, Cancel],
+        ),
+        (
+            "done, locked",
+            locked(done(Preset::Record)),
+            Phase::Done,
+            without(&[Start]),
+        ),
     ]
 }
 
@@ -355,6 +372,8 @@ fn no_order_of_events_makes_actions_lie() {
                     drop(machine.job_finished(job, result, random(3) > 0));
                 }
                 10 if random(4) == 0 => drop(machine.died(run, "unplugged".into(), now * MS)),
+                10 => drop(machine.set_locked(!ok, now * MS)),
+                _ if random(3) == 0 => drop(machine.set_asleep(!ok, now * MS)),
                 _ => drop(machine.set_drawing(ok)),
             }
             let state = machine.state(now * MS);
@@ -364,6 +383,7 @@ fn no_order_of_events_makes_actions_lie() {
             assert_eq!(state.error.is_some(), state.phase == Phase::Error);
             assert_eq!(state.progress.is_some(), state.phase == Phase::Processing);
             assert!(!state.drawing || state.phase == Phase::Recording);
+            assert!(!machine.away() || state.phase != Phase::Recording);
         }
     }
     assert_eq!(seen.len(), 7, "a phase was never reached: {seen:?}");
@@ -413,13 +433,18 @@ fn a_stop_while_paused_counts_no_paused_time() {
     let mut machine = paused(Preset::Annotate);
     assert_eq!(machine.state(8000 * MS).elapsed_ms, 2000);
     let effects = machine.command(STOP, at(9000)).unwrap();
-    assert_eq!(
-        effects,
-        [Effect::Finish {
-            after: After::Bundle,
-            at_ns: 9000 * MS
-        }]
-    );
+    let [
+        Effect::Finish {
+            after,
+            at_ns,
+            clock,
+        },
+    ] = &effects[..]
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!((*after, *at_ns), (After::Bundle, 9000 * MS));
+    assert_eq!(clock.elapsed_ms(20_000 * MS), 2000);
     let state = machine.state(20_000 * MS);
     assert_eq!((state.phase, state.elapsed_ms), (Phase::Processing, 2000));
 }
@@ -662,4 +687,35 @@ fn every_state_says_what_a_bare_start_would_use() {
         assert_eq!(audio(defaults.record), (false, false), "{name}");
         assert_eq!(audio(defaults.meeting), (true, true), "{name}");
     }
+}
+
+#[test]
+fn a_lock_before_the_first_frame_starts_the_recording_paused() {
+    for unlocked_again in [false, true] {
+        let mut machine = starting(Preset::Annotate);
+        assert_eq!(machine.set_locked(true, 500 * MS), []);
+        if unlocked_again {
+            machine.set_locked(false, 600 * MS);
+        }
+        let start_ns = 1000 * MS;
+        assert_eq!(
+            machine.started(1, Ok(start_ns)),
+            [
+                Effect::Pause { at_ns: start_ns },
+                Effect::ShowRecording { start_ns }
+            ]
+        );
+        let state = machine.state(9000 * MS);
+        assert_eq!((state.phase, state.elapsed_ms), (Phase::Paused, 0));
+        assert_eq!(state.actions.contains(&Resume), unlocked_again);
+    }
+
+    // It says nothing about the recording after that.
+    let mut machine = starting(Preset::Record);
+    machine.hold(500 * MS);
+    machine.command(Command::Cancel, at(600)).unwrap();
+    machine.command(start(Preset::Record), at(700)).unwrap();
+    machine.picked(2, Ok(Some(target())));
+    machine.started(2, Ok(1000 * MS));
+    assert_eq!(machine.phase(), Phase::Recording);
 }

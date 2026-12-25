@@ -33,7 +33,7 @@ impl Client {
 
     /// The next message, waiting for as long as it takes; `None` once the
     /// service has gone away.
-    pub fn next(&mut self) -> Result<Option<Message>> {
+    pub fn receive(&mut self) -> Result<Option<Message>> {
         if let Some(state) = self.held.pop_front() {
             return Ok(Some(Message::State(Box::new(state))));
         }

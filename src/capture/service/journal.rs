@@ -31,7 +31,8 @@ pub enum Reached {
     HandingOff,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Its events can hold typed text, so it has no `Debug`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Journal {
     pub reached: Reached,
     pub after: After,
@@ -45,7 +46,6 @@ pub struct Journal {
     pub collected: Collected,
 }
 
-#[derive(Debug)]
 pub struct Entry {
     folder: PathBuf,
     pub journal: Journal,
@@ -142,7 +142,10 @@ impl Journals {
 fn read(path: &Path) -> Option<Journal> {
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes)
-        .inspect_err(|error| warn!(%error, path = %path.display(), "unreadable journal"))
+        // The error itself can quote the journal, and with it typed text.
+        .inspect_err(|error| {
+            warn!(line = error.line(), column = error.column(), path = %path.display(), "unreadable journal");
+        })
         .ok()
 }
 

@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::ServiceHandle;
 use super::naming::AudioTrack;
 use crate::capture::clock::CaptureClock;
+use crate::capture::input::LiveFeed;
 use crate::capture::model::{CursorSample, Event, Session, Stroke, Target, WindowSnapshot};
 use crate::capture::protocol::{ExportFormat, KeyDisplay, Preset, Progress, State, TargetKind};
 use crate::utils::Config;
@@ -111,14 +112,14 @@ pub trait Recording: Send {
 
 #[derive(Clone, Debug)]
 pub struct InputSetup {
-    pub clock: CaptureClock,
     pub target: Target,
     pub keys: KeyDisplay,
     pub draw_key: String,
 }
 
-/// What the input collector knows. Strokes come from the overlay.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// What the input collector knows. Strokes come from the overlay. It can hold
+/// typed text, so it has no `Debug`.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Collected {
     pub events: Vec<Event>,
     pub cursor: Vec<CursorSample>,
@@ -126,24 +127,28 @@ pub struct Collected {
 }
 
 pub trait Input: Send + Sync {
-    /// Starts collecting. When the draw key turns the pen on or off, say so
-    /// with [`ServiceHandle::set_drawing`].
-    fn start(
-        &self,
-        setup: InputSetup,
-        service: ServiceHandle,
-    ) -> Result<Box<dyn Collecting>, String>;
+    fn start(&self, setup: InputSetup) -> Result<Box<dyn Collecting>, String>;
 }
 
+/// Paused before everything else and resumed after it, so no key falls into
+/// a pause.
 pub trait Collecting: Send {
-    fn pause(&mut self, at_ns: u64);
-    fn resume(&mut self, at_ns: u64);
+    /// What the overlay shows as it happens.
+    fn feed(&self) -> LiveFeed;
+    /// What this recording goes without.
+    fn warnings(&self) -> Vec<String>;
+    fn pause(&self);
+    fn resume(&self);
+    fn set_drawing(&self, on: bool);
     /// Everything so far, saved now and then so a crash does not lose it.
-    fn so_far(&self) -> Collected;
-    fn stop(self: Box<Self>) -> Collected;
+    /// `None` when the collector only knows at the end.
+    fn so_far(&self, _clock: &CaptureClock) -> Option<Collected> {
+        None
+    }
+    fn stop(self: Box<Self>, clock: &CaptureClock) -> Collected;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OverlaySetup {
     pub clock: CaptureClock,
     pub preset: Preset,
@@ -151,6 +156,8 @@ pub struct OverlaySetup {
     pub keys: KeyDisplay,
     /// Whether the pen is offered.
     pub can_draw: bool,
+    /// Pointer, buttons, draw key and shown keys. Silent for a meeting.
+    pub feed: LiveFeed,
 }
 
 /// The on-screen parts during a recording. No call may wait on the user, and

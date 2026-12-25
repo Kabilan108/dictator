@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::input::DrawKey;
 use super::protocol::KeyDisplay;
 use crate::provider::{
     load_override, load_runtime_entry, provider_problem, resolve_active, save_runtime_entry,
@@ -70,8 +71,8 @@ impl CaptureSettings {
                 FPS_RANGE.end()
             );
         }
-        if self.draw_key.trim().is_empty() {
-            bail!("The draw key cannot be empty");
+        if DrawKey::parse(&self.draw_key).is_none() {
+            bail!("{} cannot be used as the draw key", self.draw_key);
         }
         if self.keys == KeyDisplay::All {
             bail!("Showing typed text can only be chosen for one recording at a time");
@@ -144,8 +145,11 @@ impl Overrides {
         if read
             .draw_key
             .as_deref()
-            .is_some_and(|key| key.trim().is_empty())
+            .is_some_and(|key| DrawKey::parse(key).is_none())
         {
+            problems.push(format!(
+                "`capture.draw_key` in {source} is not a key that can draw"
+            ));
             read.draw_key = None;
         }
         read

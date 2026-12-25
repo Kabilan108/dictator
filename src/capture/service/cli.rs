@@ -330,7 +330,7 @@ fn control(service: &Remote, command: Commands, out: &mut dyn Write) -> Result<(
 fn status(service: &Remote, json: bool, follow: bool, out: &mut dyn Write) -> Result<()> {
     let mut client = service.connect()?;
     if follow {
-        while let Some(message) = client.next()? {
+        while let Some(message) = client.receive()? {
             if matches!(message, Message::State(_)) {
                 print_json(&message, out)?;
             }

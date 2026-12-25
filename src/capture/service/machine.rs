@@ -110,6 +110,8 @@ pub enum Effect {
     Finish {
         after: After,
         at_ns: u64,
+        /// What the events are timed by.
+        clock: CaptureClock,
     },
     /// Close the overlay and delete what was recorded.
     Discard,
@@ -204,6 +206,10 @@ pub struct Machine {
     info: Info,
     warnings: Vec<String>,
     settings: CaptureSettings,
+    locked: bool,
+    asleep: bool,
+    /// The session was locked while a recording was starting.
+    hold_at_start: bool,
 }
 
 impl Machine {
@@ -278,6 +284,10 @@ impl Machine {
             Stage::Done(outcome) => Some(outcome),
             _ => None,
         };
+        // Never while someone may be typing a password.
+        if self.away() && matches!(action, Action::Start | Action::Resume) {
+            return Some("The session is locked");
+        }
         let (accepted, otherwise) = match action {
             Action::Start => (
                 matches!(self.stage, Stage::Idle | Stage::Done(_) | Stage::Failed(_)),
@@ -434,6 +444,7 @@ impl Machine {
 
     fn start(&mut self, request: StartRequest, now: Now) -> Vec<Effect> {
         self.reset();
+        self.hold_at_start = false;
         self.run += 1;
         let (microphone, desktop_audio) = naming::audio_defaults(request.preset);
         let microphone = request.microphone.unwrap_or(microphone);
@@ -479,13 +490,22 @@ impl Machine {
     }
 
     fn finish(&mut self, after: After, died: Option<String>, at_ns: u64) -> Vec<Effect> {
-        let elapsed_ms = self.clock().map_or(0, |clock| clock.elapsed_ms(at_ns));
+        let mut clock = self
+            .clock()
+            .cloned()
+            .unwrap_or_else(|| CaptureClock::new(at_ns));
+        let elapsed_ms = clock.elapsed_ms(at_ns);
+        clock.pause(at_ns);
         self.stage = Stage::Stopping {
             elapsed_ms,
             after,
             died,
         };
-        vec![Effect::Finish { after, at_ns }]
+        vec![Effect::Finish {
+            after,
+            at_ns,
+            clock,
+        }]
     }
 
     /// Before the movie is finished a cancel deletes it. Afterwards it only
@@ -578,12 +598,49 @@ impl Machine {
                     clock: CaptureClock::new(start_ns),
                     drawing: false,
                 };
-                vec![Effect::ShowRecording { start_ns }]
+                let mut effects = Vec::new();
+                if self.away() || self.hold_at_start {
+                    effects = self.hold(start_ns);
+                }
+                // After the pause, so nothing is collected before it.
+                effects.push(Effect::ShowRecording { start_ns });
+                effects
             }
             Err(error) => {
                 self.stage = Stage::Failed(error);
                 vec![Effect::Settle]
             }
+        }
+    }
+
+    fn away(&self) -> bool {
+        self.locked || self.asleep
+    }
+
+    /// Whether the screen is locked. A recording pauses, and only the user
+    /// resumes it, after unlocking.
+    pub fn set_locked(&mut self, locked: bool, at_ns: u64) -> Vec<Effect> {
+        self.locked = locked;
+        if locked { self.hold(at_ns) } else { Vec::new() }
+    }
+
+    pub fn set_asleep(&mut self, asleep: bool, at_ns: u64) -> Vec<Effect> {
+        self.asleep = asleep;
+        if asleep { self.hold(at_ns) } else { Vec::new() }
+    }
+
+    /// Pauses for the user, who is about to leave or has left.
+    pub fn hold(&mut self, at_ns: u64) -> Vec<Effect> {
+        match &self.stage {
+            Stage::Selecting | Stage::Starting => {
+                self.hold_at_start = true;
+                Vec::new()
+            }
+            Stage::Recording { clock, .. } if !clock.is_paused() => {
+                self.warn(HELD.to_string());
+                self.toggle_pause(at_ns)
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -938,6 +995,7 @@ impl Machine {
     }
 }
 
+const HELD: &str = "It was paused when the session locked or went to sleep";
 const CLIPBOARD_FAILED: &str = "The clipboard was not set";
 const BUNDLE_CANCELLED: &str = "The bundle was not built because it was cancelled";
 

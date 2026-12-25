@@ -4,6 +4,8 @@
 //! - [`machine`]: every phase and command, with no I/O
 //! - [`ports`]: what the other capture parts must provide
 //! - `engine`: the thread that carries out the machine's decisions
+//! - [`guard`]: pausing when the session locks or sleeps
+//! - [`input`]: the real input collector as one of the parts
 //! - [`ui`]: the channel to the overlay and picker on the main thread
 //! - `socket`, [`client`], [`cli`]: how everyone else talks to it
 //! - [`journal`]: what survives a crash
@@ -17,13 +19,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use self::engine::{Engine, Msg};
+use self::guard::Guard;
 use self::journal::Journals;
 use self::machine::Run;
 use self::ports::Parts;
@@ -37,6 +40,8 @@ pub mod cli;
 pub mod client;
 pub mod desktop;
 mod engine;
+pub mod guard;
+pub mod input;
 pub mod jobs;
 pub mod journal;
 pub mod machine;
@@ -57,6 +62,7 @@ pub struct Options {
     pub sources: Sources,
     /// Holds a folder for every recording whose result is not safe yet.
     pub journals: PathBuf,
+    pub guard: Guard,
 }
 
 impl Default for Options {
@@ -65,6 +71,7 @@ impl Default for Options {
             socket: default_socket_path(),
             sources: Sources::default(),
             journals: crate::utils::STATE_DIR.join("capture"),
+            guard: Guard::default(),
         }
     }
 }
@@ -95,7 +102,7 @@ impl ServiceHandle {
         let _ = self.engine.send(Msg::Command(command, answer));
     }
 
-    /// The draw key or the overlay turned the pen on or off.
+    /// The overlay turned the pen on or off, by itself or for the draw key.
     pub fn set_drawing(&self, on: bool) {
         let _ = self.engine.send(Msg::Drawing(self.run, on));
     }
@@ -163,6 +170,7 @@ impl Service {
         let server = {
             let _runtime = runtime.enter();
             let listener = socket.listen()?;
+            runtime.spawn(guard::watch(options.guard, tx.clone(), closing.clone()));
             runtime.spawn(socket::serve(listener, hub, tx.clone(), closing.clone()))
         };
         let engine = std::thread::Builder::new()
@@ -243,6 +251,10 @@ impl Drop for Service {
     }
 }
 
+/// A process that was just being forked keeps the lock of a service that has
+/// ended until it runs its own program, so a restart may find it taken.
+const LOCK_LIMIT: Duration = Duration::from_secs(1);
+
 /// Held for as long as the service runs, so there is one recorder per
 /// session however many processes try. The kernel releases it after a crash.
 fn only_instance(socket: &Path) -> Result<File> {
@@ -255,13 +267,19 @@ fn only_instance(socket: &Path) -> Result<File> {
         .mode(0o600)
         .open(&path)
         .with_context(|| format!("failed to open {}", path.display()))?;
-    // SAFETY: `file` is an open descriptor for the length of the call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(file);
+    let deadline = Instant::now() + LOCK_LIMIT;
+    loop {
+        // SAFETY: `file` is an open descriptor for the length of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(error).with_context(|| format!("failed to lock {}", path.display()));
+        }
+        if Instant::now() >= deadline {
+            bail!("another dictator-capture is already running");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let error = std::io::Error::last_os_error();
-    if error.kind() == std::io::ErrorKind::WouldBlock {
-        bail!("another dictator-capture is already running");
-    }
-    Err(error).with_context(|| format!("failed to lock {}", path.display()))
 }
