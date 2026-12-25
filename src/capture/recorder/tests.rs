@@ -1,14 +1,20 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use ffmpeg_sys_next as ff;
 use tokio_util::sync::CancellationToken;
 
+use super::audio::{Chunk, Heard, Source};
+use super::engine::{Engine, Inbox, Input, MOST_QUEUED, Parts, SharedClock, inbox};
 use super::ffi::Frame;
 use super::movie::{AudioFormat, Movie, SAMPLE_RATE};
-use super::screen::Crop;
+use super::narration::Narration;
+use super::screen::{Control, Crop, Picture};
 use super::video::{Encoder, VideoFormat};
 use super::*;
+use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::model::Rect;
 use crate::capture::protocol::ExportFormat;
 
@@ -245,7 +251,7 @@ fn small_odd_and_full_size_regions_all_record() {
             height: asked.1,
             ..output
         };
-        let crop = Crop::new(region, output, (3440, 1440)).unwrap();
+        let crop = Crop::new(region, output, (3440, 1440), 1.0).unwrap();
         let size = (crop.width, crop.height);
         assert_eq!(size, expected, "at most one row and column is lost");
 
@@ -377,4 +383,229 @@ fn a_cancelled_export_ends_at_once_and_leaves_nothing_behind() {
         assert_eq!(reports, 1, "nothing was done after cancelling");
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
+}
+
+/// An engine fed by hand instead of by a screen and `parec`.
+struct Driven {
+    inputs: Inbox,
+    clock: SharedClock,
+    engine: JoinHandle<anyhow::Result<Option<Recording>>>,
+    events: Receiver<Event>,
+}
+
+impl Driven {
+    /// `queued` is waiting before the engine runs, as after a stall.
+    fn new(directory: &Path, sources: &[Source], hold: bool, queued: Vec<Input>) -> Self {
+        let movie_path = directory.join("driven.mp4");
+        let layout = audio_layout(sources);
+        let formats: Vec<_> = layout.iter().map(AudioTrack::format).collect();
+        let file = File::create(&movie_path).unwrap();
+        let movie = Movie::create(file, format(), &[Encoder::X264], None, &formats).unwrap();
+        let narration = sources.contains(&Source::Microphone).then(|| {
+            let path = directory.join("driven.wav");
+            (Narration::create(&path).unwrap(), path)
+        });
+        let (inputs, engine_inputs) = inbox();
+        let (sender, events) = channel();
+        let clock = SharedClock::default();
+        for input in queued {
+            inputs.send(input);
+        }
+        let engine = Engine::new(Parts {
+            movie,
+            movie_path,
+            narration,
+            size: (WIDTH, HEIGHT),
+            layout,
+            sources: sources.to_vec(),
+            clock: Arc::clone(&clock),
+            control: Control::new().unwrap(),
+            listeners: Vec::new(),
+            screen: std::thread::spawn(|| {}),
+            events: sender,
+            inputs: engine_inputs,
+            hold,
+        });
+        Self {
+            inputs,
+            clock,
+            engine: std::thread::spawn(move || engine.run()),
+            events,
+        }
+    }
+
+    fn stop(self, at_ns: u64) -> anyhow::Result<Option<Recording>> {
+        self.inputs.send(Input::Stop { at_ns });
+        self.engine.join().unwrap()
+    }
+}
+
+fn picture(colour: [u8; 3], at_ns: u64) -> Input {
+    Input::Picture(Picture {
+        frame: solid(colour),
+        at_ns,
+    })
+}
+
+/// Ten milliseconds of a steady 0.25 ending at `at_ns`.
+fn sound(at_ns: u64) -> Input {
+    Input::Heard(
+        Source::Microphone,
+        Heard::Chunk(Chunk {
+            samples: vec![0.25; SAMPLE_RATE as usize / 100],
+            arrived_ns: at_ns,
+            stream: 1,
+        }),
+    )
+}
+
+#[test]
+fn sound_that_waited_out_a_stall_is_not_replaced_by_silence() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = monotonic_ns();
+    let start = now - 10_000 * MS;
+    let mut queued = vec![picture(RED, start)];
+    queued.extend((1..=1_010).map(|n| sound(start + n * 10 * MS)));
+    let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
+    let done = driven.stop(now).unwrap().unwrap();
+    assert!(done.duration_ms.abs_diff(10_000) <= 1);
+    let wav = std::fs::read(done.narration.unwrap()).unwrap();
+    let samples = wav[44..].as_chunks::<2>().0;
+    let quiet = samples
+        .iter()
+        .filter(|sample| i16::from_le_bytes(**sample) < 4_000)
+        .count();
+    assert!(quiet < 16_000 / 20, "{} ms of silence", quiet / 16);
+}
+
+/// Pictures no encoder can shrink, so that most of the file is one track.
+fn noise(seed: u32) -> Frame {
+    painted((WIDTH, HEIGHT), |x, y| {
+        let mixed = (x + y * WIDTH + seed * 7_919).wrapping_mul(2_654_435_761);
+        [(mixed >> 24) as u8, (mixed >> 16) as u8, (mixed >> 8) as u8]
+    })
+}
+
+#[test]
+fn any_torn_end_is_recovered() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("torn.mp4");
+    let tracks = [AudioFormat {
+        channels: 1,
+        title: "Microphone",
+    }];
+    let file = File::create(&path).unwrap();
+    let mut movie = Movie::create(file, format(), &[Encoder::X264], None, &tracks).unwrap();
+    for tenth in 0..80 {
+        movie
+            .show(&noise(tenth), u64::from(tenth) * 100 * MS)
+            .unwrap();
+        movie
+            .hear(0, &vec![0.1; SAMPLE_RATE as usize / 10])
+            .unwrap();
+    }
+    drop(movie);
+    let whole = std::fs::read(&path).unwrap();
+    let mut last = 0;
+    for percent in (45..100).step_by(4) {
+        std::fs::write(&path, &whole[..whole.len() * percent / 100]).unwrap();
+        let info = recover(&path).unwrap_or_else(|err| panic!("cut to {percent}%: {err:#}"));
+        assert!(info.duration_ms >= last, "{percent}%: {info:?}");
+        last = info.duration_ms;
+        assert_eq!(probe(&path).unwrap(), info);
+        // What it says it holds can be read to the end.
+        let end = &frames_at(&path, &[info.duration_ms - 1], 0).unwrap()[0];
+        assert_eq!((end.width, end.height), (WIDTH, HEIGHT));
+    }
+    assert!(last > 5_000, "only {last} ms of 8 s");
+}
+
+#[test]
+fn an_export_is_private_and_touches_no_other_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let movie = colour_movie(directory.path());
+    let other = directory.path().join(".out.gif.partial");
+    std::fs::write(&other, "someone else's").unwrap();
+    let output = directory.path().join("out.gif");
+    let cancel = CancellationToken::new();
+    export(&movie, ExportFormat::Gif, &output, &cancel, |_| {}).unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"someone else's");
+    let mode = output.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+fn change_clock(driven: &Driven, change: impl FnOnce(&mut CaptureClock)) {
+    change(driven.clock.lock().unwrap().as_mut().unwrap());
+}
+
+#[test]
+fn a_recording_paused_from_its_start_holds_nothing_from_before_the_resume() {
+    let directory = tempfile::tempdir().unwrap();
+    let start = monotonic_ns();
+    let queued = vec![picture(RED, start), picture(RED, start + 16 * MS)];
+    let driven = Driven::new(directory.path(), &[], true, queued);
+    let started = driven.events.recv().unwrap();
+    assert_eq!(started, Event::Started { start_ns: start });
+    // The caller is slow to pause, and resumes before the recorder has even
+    // looked at what it held back.
+    std::thread::sleep(Duration::from_millis(150));
+    let resumed = monotonic_ns();
+    change_clock(&driven, |clock| {
+        clock.pause(start);
+        clock.resume(resumed);
+    });
+    driven.inputs.send(Input::Begin);
+    driven.inputs.send(picture(BLUE, resumed + 5 * MS));
+    let done = driven.stop(resumed + 300 * MS).unwrap().unwrap();
+    assert_eq!((done.duration_ms, done.pictures), (300, 1));
+    for frame in frames_at(&done.movie, &[0, 1, 10, 299], 0).unwrap() {
+        assert_colour(&frame, BLUE);
+    }
+}
+
+#[test]
+fn a_recording_that_never_resumed_leaves_no_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let start = monotonic_ns();
+    let queued = vec![picture(RED, start)];
+    let driven = Driven::new(directory.path(), &[Source::Microphone], true, queued);
+    driven.events.recv().unwrap();
+    change_clock(&driven, |clock| clock.pause(start));
+    driven.inputs.send(Input::Begin);
+    assert!(driven.stop(monotonic_ns()).is_err());
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn what_was_held_back_is_recorded_once_begun() {
+    let directory = tempfile::tempdir().unwrap();
+    let start = monotonic_ns();
+    let queued = vec![picture(RED, start), picture(BLUE, start + 100 * MS)];
+    let driven = Driven::new(directory.path(), &[], true, queued);
+    driven.events.recv().unwrap();
+    driven.inputs.send(Input::Begin);
+    let done = driven.stop(start + 200 * MS).unwrap().unwrap();
+    let frames = frames_at(&done.movie, &[0, 99, 101], 0).unwrap();
+    for (frame, colour) in frames.iter().zip([RED, RED, BLUE]) {
+        assert_colour(frame, colour);
+    }
+}
+
+#[test]
+fn sound_nobody_takes_is_bounded_and_does_not_block_commands() {
+    let (inbox, outbox) = inbox();
+    let chunk = SAMPLE_RATE as usize / 100;
+    for n in 0..MOST_QUEUED / chunk + 1_000 {
+        inbox.send(sound(n as u64));
+    }
+    inbox.send(Input::Cancel);
+    let mut chunks = 0;
+    while let Some(Input::Heard(..)) = outbox.recv() {
+        chunks += 1;
+    }
+    assert_eq!(chunks, MOST_QUEUED / chunk);
+    // Taking it out makes room again.
+    inbox.send(sound(0));
+    assert!(matches!(outbox.recv(), Some(Input::Heard(..))));
 }

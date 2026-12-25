@@ -10,8 +10,8 @@ use ffmpeg_sys_next as ff;
 use super::decode::{Input, MovieInfo, probe};
 use super::ffi::{Options, Output, Packet};
 
-/// A torn last fragment may cost this much; losing more means the copy went
-/// wrong.
+/// How much shorter a copied track may look, by rounding and the encoder's
+/// lead-in. More means the copy went wrong.
 const TOLERATED_LOSS_MS: u64 = 100;
 
 /// Turns the fragments a killed recording left into an ordinary movie, in
@@ -23,13 +23,17 @@ pub fn recover(movie: &Path) -> Result<MovieInfo> {
     if !is_unfinished(movie).with_context(|| format!("read {}", movie.display()))? {
         return probe(movie);
     }
-    let before = probe(movie)?;
     let copy = Copy::beside(movie)?;
-    remux(movie, &copy.0)?;
-    let after = probe(&copy.0).context("check the recovered movie")?;
+    let read = remux(movie, &copy.0)?;
+    let written = Input::open(&copy.0)
+        .and_then(|mut copy| copy.stream_ends())
+        .context("check the recovered movie")?;
     ensure!(
-        after.duration_ms + TOLERATED_LOSS_MS >= before.duration_ms
-            && after.audio.len() == before.audio.len(),
+        read.len() == written.len()
+            && read
+                .iter()
+                .zip(&written)
+                .all(|(read, written)| written + TOLERATED_LOSS_MS >= *read),
         "the recovered movie is incomplete; the original is untouched"
     );
     // On the disk before it takes the original's place.
@@ -39,7 +43,7 @@ pub fn recover(movie: &Path) -> Result<MovieInfo> {
     if let Some(directory) = movie.parent() {
         File::open(directory)?.sync_all()?;
     }
-    Ok(after)
+    probe(movie)
 }
 
 /// Fragments lie open in the file until finishing hides them.
@@ -76,7 +80,9 @@ fn is_unfinished(movie: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-fn remux(from: &Path, to: &Path) -> Result<()> {
+/// Copies every complete packet, and returns when each track's last one ends.
+/// The file's own idea of its length counts what was never written.
+fn remux(from: &Path, to: &Path) -> Result<Vec<u64>> {
     let mut input = Input::open(from)?;
     let mut output = Output::create(super::create_private(to)?, "mp4")?;
     for index in 0..input.stream_count() {
@@ -85,15 +91,19 @@ fn remux(from: &Path, to: &Path) -> Result<()> {
     }
     output.begin(&Options::default())?;
     let mut packet = Packet::new()?;
+    let mut ends = vec![0; input.stream_count()];
     while input.read(&mut packet)? {
         // SAFETY: the packet was just read.
         let torn = unsafe { (*packet.as_ptr()).flags & ff::AV_PKT_FLAG_CORRUPT != 0 };
         if !torn {
+            let end = &mut ends[packet.stream()];
+            *end = input.end_of(&packet).max(*end);
             let packet = std::mem::replace(&mut packet, Packet::new()?);
             output.write(packet.stream(), packet)?;
         }
     }
-    output.finish()
+    output.finish()?;
+    Ok(ends)
 }
 
 /// Deleted unless it was renamed away.

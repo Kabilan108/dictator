@@ -6,8 +6,9 @@
 //! for a copy.
 
 use std::ffi::CStr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use ash::{ext, khr, vk};
@@ -20,8 +21,10 @@ const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 const NVIDIA: u32 = 0x10de;
 /// What both CUDA and the encoders accept as a row's alignment.
 const ROW_ALIGNMENT: u32 = 256;
+/// What encoders may read past the end of a picture.
+const PADDING: u64 = 256;
 const COPY_TIMEOUT_NS: u64 = 1_000_000_000;
-const DRAW_TIMEOUT_MS: i32 = 1_000;
+const DRAW_TIMEOUT: Duration = Duration::from_secs(1);
 
 const DEVICE_EXTENSIONS: [&CStr; 5] = [
     khr::external_memory_fd::NAME,
@@ -331,6 +334,8 @@ pub(super) struct GpuPicture {
     reader: Option<Reader>,
     /// Of the copied part.
     pub stride: usize,
+    /// All of the buffer.
+    length: usize,
     /// The image as the compositor knows it.
     shared: Option<OwnedFd>,
     image: vk::Image,
@@ -363,6 +368,7 @@ impl GpuPicture {
         let mut picture = Self {
             reader: None,
             stride: stride as usize,
+            length: 0,
             shared: None,
             image: vk::Image::null(),
             image_memory: vk::DeviceMemory::null(),
@@ -377,7 +383,9 @@ impl GpuPicture {
         unsafe {
             let dma_buf = picture.allocate_image(whole)?;
             picture.shared = Some(dma_buf.fd.try_clone()?);
-            picture.allocate_buffer(u64::from(stride) * u64::from(part.3), cuda)?;
+            let length = u64::from(stride) * u64::from(part.3) + PADDING;
+            picture.allocate_buffer(length, cuda)?;
+            picture.length = length as usize;
             picture.record(part)?;
             Ok((picture, dma_buf))
         }
@@ -663,18 +671,21 @@ impl GpuPicture {
     /// Some compositors hand a picture over while the GPU still draws it and
     /// leave a fence on the DMA-BUF, which Vulkan does not look at by itself.
     fn await_drawing(&self) -> Result<()> {
-        let Some(shared) = &self.shared else {
-            return Ok(());
+        match &self.shared {
+            Some(shared) => await_readable(shared.as_fd(), DRAW_TIMEOUT)
+                .context("the compositor did not finish drawing"),
+            None => Ok(()),
+        }
+    }
+
+    /// The copied part's memory, which may be the GPU's own address for it.
+    pub fn span(&self) -> (*mut u8, usize) {
+        let start = match &self.reader {
+            Some(Reader::Cuda(memory)) => memory.address(),
+            Some(Reader::Cpu(pixels)) => pixels.cast_mut(),
+            None => std::ptr::null_mut(),
         };
-        let mut poll = libc::pollfd {
-            fd: shared.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one live descriptor.
-        let ready = unsafe { libc::poll(&mut poll, 1, DRAW_TIMEOUT_MS) };
-        ensure!(ready != 0, "the compositor did not finish drawing");
-        Ok(())
+        (start, self.length)
     }
 
     pub fn cuda(&self) -> Option<&CudaMemory> {
@@ -683,12 +694,33 @@ impl GpuPicture {
             _ => None,
         }
     }
+}
 
-    pub fn cpu(&self) -> Option<*const u8> {
-        match self.reader {
-            Some(Reader::Cpu(pixels)) => Some(pixels),
-            _ => None,
+fn await_readable(fd: BorrowedFd<'_>, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // SAFETY: one live descriptor.
+        let ready = unsafe { libc::poll(&mut poll, 1, left.as_millis() as i32) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
         }
+        ensure!(ready > 0, "it took too long");
+        ensure!(
+            poll.revents & libc::POLLIN != 0,
+            "it reported {:#x}",
+            poll.revents
+        );
+        return Ok(());
     }
 }
 
@@ -707,5 +739,27 @@ impl Drop for GpuPicture {
             device.destroy_image(self.image, None);
             device.free_memory(self.image_memory, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_readable_descriptor_counts_as_ready() {
+        let short = Duration::from_millis(20);
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert!(
+            await_readable(reader.as_fd(), short).is_err(),
+            "nothing yet"
+        );
+        std::io::Write::write_all(&mut &writer, b"x").unwrap();
+        await_readable(reader.as_fd(), short).unwrap();
+
+        // The writing end reports an error once nobody reads.
+        drop(reader);
+        let err = await_readable(writer.as_fd(), short).unwrap_err();
+        assert!(err.to_string().contains("reported"), "{err}");
     }
 }

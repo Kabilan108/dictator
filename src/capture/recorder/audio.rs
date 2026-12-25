@@ -27,6 +27,9 @@ use crate::capture::clock::{CaptureClock, monotonic_ns};
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 /// How long a chunk waits for the ones after it.
 const SETTLE_NS: u64 = 700_000_000;
+/// The most that waits to be placed, in samples per channel. More only comes
+/// while a recording is held back; the rest is dropped.
+const MOST_WAITING: u64 = 60 * SAMPLE_RATE as u64;
 /// Pauses are cut to this precision: one millisecond.
 const BLOCK: usize = SAMPLE_RATE as usize / 1000;
 /// Beyond this, samples are missing or repeated rather than drifting.
@@ -323,13 +326,31 @@ impl Aligned {
         {
             self.received = 0;
         }
+        let count = (chunk.samples.len() / self.channels) as u64;
+        if self.waiting.front().is_some_and(|oldest| {
+            oldest.chunk.stream == chunk.stream
+                && self.received + count - oldest.first > MOST_WAITING
+        }) {
+            return;
+        }
         let first = self.received;
-        self.received += (chunk.samples.len() / self.channels) as u64;
+        self.received += count;
         self.waiting.push_back(Waiting {
             first,
             began: chunk.arrived_ns as i64 - samples_to_ns(self.received),
             chunk,
         });
+    }
+
+    /// Drops chunks that arrived before `at_ns` and were not placed yet.
+    pub fn forget_before(&mut self, at_ns: u64) {
+        while self
+            .waiting
+            .front()
+            .is_some_and(|oldest| oldest.chunk.arrived_ns < at_ns)
+        {
+            self.waiting.pop_front();
+        }
     }
 
     /// Places the chunks that have waited long enough at `now_ns`.
@@ -343,8 +364,9 @@ impl Aligned {
         }
     }
 
-    /// Places every chunk without waiting for more. Too few follow the last
-    /// ones to tell their delay, so those keep the time their stream had.
+    /// Places every chunk without waiting for more. Few follow the last ones, so
+    /// what looks like a small delay is one, and those keep the time their
+    /// stream had. More than that means samples were lost.
     pub fn settle_all(&mut self, clock: &CaptureClock) {
         while !self.waiting.is_empty() {
             self.place_next(clock, self.placed);
@@ -361,12 +383,12 @@ impl Aligned {
             .iter()
             .take_while(|later| later.chunk.stream == stream)
             .map(|later| later.began)
-            .chain(
-                known
-                    .filter(|&(known, _)| known == stream)
-                    .map(|(_, began)| began),
-            )
             .fold(next.began, i64::min);
+        let began = known
+            .filter(|&(known, before)| {
+                known == stream && began - before <= samples_to_ns(JUMP as u64)
+            })
+            .map_or(began, |(_, before)| began.min(before));
         let samples = &next.chunk.samples;
         let mut exactly = self.placed.is_none_or(|(last, _)| last != stream);
         self.placed = Some((stream, began));
@@ -594,6 +616,19 @@ mod tests {
             let near = (RATE * 19 / 10..RATE * 24 / 10).contains(&n);
             assert!(near || error < 0.003, "off by {error} s at sample {n}");
         }
+    }
+
+    #[test]
+    fn a_dropout_just_before_the_end_moves_nothing_across_it() {
+        let clock = CaptureClock::new(START);
+        let mut aligned = Aligned::new(1);
+        // 300 ms are lost right before a stop at 5 s; delivery goes on for a
+        // moment, as it does while stopping.
+        let lossy = |end| (!(4.65..4.95).contains(&end) && end < 5.25).then_some(0.0);
+        play(&mut aligned, &clock, 6, f64::from(SAMPLE_RATE), lossy);
+        let samples = aligned.take_to(5 * RATE as u64);
+        let latest = samples.iter().fold(0f32, |most, sample| most.max(*sample));
+        assert!(latest < 5.01, "sound from {latest} s is in the first 5 s");
     }
 
     #[test]
