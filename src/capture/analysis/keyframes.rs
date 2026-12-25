@@ -6,9 +6,9 @@
 //! is timed by its ink, and marks share one only when some moment shows them all.
 
 use super::candidates::{Candidates, Grid, THUMB_HEIGHT, THUMB_WIDTH};
-use super::ink::{self, Mask, Overlay};
+use super::ink::{self, Drawn, Mask, Overlay};
 use super::sketch::{describe_event, describe_mark, settled_events};
-use crate::capture::model::{Event, Keyframe, KeyframeReason, Mark, Stroke, Transcript};
+use crate::capture::model::{Event, Keyframe, KeyframeReason, Mark, Transcript};
 
 const BASE_KEYFRAMES: usize = 6;
 pub const MAX_KEYFRAMES: usize = 12;
@@ -135,8 +135,10 @@ const NOISE: f32 = 0.004;
 const SAME_SCREEN: f32 = 0.05;
 const INK_CONTEXT: f32 = 0.08;
 const CELL_CHANGE: u8 = 10;
-/// A keyframe holds at most this much ink unless the budget is short, so it stays legible.
+/// A keyframe holds at most this much ink, drawn over at most this long, unless the budget is
+/// short, so it stays legible and its words stay near its ink.
 const GROUP_STROKES: usize = 12;
+const GROUP_MS: u64 = 20_000;
 /// A keyframe owns too much when its stretch holds more words or time than this; a frame from
 /// inside the stretch is added if the screen changed there.
 const COVERAGE_WORDS: f32 = 100.0;
@@ -145,7 +147,7 @@ const COVERAGE_MS: f32 = 35_000.0;
 /// What keyframes are chosen from.
 pub(super) struct Recording<'a> {
     pub candidates: &'a Candidates,
-    pub overlay: Overlay<'a>,
+    pub overlay: &'a Overlay<'a>,
     pub transcript: &'a Transcript,
     pub duration_ms: u64,
 }
@@ -174,18 +176,18 @@ impl Recording<'_> {
         self.duration_ms.max(last)
     }
 
-    fn strokes_of(&self, marks: &[Mark], group: &[usize]) -> Vec<&Stroke> {
+    fn strokes_of(&self, marks: &[Mark], group: &[usize]) -> Vec<Drawn<'_>> {
         group
             .iter()
             .flat_map(|&i| &marks[i].strokes)
-            .filter_map(|&j| self.overlay.strokes.get(j))
+            .filter_map(|&j| self.overlay.strokes.get(j).copied())
             .collect()
     }
 
     /// When to look at a group of marks.
     fn view_time(&self, marks: &[Mark], group: &[usize]) -> u64 {
         let strokes = self.strokes_of(marks, group);
-        let t = match ink::fully_shown(strokes.iter().copied()) {
+        let t = match ink::fully_shown(&strokes) {
             Some(span) => ink::settled_in(span),
             None => ink::best_moment(&strokes, self.overlay.size),
         };
@@ -194,7 +196,7 @@ impl Recording<'_> {
 
     /// Whether some moment shows all the ink of these marks, the last of it settled.
     fn shown_together(&self, marks: &[Mark], group: &[usize]) -> bool {
-        ink::fully_shown(self.strokes_of(marks, group))
+        ink::fully_shown(&self.strokes_of(marks, group))
             .is_some_and(|(from, until)| from + ink::SETTLE_MS <= until)
     }
 
@@ -239,6 +241,7 @@ impl Recording<'_> {
             };
             if let Some(group) = groups.last_mut()
                 && ink(group) + marks[i].strokes.len() <= GROUP_STROKES
+                && marks[i].t1.saturating_sub(marks[group[0]].t0) <= GROUP_MS
                 && !acted(group[group.len() - 1])
             {
                 group.push(i);
@@ -805,11 +808,14 @@ pub(super) fn select_keyframes(
             .last()
             .is_some_and(|last| last.t < screens[settled].t)
     {
+        // Steps too small to tell from noise can still add up to a new view by the very end. Words
+        // said since it settled go with either.
         let t = screens[settled].t;
-        let result = scene(settled, (t, t), 0.0);
-        if admissible(&result, &selected) {
-            selected.push(result);
-        }
+        let result = [settled, last]
+            .map(|screen| scene(screen, (t, t), 0.0))
+            .into_iter()
+            .find(|result| admissible(result, &selected));
+        selected.extend(result);
     }
     let times: Vec<u64> = selected.iter().map(|c| c.t).collect();
     let anchors: Vec<u64> = selected.iter().map(Candidate::anchor).collect();
@@ -1007,7 +1013,7 @@ mod tests {
     };
     use super::super::{OverlayLook, marks_of};
     use super::*;
-    use crate::capture::model::{Frame, TargetMode, TimedText, Tool};
+    use crate::capture::model::{Frame, Stroke, TargetMode, TimedText, Tool};
 
     const SIZE: [f32; 2] = [640.0, 360.0];
 
@@ -1040,12 +1046,7 @@ mod tests {
         let look = OverlayLook::default();
         let recording = Recording {
             candidates: &candidates,
-            overlay: Overlay {
-                strokes,
-                events,
-                look: &look,
-                size: SIZE,
-            },
+            overlay: &Overlay::new(strokes, events, &[], &look, SIZE),
             transcript,
             duration_ms,
         };
@@ -1484,15 +1485,30 @@ mod tests {
     #[test]
     fn marks_share_a_keyframe_only_while_all_their_ink_is_visible() {
         let frames: Vec<_> = (0..=30).map(|i| frame(i * 200, 128)).collect();
-        let strokes = [pin(2_000), pin(2_300), pin(2_500), pin(2_900)];
+        let strokes = [2_000, 2_500, 3_000, 3_600, 4_300].map(pin);
         let (selected, marks) = select_with(&frames, &strokes, &[], &silent(), 1);
-        // The first three are all solid from 2.5 s to 2.65 s; the fourth comes after the first
-        // began to fade, on the same screen or not.
-        assert_eq!(times(&selected), [2_620, 3_020]);
-        assert_eq!(marks[0].frame, marks[2].frame);
-        assert_ne!(marks[2].frame, marks[3].frame);
+        // Each of the first four holds the ones before it; the last comes after they began to
+        // fade, on the same screen or not.
+        assert_eq!(times(&selected), [3_720, 4_420]);
+        assert_eq!(marks[0].frame, marks[3].frame);
+        assert_ne!(marks[3].frame, marks[4].frame);
         assert_eq!(selected[0].mark_id.as_deref(), Some("m1"));
-        assert_eq!(selected[0].event.matches("pin 1").count(), 3);
+        assert_eq!(selected[0].event.matches("pin 1").count(), 4);
+        assert!(!selected[0].event.contains("in its frame"));
+    }
+
+    #[test]
+    fn drawing_without_a_pause_still_splits_after_a_while() {
+        let frames: Vec<_> = (0..=150).map(|i| frame(i * 200, 128)).collect();
+        // Five boxes of five seconds each: all still solid at the end, but 26 s of talk.
+        let strokes: Vec<_> = (0..5)
+            .map(|i| {
+                let t = i * 5_300;
+                stroke(Tool::Rectangle, t, t + 5_000, &[[0.2, 0.2], [0.6, 0.6]])
+            })
+            .collect();
+        let (selected, _) = select_with(&frames, &strokes, &[], &silent(), 12);
+        assert_eq!(times(&selected), [15_720, 26_320]);
     }
 
     #[test]
@@ -1528,9 +1544,9 @@ mod tests {
         assert_eq!(marks.len(), 1);
         assert_eq!(selected[0].t, 4_520);
         assert!(
-            strokes
+            ink::drawn(&strokes)
                 .iter()
-                .all(|s| ink::opacity(s, selected[0].t) == 1.0)
+                .all(|drawn| drawn.opacity(selected[0].t) == 1.0)
         );
         assert!(!marks[0].description.contains("in its frame"));
     }
@@ -1618,6 +1634,28 @@ mod tests {
         assert_eq!(still.len(), 1);
     }
 
+    /// A line one cell high grows across four of the blocks screens are compared by. The view
+    /// from which only noise-sized changes remain is still too like the first one to keep.
+    #[test]
+    fn a_slowly_drawn_line_is_kept_once_finished() {
+        let frames: Vec<_> = (0..=60_u64)
+            .map(|i| {
+                let mut frame = frame(i * 200, 40);
+                let rgba = std::sync::Arc::make_mut(&mut frame.rgba);
+                let painted = i.saturating_sub(3).min(32) as usize;
+                for pixel in rgba.chunks_mut(4).take(painted) {
+                    pixel[..3].fill(220);
+                }
+                frame
+            })
+            .collect();
+        let transcript = spoken(&[(300, "Drawing."), (8_000, "Finished.")]);
+        let selected = select(&frames, &[click(100, 0.9, 0.9)], &transcript, 6);
+        assert_eq!(selected.len(), 2, "{:?}", times(&selected));
+        assert!(selected[1].t >= 7_000, "{:?}", times(&selected));
+        assert_eq!(selected[1].said.as_deref(), Some("Finished."));
+    }
+
     #[test]
     fn a_mark_finished_as_the_recording_stops_uses_its_last_moment() {
         let frames: Vec<_> = (0..=10).map(|i| frame(i * 200, 128)).collect();
@@ -1640,10 +1678,10 @@ mod tests {
         for f in &mut frames {
             draw_ink(f, &strokes);
             if (6_000..7_500).contains(&f.t) {
-                fill(f, [0.22, 0.82, 0.78, 0.98], [10, 10, 10], 1.0);
+                fill(f, [0.22, 0.56, 0.78, 0.98], [10, 10, 10], 1.0);
             }
             if (9_000..9_600).contains(&f.t) {
-                fill(f, [0.44, 0.3, 0.56, 0.5], [10, 10, 10], 1.0);
+                fill(f, [0.465, 0.34, 0.535, 0.46], [10, 10, 10], 1.0);
             }
         }
         let (selected, _) = select_with(&frames, &strokes, &events, &silent(), 12);
@@ -1654,12 +1692,7 @@ mod tests {
         candidates.extend(&frames);
         let look = OverlayLook::default();
         let differ = |a: usize, b: usize, events: &[Event], strokes: &[Stroke]| {
-            let overlay = Overlay {
-                strokes,
-                events,
-                look: &look,
-                size: SIZE,
-            };
+            let overlay = Overlay::new(strokes, events, &[], &look, SIZE);
             let thumbnail = |i: usize| Thumbnail {
                 pixels: &candidates.screens[i].thumbnail,
                 mask: overlay.mask(&[candidates.screens[i].t], THUMB_WIDTH, THUMB_HEIGHT),

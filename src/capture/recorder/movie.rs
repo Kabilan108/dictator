@@ -1,0 +1,231 @@
+//! The movie file: one H.264 picture track and any number of AAC tracks.
+
+use std::fs::File;
+use std::sync::Arc;
+
+use anyhow::{Result, ensure};
+use ffmpeg_sys_next as ff;
+
+use super::cuda::Cuda;
+use super::ffi::{
+    Codec, Frame, NS_TIME_BASE, Options, Output, Packet, VIDEO_TIME_BASE, check, quiet_log, rescale,
+};
+use super::gpu::GpuPicture;
+use super::video::{Encoder, VideoEncoder, VideoFormat};
+
+pub(super) const SAMPLE_RATE: u32 = 48_000;
+const AAC_FRAME: usize = 1024;
+
+pub(super) struct AudioFormat<'a> {
+    pub channels: usize,
+    pub title: &'a str,
+}
+
+/// Writes fragments while recording and turns the file into an ordinary MP4
+/// when finished, so a crash or kill still leaves everything but the last
+/// second or two playable, and a clean stop needs no second copy of the file.
+pub(super) struct Movie {
+    output: Output,
+    video: VideoEncoder,
+    video_stream: usize,
+    /// Waits for the next picture, which decides how long it is shown.
+    held: Option<Packet>,
+    last_pts: Option<i64>,
+    audio: Vec<AudioTrack>,
+    pub pictures: u64,
+    /// The encoder remembers every GPU picture it was given until it closes, so
+    /// these go last.
+    kept: Vec<Arc<GpuPicture>>,
+}
+
+impl Movie {
+    pub fn create(
+        file: File,
+        format: VideoFormat,
+        encoders: &[Encoder],
+        cuda: Option<&Cuda>,
+        audio: &[AudioFormat<'_>],
+    ) -> Result<Self> {
+        quiet_log();
+        let mut output = Output::create(file, "mp4")?;
+        let global_header = output.wants_global_header();
+        let video = VideoEncoder::open(format, encoders, cuda, global_header)?;
+        let video_stream = output.add_stream(&video.codec, None)?;
+        let audio = audio
+            .iter()
+            .map(|format| AudioTrack::add(&mut output, format, global_header))
+            .collect::<Result<_>>()?;
+        output.begin(&Options::new(&[
+            (
+                "movflags",
+                "+hybrid_fragmented+delay_moov+default_base_moof",
+            ),
+            ("frag_duration", "1000000"),
+        ])?)?;
+        Ok(Self {
+            output,
+            video,
+            video_stream,
+            held: None,
+            last_pts: None,
+            audio,
+            pictures: 0,
+            kept: Vec::new(),
+        })
+    }
+
+    pub fn encoder(&self) -> Encoder {
+        self.video.kind
+    }
+
+    /// Keeps `pictures` for as long as the encoder is open.
+    pub fn keep(&mut self, pictures: Vec<Arc<GpuPicture>>) {
+        self.kept = pictures;
+    }
+
+    /// Pictures have to be in the CUDA memory `create` was given.
+    pub fn is_on_gpu(&self) -> bool {
+        self.video.on_gpu
+    }
+
+    /// Shows `picture` from `at_ns` of capture time until the next one.
+    pub fn show(&mut self, picture: &Frame, at_ns: u64) -> Result<()> {
+        let mut pts = rescale(at_ns as i64, NS_TIME_BASE, VIDEO_TIME_BASE);
+        if let Some(last) = self.last_pts {
+            // A frame can be stamped with a refresh still to come; one right
+            // after a pause can then map to the same moment or just before.
+            pts = pts.max(last + 1);
+        }
+        self.last_pts = Some(pts);
+        self.pictures += 1;
+        self.video.encode(picture, pts)?;
+        self.drain_video()
+    }
+
+    fn drain_video(&mut self) -> Result<()> {
+        while let Some(packet) = self.video.receive()? {
+            if let Some(mut held) = self.held.take() {
+                let duration = packet.pts() - held.pts();
+                held.set_duration(duration);
+                self.output.write(self.video_stream, held)?;
+            }
+            self.held = Some(packet);
+        }
+        Ok(())
+    }
+
+    /// Appends interleaved samples to an audio track.
+    pub fn hear(&mut self, track: usize, samples: &[f32]) -> Result<()> {
+        self.audio[track].push(samples, &mut self.output)
+    }
+
+    /// Ends the movie at `end_ns` of capture time.
+    pub fn finish(mut self, end_ns: u64) -> Result<()> {
+        self.video.finish()?;
+        self.drain_video()?;
+        if let Some(mut held) = self.held.take() {
+            let end = rescale(end_ns as i64, NS_TIME_BASE, VIDEO_TIME_BASE);
+            held.set_duration((end - held.pts()).max(1));
+            self.output.write(self.video_stream, held)?;
+        }
+        for track in &mut self.audio {
+            track.finish(&mut self.output)?;
+        }
+        self.output.finish()
+    }
+}
+
+struct AudioTrack {
+    codec: Codec,
+    stream: usize,
+    channels: usize,
+    pending: Vec<f32>,
+    pts: i64,
+}
+
+impl AudioTrack {
+    fn add(output: &mut Output, format: &AudioFormat<'_>, global_header: bool) -> Result<Self> {
+        ensure!((1..=2).contains(&format.channels), "mono or stereo only");
+        let (mut codec, encoder) = Codec::encoder("aac")?;
+        // SAFETY: the context is ours and not open yet.
+        unsafe {
+            let context = codec.as_ptr();
+            (*context).sample_fmt = ff::AVSampleFormat::AV_SAMPLE_FMT_FLTP;
+            (*context).sample_rate = SAMPLE_RATE as i32;
+            ff::av_channel_layout_default(&mut (*context).ch_layout, format.channels as i32);
+            (*context).bit_rate = 96_000 * format.channels as i64;
+            (*context).time_base = ff::AVRational {
+                num: 1,
+                den: SAMPLE_RATE as i32,
+            };
+            if global_header {
+                (*context).flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
+            }
+        }
+        codec.open(encoder, &Options::default(), "open the AAC encoder")?;
+        let stream = output.add_stream(&codec, Some(format.title))?;
+        Ok(Self {
+            codec,
+            stream,
+            channels: format.channels,
+            pending: Vec::new(),
+            pts: 0,
+        })
+    }
+
+    fn push(&mut self, samples: &[f32], output: &mut Output) -> Result<()> {
+        self.pending.extend_from_slice(samples);
+        let frame = AAC_FRAME * self.channels;
+        let whole = self.pending.len() / frame * frame;
+        let ready: Vec<f32> = self.pending.drain(..whole).collect();
+        for samples in ready.chunks_exact(frame) {
+            self.encode(samples, output)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, output: &mut Output) -> Result<()> {
+        let rest = std::mem::take(&mut self.pending);
+        if !rest.is_empty() {
+            self.encode(&rest, output)?;
+        }
+        self.codec.send_frame(None)?;
+        self.drain(output)
+    }
+
+    fn encode(&mut self, samples: &[f32], output: &mut Output) -> Result<()> {
+        let count = samples.len() / self.channels;
+        let mut frame = Frame::new()?;
+        // SAFETY: the frame gets `count` samples per channel in one plane per
+        // channel, and exactly those are written.
+        unsafe {
+            let raw = frame.as_ptr();
+            (*raw).nb_samples = count as i32;
+            (*raw).format = ff::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32;
+            (*raw).sample_rate = SAMPLE_RATE as i32;
+            ff::av_channel_layout_default(&mut (*raw).ch_layout, self.channels as i32);
+            check(ff::av_frame_get_buffer(raw, 0), "allocate audio")?;
+            for channel in 0..self.channels {
+                let plane =
+                    std::slice::from_raw_parts_mut((*raw).data[channel].cast::<f32>(), count);
+                for (to, from) in plane
+                    .iter_mut()
+                    .zip(samples[channel..].iter().step_by(self.channels))
+                {
+                    *to = *from;
+                }
+            }
+        }
+        frame.set_pts(self.pts);
+        self.pts += count as i64;
+        self.codec.send_frame(Some(&frame))?;
+        self.drain(output)
+    }
+
+    fn drain(&mut self, output: &mut Output) -> Result<()> {
+        while let Some(packet) = self.codec.receive_packet()? {
+            output.write(self.stream, packet)?;
+        }
+        Ok(())
+    }
+}

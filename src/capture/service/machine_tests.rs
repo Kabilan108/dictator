@@ -1,0 +1,721 @@
+use Action::*;
+
+use super::*;
+use crate::capture::model::{Rect, TargetMode};
+use crate::capture::protocol::TargetKind;
+
+const MS: u64 = 1_000_000;
+
+fn at(ms: u64) -> Now {
+    Now {
+        monotonic_ns: ms * MS,
+        local: DateTime::from_timestamp_millis(1_766_000_000_000 + ms as i64)
+            .unwrap()
+            .with_timezone(&Local),
+    }
+}
+
+fn target() -> Target {
+    Target {
+        mode: TargetMode::Region,
+        output: "DP-1".into(),
+        frame: Rect {
+            width: 1280.0,
+            height: 720.0,
+            ..Rect::default()
+        },
+        scale: 1.0,
+        ..Target::default()
+    }
+}
+
+fn movie() -> Result<(Movie, PathBuf, u64), String> {
+    let movie = Movie {
+        duration_ms: 4000,
+        narrated: true,
+        warning: None,
+    };
+    Ok((movie, "/rec/demo.mp4".into(), 99))
+}
+
+fn bundle() -> Result<PipelineOutput, String> {
+    Ok(PipelineOutput {
+        bundle: "/captures/1.capture".into(),
+        clipboard: "summary".into(),
+        warnings: Vec::new(),
+    })
+}
+
+fn machine() -> Machine {
+    Machine::new(CaptureSettings {
+        publish_command: vec!["publish".into()],
+        meeting_command: vec!["meet".into()],
+        ..CaptureSettings::default()
+    })
+}
+
+fn start(preset: Preset) -> Command {
+    Command::Start(StartRequest {
+        preset,
+        title: Some("demo".into()),
+        ..StartRequest::default()
+    })
+}
+
+const STOP: Command = Command::Stop { meeting: false };
+
+fn selecting(preset: Preset) -> Machine {
+    let mut machine = machine();
+    machine.command(start(preset), at(0)).unwrap();
+    machine
+}
+
+fn starting(preset: Preset) -> Machine {
+    let mut machine = selecting(preset);
+    machine.picked(1, Ok(Some(target())));
+    machine
+}
+
+fn recording(preset: Preset) -> Machine {
+    let mut machine = starting(preset);
+    machine.started(1, Ok(1000 * MS));
+    machine
+}
+
+fn paused(preset: Preset) -> Machine {
+    let mut machine = recording(preset);
+    machine.command(Command::Pause, at(3000)).unwrap();
+    machine
+}
+
+fn stopping(preset: Preset) -> Machine {
+    let mut machine = recording(preset);
+    machine.command(STOP, at(5000)).unwrap();
+    machine
+}
+
+fn analysing() -> Machine {
+    let mut machine = stopping(Preset::Annotate);
+    machine.stopped(1, movie());
+    machine
+}
+
+fn done(preset: Preset) -> Machine {
+    let mut machine = stopping(preset);
+    machine.stopped(1, movie());
+    match preset {
+        Preset::Annotate => machine.analysed(1, bundle()),
+        Preset::Record => Vec::new(),
+        Preset::Meeting => machine.job_finished(1, Ok(JobOutput::default()), true),
+    };
+    machine
+}
+
+fn failed() -> Machine {
+    let mut machine = starting(Preset::Record);
+    machine.started(1, Err("no encoder".into()));
+    machine
+}
+
+fn exporting() -> Machine {
+    let mut machine = done(Preset::Record);
+    let format = ExportFormat::Gif;
+    machine
+        .command(Command::Export { format }, at(9000))
+        .unwrap();
+    machine
+}
+
+/// Every situation the service can be in, with what it must offer there.
+fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
+    let finished = [
+        Start, Dismiss, Rename, Export, Publish, Copy, Open, OpenFolder,
+    ];
+    let without = |left_out: &[Action]| -> Vec<Action> {
+        finished
+            .into_iter()
+            .filter(|action| !left_out.contains(action))
+            .collect()
+    };
+    let mut cancelled_stop = stopping(Preset::Annotate);
+    cancelled_stop.command(Command::Cancel, at(5100)).unwrap();
+    let mut cancelled_analysis = analysing();
+    cancelled_analysis
+        .command(Command::Cancel, at(5100))
+        .unwrap();
+    let mut meeting_job = stopping(Preset::Meeting);
+    meeting_job.stopped(1, movie());
+    let mut failed_job = exporting();
+    failed_job.job_finished(1, Err("no codec".into()), true);
+    let mut gone = done(Preset::Record);
+    gone.check_movie(|_| false);
+    let mut gone_with_bundle = done(Preset::Annotate);
+    gone_with_bundle.check_movie(|_| false);
+    let locked = |mut machine: Machine| {
+        machine.set_locked(true, 4000 * MS);
+        machine
+    };
+    let mut unpublishable = done(Preset::Record);
+    unpublishable.configure(CaptureSettings::default());
+    vec![
+        ("idle", machine(), Phase::Idle, vec![Start]),
+        (
+            "selecting",
+            selecting(Preset::Annotate),
+            Phase::Selecting,
+            vec![Cancel],
+        ),
+        (
+            "starting",
+            starting(Preset::Record),
+            Phase::Selecting,
+            vec![Cancel],
+        ),
+        (
+            "recording",
+            recording(Preset::Annotate),
+            Phase::Recording,
+            vec![Pause, Stop, Cancel, Draw],
+        ),
+        (
+            "recording a movie",
+            recording(Preset::Record),
+            Phase::Recording,
+            vec![Pause, Stop, Cancel, Draw],
+        ),
+        (
+            "recording a meeting",
+            recording(Preset::Meeting),
+            Phase::Recording,
+            vec![Pause, Stop, Cancel],
+        ),
+        (
+            "paused",
+            paused(Preset::Annotate),
+            Phase::Paused,
+            vec![Resume, Stop, Cancel],
+        ),
+        (
+            "stopping",
+            stopping(Preset::Annotate),
+            Phase::Processing,
+            vec![Cancel],
+        ),
+        (
+            "stopping a movie",
+            stopping(Preset::Record),
+            Phase::Processing,
+            vec![],
+        ),
+        (
+            "stopping a meeting",
+            stopping(Preset::Meeting),
+            Phase::Processing,
+            vec![],
+        ),
+        (
+            "stopping, cancelled",
+            cancelled_stop,
+            Phase::Processing,
+            vec![],
+        ),
+        ("analysing", analysing(), Phase::Processing, vec![Cancel]),
+        (
+            "analysing, cancelled",
+            cancelled_analysis,
+            Phase::Processing,
+            vec![],
+        ),
+        ("done", done(Preset::Record), Phase::Done, without(&[])),
+        (
+            "done with a bundle",
+            done(Preset::Annotate),
+            Phase::Done,
+            without(&[]),
+        ),
+        (
+            "handed off",
+            done(Preset::Meeting),
+            Phase::Done,
+            without(&[Rename]),
+        ),
+        (
+            "handing off",
+            meeting_job,
+            Phase::Done,
+            without(&[Rename, Export, Publish]),
+        ),
+        (
+            "exporting",
+            exporting(),
+            Phase::Done,
+            without(&[Rename, Export, Publish]),
+        ),
+        ("after a failed job", failed_job, Phase::Done, without(&[])),
+        (
+            "no publish command",
+            unpublishable,
+            Phase::Done,
+            without(&[Publish]),
+        ),
+        ("movie gone", gone, Phase::Done, vec![Start, Dismiss]),
+        (
+            "movie gone, text left",
+            gone_with_bundle,
+            Phase::Done,
+            vec![Start, Dismiss, Copy],
+        ),
+        ("failed", failed(), Phase::Error, vec![Start, Dismiss]),
+        ("idle, locked", locked(machine()), Phase::Idle, vec![]),
+        (
+            "recording, locked",
+            locked(recording(Preset::Annotate)),
+            Phase::Paused,
+            vec![Stop, Cancel],
+        ),
+        (
+            "done, locked",
+            locked(done(Preset::Record)),
+            Phase::Done,
+            without(&[Start]),
+        ),
+    ]
+}
+
+fn commands() -> Vec<(Command, Vec<Action>)> {
+    vec![
+        (start(Preset::Annotate), vec![Start]),
+        (Command::Pause, vec![Pause]),
+        (Command::Resume, vec![Resume]),
+        (Command::TogglePause, vec![Pause, Resume]),
+        (STOP, vec![Stop]),
+        (Command::Stop { meeting: true }, vec![Stop]),
+        (Command::Cancel, vec![Cancel]),
+        (Command::Dismiss, vec![Dismiss]),
+        (Command::Draw { on: None }, vec![Draw]),
+        (Command::Draw { on: Some(true) }, vec![Draw]),
+        (Command::Rename { title: "x".into() }, vec![Rename]),
+        (
+            Command::Export {
+                format: ExportFormat::Webm,
+            },
+            vec![Export],
+        ),
+        (Command::Publish, vec![Publish]),
+        (Command::Copy, vec![Copy]),
+        (Command::Open, vec![Open]),
+        (Command::OpenFolder, vec![OpenFolder]),
+    ]
+}
+
+#[test]
+fn every_situation_offers_exactly_what_it_accepts() {
+    let count = situations().len();
+    for index in 0..count {
+        let (name, machine, phase, expected) = situations().swap_remove(index);
+        assert_eq!(machine.phase(), phase, "{name}");
+        assert_eq!(machine.actions(), expected, "{name}");
+        for (command, any_of) in commands() {
+            let (_, mut machine, ..) = situations().swap_remove(index);
+            let before = machine.state(9_000 * MS);
+            let result = machine.command(command.clone(), at(9000));
+            let offered = any_of.iter().any(|action| expected.contains(action));
+            assert_eq!(result.is_ok(), offered, "{name}: {command:?}: {result:?}");
+            if let Err(refusal) = result {
+                assert!(!refusal.is_empty());
+                assert_eq!(machine.state(9_000 * MS), before, "{name}: {command:?}");
+            }
+        }
+    }
+}
+
+/// Long random runs of commands and answers, stale ones included.
+#[test]
+fn no_order_of_events_makes_actions_lie() {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = move |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..300 {
+        let mut machine = machine();
+        let mut now = 0;
+        for _ in 0..120 {
+            now += random(700);
+            let run = machine.run().saturating_sub(random(5) / 4);
+            let ok = random(4) > 0;
+            let fail = || Err("broken".to_string());
+            match random(12) {
+                0..=4 => {
+                    let mut commands = commands();
+                    let index = random(commands.len() as u64) as usize;
+                    let (command, any_of) = commands.swap_remove(index);
+                    let offered = machine.actions();
+                    let accepted = machine.command(command.clone(), at(now)).is_ok();
+                    let expected = any_of.iter().any(|action| offered.contains(action));
+                    assert_eq!(accepted, expected, "{command:?} with {offered:?}");
+                }
+                5 => drop(machine.picked(run, if ok { Ok(Some(target())) } else { Ok(None) })),
+                6 => drop(machine.started(run, if ok { Ok(now * MS) } else { fail() })),
+                7 => drop(machine.stopped(run, if ok { movie() } else { Err("broken".into()) })),
+                8 => drop(machine.analysed(run, if ok { bundle() } else { Err("broken".into()) })),
+                9 => {
+                    let job = machine.last_job.saturating_sub(random(3) / 2);
+                    let result = if ok {
+                        Ok(JobOutput::default())
+                    } else {
+                        Err("broken".into())
+                    };
+                    drop(machine.job_finished(job, result, random(3) > 0));
+                }
+                10 if random(4) == 0 => drop(machine.died(run, "unplugged".into(), now * MS)),
+                10 => drop(machine.set_locked(!ok, now * MS)),
+                _ if random(3) == 0 => drop(machine.set_asleep(!ok, now * MS)),
+                _ => drop(machine.set_drawing(ok)),
+            }
+            let state = machine.state(now * MS);
+            seen.insert(format!("{:?}", state.phase));
+            assert_eq!(state.actions, machine.actions());
+            assert_eq!(state.result.is_some(), state.phase == Phase::Done);
+            assert_eq!(state.error.is_some(), state.phase == Phase::Error);
+            assert_eq!(state.progress.is_some(), state.phase == Phase::Processing);
+            assert!(!state.drawing || state.phase == Phase::Recording);
+            assert!(!machine.away() || state.phase != Phase::Recording);
+        }
+    }
+    assert_eq!(seen.len(), 7, "a phase was never reached: {seen:?}");
+}
+
+#[test]
+fn a_start_fills_in_the_defaults_of_its_preset() {
+    for (preset, microphone, desktop_audio, tracks, keys) in [
+        (Preset::Annotate, true, false, 1, KeyDisplay::Shortcuts),
+        (Preset::Record, false, false, 0, KeyDisplay::Shortcuts),
+        (Preset::Meeting, true, true, 3, KeyDisplay::Off),
+    ] {
+        let state = recording(preset).state(2500 * MS);
+        assert_eq!(
+            (state.microphone, state.desktop_audio, state.keys),
+            (microphone, desktop_audio, keys)
+        );
+        assert_eq!(recording(preset).info().tracks.len(), tracks);
+        assert_eq!(state.label, "DP-1 1280×720");
+        assert_eq!(state.output, "DP-1");
+        assert_eq!(state.elapsed_ms, 1500);
+    }
+    let mut machine = machine();
+    machine
+        .command(
+            Command::Start(StartRequest {
+                microphone: Some(false),
+                desktop_audio: Some(true),
+                keys: Some(KeyDisplay::All),
+                output: Some("HDMI-A-1".into()),
+                ..StartRequest::default()
+            }),
+            at(0),
+        )
+        .unwrap();
+    let state = machine.state(0);
+    assert_eq!(
+        (state.microphone, state.desktop_audio, state.keys),
+        (false, true, KeyDisplay::All)
+    );
+    assert_eq!(state.output, "HDMI-A-1");
+    assert_eq!(state.title, naming::default_title(at(0).local));
+}
+
+#[test]
+fn a_stop_while_paused_counts_no_paused_time() {
+    let mut machine = paused(Preset::Annotate);
+    assert_eq!(machine.state(8000 * MS).elapsed_ms, 2000);
+    let effects = machine.command(STOP, at(9000)).unwrap();
+    let [
+        Effect::Finish {
+            after,
+            at_ns,
+            clock,
+        },
+    ] = &effects[..]
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!((*after, *at_ns), (After::Bundle, 9000 * MS));
+    assert_eq!(clock.elapsed_ms(20_000 * MS), 2000);
+    let state = machine.state(20_000 * MS);
+    assert_eq!((state.phase, state.elapsed_ms), (Phase::Processing, 2000));
+}
+
+#[test]
+fn pausing_puts_the_pen_down() {
+    let mut machine = recording(Preset::Annotate);
+    assert_eq!(machine.set_drawing(true), [Effect::Draw(true)]);
+    assert_eq!(machine.set_drawing(true), [], "an echo changes nothing");
+    let effects = machine.command(Command::TogglePause, at(2000)).unwrap();
+    assert_eq!(
+        effects,
+        [Effect::Pause { at_ns: 2000 * MS }, Effect::Draw(false)]
+    );
+    assert_eq!(machine.set_drawing(true), [], "no drawing in a pause");
+    assert!(!machine.state(0).drawing);
+}
+
+#[test]
+fn a_cancel_while_selecting_ignores_the_late_answer() {
+    let mut machine = selecting(Preset::Annotate);
+    assert_eq!(
+        machine.command(Command::Cancel, at(10)).unwrap(),
+        [Effect::Interrupt]
+    );
+    assert_eq!(machine.picked(1, Ok(Some(target()))), []);
+    assert_eq!(machine.phase(), Phase::Idle);
+
+    machine.command(start(Preset::Record), at(20)).unwrap();
+    assert_eq!(machine.picked(1, Ok(None)), []);
+    assert_eq!(machine.phase(), Phase::Selecting, "an old answer ended it");
+}
+
+#[test]
+fn a_cancel_while_recording_deletes_but_while_processing_keeps_the_movie() {
+    let mut machine = recording(Preset::Annotate);
+    assert_eq!(
+        machine.command(Command::Cancel, at(2000)).unwrap(),
+        [Effect::Discard]
+    );
+    assert_eq!(machine.state(0).title, "");
+
+    let mut machine = stopping(Preset::Annotate);
+    machine.command(Command::Cancel, at(5100)).unwrap();
+    assert_eq!(machine.stopped(1, movie()), [Effect::Settle]);
+    let result = machine.state(0).result.unwrap();
+    assert_eq!(result.recording, PathBuf::from("/rec/demo.mp4"));
+    assert!(result.warning.unwrap().contains("cancelled"));
+
+    let mut machine = analysing();
+    machine.command(Command::Cancel, at(5100)).unwrap();
+    machine.analysed(1, Err("cancelled".into()));
+    let result = machine.state(0).result.unwrap();
+    assert_eq!((result.bundle, result.size_bytes), (None, 99));
+    assert!(result.warning.unwrap().contains("cancelled"));
+}
+
+#[test]
+fn a_recorder_that_dies_keeps_what_it_got() {
+    let mut machine = recording(Preset::Annotate);
+    let effects = machine.died(1, "The window was closed".into(), 5000 * MS);
+    assert!(matches!(effects[..], [Effect::Finish { .. }]));
+    assert_eq!(machine.stopped(1, movie()), [Effect::Analyse]);
+    machine.analysed(1, bundle());
+    let result = machine.state(0).result.unwrap();
+    assert_eq!(
+        result.warning.as_deref(),
+        Some("The recording ended early: The window was closed")
+    );
+    assert!(result.bundle.is_some());
+
+    let mut machine = recording(Preset::Record);
+    machine.died(1, "The encoder failed".into(), 5000 * MS);
+    machine.stopped(1, Err("No frames".into()));
+    assert_eq!(
+        machine.state(0).error.as_deref(),
+        Some("The encoder failed. No frames")
+    );
+}
+
+#[test]
+fn a_failed_job_never_loses_the_recording() {
+    let mut machine = stopping(Preset::Meeting);
+    let effects = machine.stopped(1, movie());
+    assert!(matches!(
+        effects[..],
+        [Effect::Job {
+            id: 1,
+            kind: JobKind::Meeting,
+            ..
+        }]
+    ));
+    machine.job_finished(1, Err("inbox is full".into()), true);
+    let state = machine.state(0);
+    let job = state.job.unwrap();
+    assert_eq!(job.phase, JobPhase::Error);
+    assert_eq!(job.error.as_deref(), Some("inbox is full"));
+    assert_eq!(
+        state.result.unwrap().recording,
+        PathBuf::from("/rec/demo.mp4")
+    );
+    assert!(state.actions.contains(&Rename));
+}
+
+#[test]
+fn a_meeting_stop_overrides_the_preset_and_skips_the_bundle() {
+    let mut machine = recording(Preset::Annotate);
+    machine
+        .command(Command::Stop { meeting: true }, at(5000))
+        .unwrap();
+    assert!(matches!(
+        machine.stopped(1, movie())[..],
+        [Effect::Job {
+            kind: JobKind::Meeting,
+            ..
+        }]
+    ));
+    let moved = JobOutput {
+        output: Some("job-1".into()),
+        recording: Some("/inbox/1.mp4".into()),
+        url: None,
+    };
+    machine.job_finished(1, Ok(moved), true);
+    let state = machine.state(0);
+    assert_eq!(
+        state.result.unwrap().recording,
+        PathBuf::from("/inbox/1.mp4")
+    );
+    assert_eq!(state.job.unwrap().output.as_deref(), Some("job-1"));
+}
+
+#[test]
+fn a_published_link_is_copied_even_after_a_dismissal() {
+    let link = || JobOutput {
+        output: Some("https://x.test/1".into()),
+        url: Some("https://x.test/1".into()),
+        recording: None,
+    };
+    let copy = |current| {
+        [Effect::Copy {
+            text: "https://x.test/1".into(),
+            current,
+        }]
+    };
+    let mut machine = done(Preset::Record);
+    machine.command(Command::Publish, at(9000)).unwrap();
+    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(true));
+    machine.copied(Ok(()));
+    let result = machine.state(0).result.unwrap();
+    assert!(result.copied && result.url.is_some());
+    assert_eq!(
+        machine.command(Command::Copy, at(9000)).unwrap(),
+        copy(true)
+    );
+
+    let mut machine = done(Preset::Record);
+    machine.command(Command::Publish, at(9000)).unwrap();
+    machine.command(Command::Dismiss, at(9100)).unwrap();
+    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(false));
+    assert_eq!(machine.phase(), Phase::Idle);
+}
+
+#[test]
+fn copying_prefers_the_link_then_the_text_then_the_path() {
+    let copied = |mut machine: Machine| match &machine.command(Command::Copy, at(0)).unwrap()[..] {
+        [Effect::Copy { text, .. }] => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(copied(done(Preset::Record)), "/rec/demo.mp4");
+    assert_eq!(copied(done(Preset::Annotate)), "summary");
+
+    let mut machine = done(Preset::Annotate);
+    machine.copied(Err("no display".into()));
+    let result = machine.state(0).result.unwrap();
+    assert!(!result.copied && result.warning.unwrap().contains("no display"));
+    machine.copied(Ok(()));
+    let result = machine.state(0).result.unwrap();
+    assert_eq!((result.copied, result.warning), (true, None));
+}
+
+#[test]
+fn a_recovered_recording_shows_only_when_nothing_else_does() {
+    let recovered = |meeting| Recovered {
+        info: Info {
+            title: "old".into(),
+            ..Info::default()
+        },
+        result: CaptureResult {
+            recording: "/rec/old.mp4".into(),
+            warning: Some("Recovered".into()),
+            ..CaptureResult::default()
+        },
+        clipboard: None,
+        meeting,
+    };
+    let mut machine = machine();
+    assert_eq!(machine.recovered(recovered(false)), []);
+    let state = machine.state(0);
+    assert_eq!((state.phase, &*state.title), (Phase::Done, "old"));
+    assert_eq!(state.result.unwrap().warning.as_deref(), Some("Recovered"));
+
+    let mut busy = recording(Preset::Record);
+    assert_eq!(busy.recovered(recovered(false)), []);
+    assert!(matches!(
+        &busy.recovered(recovered(true))[..],
+        [Effect::Job { kind: JobKind::Meeting, context, .. }] if context.title == "old"
+    ));
+    assert_eq!(busy.phase(), Phase::Recording);
+}
+
+#[test]
+fn a_target_kind_reaches_the_picker() {
+    let mut machine = machine();
+    let request = StartRequest {
+        target: TargetKind::Window,
+        output: Some("DP-2".into()),
+        ..StartRequest::default()
+    };
+    assert_eq!(
+        machine.command(Command::Start(request), at(0)).unwrap(),
+        [Effect::Pick(PickRequest {
+            kind: TargetKind::Window,
+            output: Some("DP-2".into())
+        })]
+    );
+}
+
+#[test]
+fn every_state_says_what_a_bare_start_would_use() {
+    let settings = CaptureSettings {
+        keys: KeyDisplay::Off,
+        ..CaptureSettings::default()
+    };
+    for (name, mut machine, ..) in situations() {
+        machine.configure(settings.clone());
+        let defaults = machine.state(0).defaults;
+        assert_eq!(defaults.keys, KeyDisplay::Off, "{name}");
+        let audio = |audio: AudioDefaults| (audio.microphone, audio.desktop_audio);
+        assert_eq!(audio(defaults.annotate), (true, false), "{name}");
+        assert_eq!(audio(defaults.record), (false, false), "{name}");
+        assert_eq!(audio(defaults.meeting), (true, true), "{name}");
+    }
+}
+
+#[test]
+fn a_lock_before_the_first_frame_starts_the_recording_paused() {
+    for unlocked_again in [false, true] {
+        let mut machine = starting(Preset::Annotate);
+        assert_eq!(machine.set_locked(true, 500 * MS), []);
+        if unlocked_again {
+            machine.set_locked(false, 600 * MS);
+        }
+        let start_ns = 1000 * MS;
+        assert_eq!(
+            machine.started(1, Ok(start_ns)),
+            [
+                Effect::Pause { at_ns: start_ns },
+                Effect::ShowRecording { start_ns }
+            ]
+        );
+        let state = machine.state(9000 * MS);
+        assert_eq!((state.phase, state.elapsed_ms), (Phase::Paused, 0));
+        assert_eq!(state.actions.contains(&Resume), unlocked_again);
+    }
+
+    // It says nothing about the recording after that.
+    let mut machine = starting(Preset::Record);
+    machine.hold(500 * MS);
+    machine.command(Command::Cancel, at(600)).unwrap();
+    machine.command(start(Preset::Record), at(700)).unwrap();
+    machine.picked(2, Ok(Some(target())));
+    machine.started(2, Ok(1000 * MS));
+    assert_eq!(machine.phase(), Phase::Recording);
+}

@@ -63,17 +63,18 @@ pub fn analyse(
     options: &Options,
 ) -> Analysis {
     let size = area_size(&session.target);
-    let overlay = ink::Overlay {
-        strokes: &session.strokes,
-        events: &session.events,
-        look: &options.overlay,
+    let overlay = ink::Overlay::new(
+        &session.strokes,
+        &session.events,
+        &session.cursor,
+        &options.overlay,
         size,
-    };
+    );
     let actions = without_drawing(&session.events, &session.strokes);
     let mut marks = marks_of(&session.strokes, size);
     let recording = keyframes::Recording {
         candidates,
-        overlay,
+        overlay: &overlay,
         transcript,
         duration_ms: session.duration_ms,
     };

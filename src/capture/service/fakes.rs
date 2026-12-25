@@ -1,0 +1,341 @@
+//! Stand-ins for the other capture parts. The recorder writes a small text
+//! file as its movie, so tests see on disk what happened to it.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+
+use super::ServiceHandle;
+use super::ports::*;
+use crate::capture::clock::{CaptureClock, monotonic_ns};
+use crate::capture::input::LiveFeed;
+use crate::capture::model::{Event, Rect, Session, Stroke, StrokePoint, Target, TargetMode};
+use crate::capture::protocol::{ExportFormat, Phase, Progress, State};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Act {
+    #[default]
+    Succeed,
+    Fail,
+    /// Go on until cancelled.
+    Hang,
+    Panic,
+}
+
+#[derive(Default)]
+pub struct Script {
+    pub pick: Act,
+    pub pick_nothing: bool,
+    pub start: Act,
+    pub dies_at_once: bool,
+    pub stop: Act,
+    pub recover: Act,
+    pub overlay: Act,
+    pub input: Act,
+    pub pipeline: Act,
+    pub export: Act,
+    pub copy: Act,
+    /// What was asked of the parts, in order.
+    pub calls: Vec<String>,
+    pub session: Option<Session>,
+    pub had_provider: bool,
+    pub clipboard: String,
+    pub on_death: Option<OnDeath>,
+    pub overlay_handle: Option<ServiceHandle>,
+    pub phases: Vec<Phase>,
+}
+
+#[derive(Clone, Default)]
+pub struct Fakes(Arc<Mutex<Script>>);
+
+impl Fakes {
+    pub fn script(&self) -> MutexGuard<'_, Script> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn call(&self, what: impl Into<String>) {
+        self.script().calls.push(what.into());
+    }
+
+    pub fn called(&self, what: &str) -> bool {
+        self.script().calls.iter().any(|call| call == what)
+    }
+
+    pub fn parts(&self) -> Parts {
+        let part = Arc::new(self.clone());
+        Parts {
+            picker: part.clone(),
+            recorder: part.clone(),
+            input: part.clone(),
+            overlay: part.clone(),
+            pipeline: part.clone(),
+            exporter: part.clone(),
+            desktop: part,
+        }
+    }
+}
+
+fn act(act: Act, what: &str, cancel: Option<&CancellationToken>) -> Result<(), String> {
+    match act {
+        Act::Succeed => Ok(()),
+        Act::Fail => Err(format!("The {what} failed")),
+        Act::Panic => panic!("the {what} panicked on purpose"),
+        Act::Hang => {
+            while cancel.is_some_and(|cancel| !cancel.is_cancelled()) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(format!("The {what} was cancelled"))
+        }
+    }
+}
+
+pub fn stroke() -> Stroke {
+    Stroke {
+        t0: 10,
+        t1: 20,
+        tool: Default::default(),
+        color: Default::default(),
+        pin: None,
+        points: vec![StrokePoint {
+            t: 10,
+            x: 0.5,
+            y: 0.5,
+        }],
+    }
+}
+
+fn collected() -> Collected {
+    Collected {
+        events: vec![Event::Keys {
+            t: 1,
+            t1: 2,
+            text: "Ctrl+K".into(),
+        }],
+        ..Collected::default()
+    }
+}
+
+impl Picker for Fakes {
+    fn pick(
+        &self,
+        _request: &PickRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Target>, String> {
+        let (how, nothing) = {
+            let script = self.script();
+            (script.pick, script.pick_nothing)
+        };
+        act(how, "picker", Some(cancel))?;
+        Ok((!nothing).then(|| Target {
+            mode: TargetMode::Region,
+            output: "DP-1".into(),
+            frame: Rect {
+                width: 1280.0,
+                height: 720.0,
+                ..Rect::default()
+            },
+            scale: 1.0,
+            ..Target::default()
+        }))
+    }
+}
+
+struct FakeRecording {
+    fakes: Fakes,
+    spec: RecordingSpec,
+    start_ns: u64,
+}
+
+impl Recorder for Fakes {
+    fn start(
+        &self,
+        spec: &RecordingSpec,
+        on_death: OnDeath,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn Recording>, String> {
+        let how = self.script().start;
+        act(how, "recorder", Some(cancel))?;
+        std::fs::write(&spec.movie, "frames").map_err(|error| error.to_string())?;
+        if self.script().dies_at_once {
+            on_death("The window was closed".into());
+        } else {
+            self.script().on_death = Some(on_death);
+        }
+        self.call("start");
+        Ok(Box::new(FakeRecording {
+            fakes: self.clone(),
+            spec: spec.clone(),
+            start_ns: monotonic_ns(),
+        }))
+    }
+
+    fn recover(&self, spec: &RecordingSpec) -> Result<Movie, String> {
+        let how = self.script().recover;
+        act(how, "repair", None)?;
+        append(&spec.movie, " repaired")?;
+        self.call("recover");
+        Ok(Movie {
+            duration_ms: 3000,
+            narrated: spec.narration.is_some(),
+            warning: None,
+        })
+    }
+}
+
+fn append(path: &Path, text: &str) -> Result<(), String> {
+    let mut content = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    content.push_str(text);
+    std::fs::write(path, content).map_err(|error| error.to_string())
+}
+
+impl Recording for FakeRecording {
+    fn start_ns(&self) -> u64 {
+        self.start_ns
+    }
+
+    fn pause(&mut self, _at_ns: u64) {
+        self.fakes.call("pause");
+    }
+
+    fn resume(&mut self, _at_ns: u64) {
+        self.fakes.call("resume");
+    }
+
+    fn stop(self: Box<Self>) -> Result<Movie, String> {
+        self.fakes.call("stop");
+        let how = self.fakes.script().stop;
+        act(how, "encoder", None)?;
+        append(&self.spec.movie, " finished")?;
+        Ok(Movie {
+            duration_ms: 3000,
+            narrated: self.spec.narration.is_some(),
+            warning: None,
+        })
+    }
+
+    fn discard(self: Box<Self>) {
+        let _ = std::fs::remove_file(&self.spec.movie);
+        self.fakes.call("discard");
+    }
+}
+
+impl Input for Fakes {
+    fn start(&self, _setup: InputSetup) -> Result<Box<dyn Collecting>, String> {
+        let how = self.script().input;
+        act(how, "input", None)?;
+        self.call("input");
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl Collecting for Fakes {
+    fn feed(&self) -> LiveFeed {
+        LiveFeed::default()
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn pause(&self) {
+        self.call("input pause");
+    }
+
+    fn resume(&self) {
+        self.call("input resume");
+    }
+
+    fn set_drawing(&self, _on: bool) {}
+
+    fn so_far(&self, _clock: &CaptureClock) -> Option<Collected> {
+        Some(collected())
+    }
+
+    fn stop(self: Box<Self>, _clock: &CaptureClock) -> Collected {
+        collected()
+    }
+}
+
+impl Overlay for Fakes {
+    fn show(&self, _setup: OverlaySetup, service: ServiceHandle) -> Result<(), String> {
+        let how = self.script().overlay;
+        act(how, "overlay", None)?;
+        self.script().overlay_handle = Some(service);
+        self.call("show");
+        Ok(())
+    }
+
+    fn state(&self, state: &State) {
+        self.script().phases.push(state.phase);
+    }
+
+    fn draw(&self, on: bool) {
+        self.call(format!("draw {on}"));
+    }
+
+    fn pause(&self, _at_ns: u64) {}
+
+    fn resume(&self, _at_ns: u64) {}
+
+    fn finish(&self) -> Option<Vec<Stroke>> {
+        self.call("finish");
+        Some(vec![stroke()])
+    }
+}
+
+impl Pipeline for Fakes {
+    fn run(
+        &self,
+        input: PipelineInput,
+        progress: &dyn Fn(Progress),
+        cancel: &CancellationToken,
+    ) -> Result<PipelineOutput, String> {
+        progress(Progress {
+            step: "Transcribing".into(),
+            fraction: Some(0.5),
+        });
+        let how = {
+            let mut script = self.script();
+            script.session = Some(input.session);
+            script.had_provider = input.provider.is_ok();
+            script.pipeline
+        };
+        act(how, "bundle", Some(cancel))?;
+        self.call("pipeline");
+        Ok(PipelineOutput {
+            bundle: "/captures/1.capture".into(),
+            clipboard: "summary".into(),
+            warnings: Vec::new(),
+        })
+    }
+}
+
+impl Exporter for Fakes {
+    fn export(
+        &self,
+        _movie: &Path,
+        output: &Path,
+        _format: ExportFormat,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let how = self.script().export;
+        act(how, "export", Some(cancel))?;
+        std::fs::write(output, "gif").map_err(|error| error.to_string())
+    }
+}
+
+impl Desktop for Fakes {
+    fn copy(&self, text: &str) -> Result<(), String> {
+        let how = self.script().copy;
+        act(how, "copy", None)?;
+        self.script().clipboard = text.to_string();
+        Ok(())
+    }
+
+    fn open(&self, path: &Path) -> Result<(), String> {
+        self.call(format!("open {}", path.display()));
+        Ok(())
+    }
+}

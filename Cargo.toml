@@ -46,11 +46,14 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "e6
 futures-util = { version = "0.3", default-features = false }
 unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
+ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "avfilter", "avformat", "swscale"], optional = true }
+memmap2 = { version = "0.9", optional = true }
 input = { version = "0.10", default-features = false, features = ["udev", "libinput_1_21"], optional = true }
 # KDL 1, the version niri's config is written in.
 kdl = { version = "4.7", optional = true }
 wayland-client = { version = "0.31", optional = true }
-wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"], optional = true }
 xkbcommon = { version = "0.9", optional = true }
 
 [dev-dependencies]
@@ -69,9 +72,12 @@ gui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode"]
 # Screen capture without its on-screen parts; `dictator-capture` needs both.
 capture = [
     "dep:ab_glyph",
+    "dep:ash",
     "dep:base64",
+    "dep:ffmpeg-sys-next",
     "dep:input",
     "dep:kdl",
+    "dep:memmap2",
     "dep:png",
     "dep:wayland-client",
     "dep:wayland-protocols",

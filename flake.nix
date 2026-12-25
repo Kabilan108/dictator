@@ -91,14 +91,18 @@
           };
 
           guiArgs = coreArgs // {
-            cargoExtraArgs = "--locked --features gui";
+            cargoExtraArgs = "--locked --features gui,capture";
+            nativeBuildInputs = coreArgs.nativeBuildInputs ++ [ pkgs.rustPlatform.bindgenHook ];
             buildInputs =
               coreArgs.buildInputs
               ++ (with pkgs; [
+                ffmpeg
                 fontconfig
                 libxcb
                 freetype
+                libinput
                 libxkbcommon
+                udev
                 wayland
                 libGL
                 vulkan-loader
@@ -129,7 +133,7 @@
           );
 
           # Starts from dictator-deps to reuse ~186 core crates. Feature
-          # unification under `--features gui` still rebuilds ~60 shared crates
+          # unification under `--features gui,capture` still rebuilds ~60 shared crates
           # (including tract, reqwest, zbus, and rusqlite), which is still
           # faster combined than building both graphs independently.
           dictator-gui-deps = craneLib.mkCargoDerivation (
@@ -192,10 +196,20 @@
                   } \
                   --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
                 wrapProgram $out/bin/dictator-osd --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
+                # A suffix, so a session's own wl-copy or xdg-open is used first.
+                wrapProgram $out/bin/dictator-capture \
+                  --suffix PATH : ${
+                    lib.makeBinPath [
+                      pkgs.pulseaudio
+                      pkgs.wl-clipboard
+                      pkgs.xdg-utils
+                    ]
+                  } \
+                  --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
               '';
 
               meta = meta // {
-                description = "Dictator desktop application";
+                description = "Dictator desktop application, overlay and screen capture";
                 mainProgram = "dictator-gui";
               };
             }
@@ -231,6 +245,7 @@
             ffmpeg
             pulseaudio
             pkg-config
+            rustPlatform.bindgenHook # libclang for ffmpeg-sys-next
             libxcb
             fontconfig
             freetype

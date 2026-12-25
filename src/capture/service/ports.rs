@@ -1,0 +1,223 @@
+//! What the service needs from the rest of capture. The recorder, input,
+//! overlay, picker and bundle parts are adapted to these traits; tests use
+//! fakes.
+//!
+//! Errors are sentences to show the user. Every `at_ns` and `start_ns` is
+//! `CLOCK_MONOTONIC`, and all parts get the same values, so their
+//! [`CaptureClock`]s agree.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use super::ServiceHandle;
+use super::naming::AudioTrack;
+use crate::capture::clock::CaptureClock;
+use crate::capture::input::LiveFeed;
+use crate::capture::model::{CursorSample, Event, Session, Stroke, Target, WindowSnapshot};
+use crate::capture::protocol::{ExportFormat, KeyDisplay, Preset, Progress, State, TargetKind};
+use crate::utils::Config;
+
+/// Everything the service is built from.
+#[derive(Clone)]
+pub struct Parts {
+    pub picker: Arc<dyn Picker>,
+    pub recorder: Arc<dyn Recorder>,
+    pub input: Arc<dyn Input>,
+    pub overlay: Arc<dyn Overlay>,
+    pub pipeline: Arc<dyn Pipeline>,
+    pub exporter: Arc<dyn Exporter>,
+    pub desktop: Arc<dyn Desktop>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickRequest {
+    pub kind: TargetKind,
+    /// The output to pick on, or the focused one.
+    pub output: Option<String>,
+}
+
+pub trait Picker: Send + Sync {
+    /// Blocks until something is chosen. `Ok(None)` when the user backs out
+    /// or `cancel` fires. A monitor needs no picking: answer with the output.
+    fn pick(
+        &self,
+        request: &PickRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Target>, String>;
+}
+
+/// One recording, fixed before its first frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordingSpec {
+    pub id: String,
+    pub created_at_ms: u64,
+    pub preset: Preset,
+    pub title: String,
+    pub target: Target,
+    /// Where the finished movie must be. Write there from the start, in a
+    /// form [`Recorder::recover`] can repair.
+    pub movie: PathBuf,
+    /// Where to write 16 kHz mono narration, when it will be transcribed.
+    pub narration: Option<PathBuf>,
+    pub microphone: bool,
+    pub desktop_audio: bool,
+    pub tracks: Vec<AudioTrack>,
+    pub keys: KeyDisplay,
+    pub fps: u32,
+}
+
+/// A finished recording.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Movie {
+    pub duration_ms: u64,
+    /// Whether [`RecordingSpec::narration`] was written and has sound.
+    pub narrated: bool,
+    /// Something was left out, such as a microphone that went away.
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// Called at most once, when a recording ends without being asked to.
+pub type OnDeath = Box<dyn FnOnce(String) + Send>;
+
+pub trait Recorder: Send + Sync {
+    /// Blocks until the first frame is captured. When `cancel` fires first,
+    /// stop, remove the movie and return any error.
+    fn start(
+        &self,
+        spec: &RecordingSpec,
+        on_death: OnDeath,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn Recording>, String>;
+
+    /// Makes the movie of a recording that a crash cut short playable, in
+    /// place.
+    fn recover(&self, spec: &RecordingSpec) -> Result<Movie, String>;
+}
+
+pub trait Recording: Send {
+    /// When the first frame was captured; capture time counts from it.
+    fn start_ns(&self) -> u64;
+    fn pause(&mut self, at_ns: u64);
+    fn resume(&mut self, at_ns: u64);
+    /// Finishes the movie. Also called after [`OnDeath`], to keep what there
+    /// is.
+    fn stop(self: Box<Self>) -> Result<Movie, String>;
+    /// Stops and deletes the movie and the narration.
+    fn discard(self: Box<Self>);
+}
+
+#[derive(Clone, Debug)]
+pub struct InputSetup {
+    pub target: Target,
+    pub keys: KeyDisplay,
+    pub draw_key: String,
+}
+
+/// What the input collector knows. Strokes come from the overlay. It can hold
+/// typed text, so it has no `Debug`.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Collected {
+    pub events: Vec<Event>,
+    pub cursor: Vec<CursorSample>,
+    pub windows: Vec<WindowSnapshot>,
+}
+
+pub trait Input: Send + Sync {
+    fn start(&self, setup: InputSetup) -> Result<Box<dyn Collecting>, String>;
+}
+
+/// Paused before everything else and resumed after it, so no key falls into
+/// a pause.
+pub trait Collecting: Send {
+    /// What the overlay shows as it happens.
+    fn feed(&self) -> LiveFeed;
+    /// What this recording goes without.
+    fn warnings(&self) -> Vec<String>;
+    fn pause(&self);
+    fn resume(&self);
+    fn set_drawing(&self, on: bool);
+    /// Everything so far, saved now and then so a crash does not lose it.
+    /// `None` when the collector only knows at the end.
+    fn so_far(&self, _clock: &CaptureClock) -> Option<Collected> {
+        None
+    }
+    fn stop(self: Box<Self>, clock: &CaptureClock) -> Collected;
+}
+
+#[derive(Clone)]
+pub struct OverlaySetup {
+    pub clock: CaptureClock,
+    pub preset: Preset,
+    pub target: Target,
+    pub keys: KeyDisplay,
+    /// Whether the pen is offered.
+    pub can_draw: bool,
+    /// Pointer, buttons, draw key and shown keys. Silent for a meeting.
+    pub feed: LiveFeed,
+}
+
+/// The on-screen parts during a recording. No call may wait on the user, and
+/// only `show` and `finish` may wait on the UI.
+pub trait Overlay: Send + Sync {
+    /// Opens the overlay. Report finished strokes through
+    /// [`ServiceHandle::strokes`] and the capsule's buttons through
+    /// [`ServiceHandle::send`].
+    fn show(&self, setup: OverlaySetup, service: ServiceHandle) -> Result<(), String>;
+    /// The same state every client gets, for the capsule.
+    fn state(&self, state: &State);
+    fn draw(&self, on: bool);
+    fn pause(&self, at_ns: u64);
+    fn resume(&self, at_ns: u64);
+    /// Closes the overlay and returns every stroke; `None` if it is gone.
+    fn finish(&self) -> Option<Vec<Stroke>>;
+}
+
+pub struct PipelineInput {
+    pub session: Session,
+    /// Link or copy it into the bundle; it stays where it is.
+    pub movie: PathBuf,
+    /// Copy it into the bundle; the service deletes the original.
+    pub narration: Option<PathBuf>,
+    /// The provider to transcribe with, or why there is none. The service
+    /// already warns about the latter.
+    pub provider: Result<Config, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PipelineOutput {
+    pub bundle: PathBuf,
+    pub clipboard: String,
+    pub warnings: Vec<String>,
+}
+
+pub trait Pipeline: Send + Sync {
+    /// Builds the bundle. When `cancel` fires, remove what was written and
+    /// return any error.
+    fn run(
+        &self,
+        input: PipelineInput,
+        progress: &dyn Fn(Progress),
+        cancel: &CancellationToken,
+    ) -> Result<PipelineOutput, String>;
+}
+
+pub trait Exporter: Send + Sync {
+    /// Writes `output`, whose extension matches `format`.
+    fn export(
+        &self,
+        movie: &Path,
+        output: &Path,
+        format: ExportFormat,
+        cancel: &CancellationToken,
+    ) -> Result<(), String>;
+}
+
+/// The clipboard and the default apps.
+pub trait Desktop: Send + Sync {
+    fn copy(&self, text: &str) -> Result<(), String>;
+    fn open(&self, path: &Path) -> Result<(), String>;
+}
