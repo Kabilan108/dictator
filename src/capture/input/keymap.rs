@@ -1,18 +1,12 @@
-//! The one keymap keys are read with.
-//!
-//! It is compiled at the start from the layout niri is configured with, which
-//! niri uses for every physical key. Keymaps the compositor announces are not
-//! looked at: they are a virtual keyboard's as often as not.
+//! The keymap niri has announced, and what can be relied on in it.
 //!
 //! Only the plain parts of a keymap are understood. A key counts as Ctrl, Alt,
-//! Super or Shift when it is that and nothing else in every layout and at
+//! Super or Shift when it does that and nothing else in every layout and at
 //! every level; anything cleverer costs the shortcuts it touches.
 
 use std::collections::BTreeMap;
 
 use xkbcommon::xkb::{self, Keycode, Keysym};
-
-use super::settings::Xkb;
 
 /// evdev codes count from 8 below XKB's.
 const XKB_OFFSET: u32 = 8;
@@ -46,7 +40,8 @@ impl Modifier {
         Some(match sym {
             Keysym::Super_L | Keysym::Super_R => Self::Super,
             Keysym::Control_L | Keysym::Control_R => Self::Ctrl,
-            Keysym::Alt_L | Keysym::Alt_R => Self::Alt,
+            // Beside Alt on stock layouts, doing the same.
+            Keysym::Alt_L | Keysym::Alt_R | Keysym::Meta_L | Keysym::Meta_R => Self::Alt,
             Keysym::Shift_L | Keysym::Shift_R => Self::Shift,
             _ => return None,
         })
@@ -90,31 +85,20 @@ pub(super) struct Keymap {
 }
 
 impl Keymap {
-    pub(super) fn compile(xkb: &Xkb) -> Option<Self> {
-        // The environment may not be niri's; `settings` looked at that.
+    pub(super) fn read(text: String) -> Option<Self> {
+        // xkbcommon reads the first byte whatever the length says.
+        if text.is_empty() {
+            return None;
+        }
         let mut context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
         // xkbcommon prints its complaints about a keymap to stderr.
         context.set_log_level(xkb::LogLevel::Critical);
-        let map = match &xkb.keymap {
-            // xkbcommon reads the first byte whatever the length says.
-            Some(text) if text.is_empty() => return None,
-            Some(text) => xkb::Keymap::new_from_string(
-                &context,
-                text.clone(),
-                xkb::KEYMAP_FORMAT_TEXT_V1,
-                xkb::KEYMAP_COMPILE_NO_FLAGS,
-            ),
-            None if xkb.fields().any(|field| field.contains('\0')) => return None,
-            None => xkb::Keymap::new_from_names(
-                &context,
-                &xkb.rules,
-                &xkb.model,
-                &xkb.layout,
-                &xkb.variant,
-                xkb.options.clone(),
-                xkb::KEYMAP_COMPILE_NO_FLAGS,
-            ),
-        }?;
+        let map = xkb::Keymap::new_from_string(
+            &context,
+            text,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )?;
         let modifiers = plain_modifiers(&map);
         Some(Self {
             context,
@@ -216,11 +200,11 @@ fn plain_modifiers(map: &xkb::Keymap) -> BTreeMap<u16, Modifier> {
     let mut spoiled = 0;
     let last = map.max_keycode().raw().saturating_sub(XKB_OFFSET);
     for code in (1..=last.min(u16::MAX.into()) as u16).filter(|code| !MADE_UP.contains(code)) {
-        let mut syms = syms(map, code);
-        let first = syms.next();
-        let same = syms.all(|sym| Some(sym) == first);
+        let mut named = syms(map, code).map(Modifier::of);
+        let first = named.next().flatten();
+        let same = named.all(|modifier| modifier == first);
         let effect = Effect::of(map, code);
-        match first.filter(|_| same).and_then(Modifier::of) {
+        match first.filter(|_| same) {
             Some(modifier) if effect.only_sets(bit(map, modifier.xkb_name())) => {
                 plain.insert(code, modifier);
             }
@@ -233,22 +217,21 @@ fn plain_modifiers(map: &xkb::Keymap) -> BTreeMap<u16, Modifier> {
     plain
 }
 
-/// What pressing a key does to the modifiers, in every layout and with
-/// everything held that its levels tell apart.
+/// What pressing a key does to the modifiers, in every layout and at every
+/// level that any modifiers can pick, the key's own included.
 struct Effect {
     /// Modifiers it can bring about in any way.
     any: u32,
-    /// Those it sets while it is down every time, if it does nothing else.
+    /// What it sets while it is down, if that is always the same and all it
+    /// does.
     always: Option<u32>,
 }
 
 impl Effect {
     fn of(map: &xkb::Keymap, code: u16) -> Self {
         let key = keycode(code);
-        let mut effect = Self {
-            any: 0,
-            always: Some(u32::MAX),
-        };
+        let mut any = 0;
+        let mut set = Vec::new();
         for layout in 0..map.num_layouts() {
             let mut contexts = vec![0];
             for level in 0..map.num_levels_for_key(key, layout) {
@@ -256,31 +239,30 @@ impl Effect {
                 let count = map.key_get_mods_for_level(key, layout, level, &mut masks);
                 contexts.extend(&masks[..count.min(masks.len())]);
             }
-            for held in contexts {
+            for others in contexts {
                 let mut state = xkb::State::new(map);
-                state.update_mask(held, 0, 0, 0, 0, layout);
+                // Latched modifiers pick a level as held ones do, and do not
+                // cover up what the key itself sets.
+                state.update_mask(0, others, 0, 0, 0, layout);
                 let before = parts(&state);
                 state.update_key(key, xkb::KeyDirection::Down);
                 let down = parts(&state);
                 state.update_key(key, xkb::KeyDirection::Up);
                 let after = parts(&state);
-                let set = down.depressed & !held & REAL_MODS;
-                effect.any |= set | down.sticky() | after.sticky();
-                // What was held already cannot be seen being set.
-                let hidden = held & REAL_MODS;
-                let plain = down.sticky() == 0
-                    && after.sticky() == 0
-                    && down.layout == before.layout
-                    && after.layout == before.layout;
-                effect.always = effect
-                    .always
-                    .filter(|always| plain && (*always == u32::MAX || always & !hidden == set));
-                if effect.always == Some(u32::MAX) && hidden == 0 {
-                    effect.always = Some(set);
-                }
+                any |= down.depressed | (down.sticky() | after.sticky()) & !before.latched;
+                let lasting = |now: &Parts| {
+                    (now.latched, now.locked, now.layout)
+                        != (before.latched, before.locked, before.layout)
+                };
+                let plain = !lasting(&down) && !lasting(&after) && after.depressed == 0;
+                set.push(plain.then_some(down.depressed));
             }
         }
-        effect
+        let always = set.first().copied().flatten();
+        Self {
+            any,
+            always: always.filter(|_| set.iter().all(|one| *one == always)),
+        }
     }
 
     fn only_sets(&self, modifier: u32) -> bool {
@@ -297,15 +279,16 @@ struct Parts {
 
 impl Parts {
     fn sticky(&self) -> u32 {
-        (self.latched | self.locked) & REAL_MODS
+        self.latched | self.locked
     }
 }
 
 fn parts(state: &xkb::State) -> Parts {
+    let real = |which| state.serialize_mods(which) & REAL_MODS;
     Parts {
-        depressed: state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
-        latched: state.serialize_mods(xkb::STATE_MODS_LATCHED),
-        locked: state.serialize_mods(xkb::STATE_MODS_LOCKED),
+        depressed: real(xkb::STATE_MODS_DEPRESSED),
+        latched: real(xkb::STATE_MODS_LATCHED),
+        locked: real(xkb::STATE_MODS_LOCKED),
         layout: state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
     }
 }
@@ -335,6 +318,12 @@ fn types(sym: Keysym) -> bool {
     sym.key_char().is_some_and(|c| !c.is_control())
         || (0xfe50..=0xfe9f).contains(&sym.raw())
         || sym == Keysym::Multi_key
+}
+
+/// The keys of a number pad. What they give depends on Num Lock, and digits
+/// typed there are typing whatever is held.
+pub(super) fn is_on_keypad(code: u16) -> bool {
+    matches!(code, 55 | 71..=83 | 96 | 98 | 117 | 118 | 121 | 179 | 180)
 }
 
 pub(super) fn keycode(code: u16) -> Keycode {

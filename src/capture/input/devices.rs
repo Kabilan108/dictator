@@ -10,6 +10,7 @@
 //! that a slow keyd macro, or a program that forges keyd's identity through
 //! `/dev/uinput`, could press a modifier and a key the user did not.
 
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
@@ -24,7 +25,6 @@ use crate::capture::protocol::KeyDisplay;
 use super::keys::{DrawKey, KeyInput, Motion};
 use super::pointers::Pointers;
 use super::settings::{InputSettings, Section};
-use super::trust::ConfigWatch;
 
 /// Lets every virtual keyboard count. For tests in a throwaway session only.
 const ALLOW_VIRTUAL: &str = "DICTATOR_CAPTURE_ALLOW_VIRTUAL_KEYBOARDS";
@@ -98,8 +98,8 @@ impl Input {
 #[derive(Default)]
 pub(super) struct Batch {
     pub(super) inputs: Vec<Input>,
-    /// A file niri's config is made of was touched.
-    pub(super) config_changed: bool,
+    /// niri may hear a keyboard that is not read here.
+    pub(super) unseen: bool,
 }
 
 /// Whether a key counts as typing to libinput, which lets modifiers pass.
@@ -125,6 +125,8 @@ struct Identity {
     seat: String,
     /// libinput, and so niri, leaves it alone.
     ignored: bool,
+    /// Has keys as far as libinput is concerned, be it only a few.
+    has_keys: bool,
     keyboard: bool,
     is_virtual: bool,
     /// Has the name and the ids keyd gives its keyboard.
@@ -150,11 +152,13 @@ impl Identity {
             let value = parent.as_ref()?.attribute_value(name)?;
             Some(value.to_str()?.trim().to_owned())
         };
+        let is = |name| property(name) == Some("1");
         let is_virtual = device.syspath().starts_with("/sys/devices/virtual");
         Self {
             seat: property("ID_SEAT").unwrap_or("seat0").to_owned(),
             ignored: property("LIBINPUT_IGNORE_DEVICE").is_some_and(|value| value != "0"),
-            keyboard: property("ID_INPUT_KEYBOARD") == Some("1"),
+            has_keys: is("ID_INPUT_KEY") || is("ID_INPUT_KEYBOARD"),
+            keyboard: is("ID_INPUT_KEYBOARD"),
             is_virtual,
             keyd: is_virtual
                 && attribute("name").as_deref() == Some("keyd virtual keyboard")
@@ -216,7 +220,7 @@ impl MouseSettings {
 struct Scope {
     /// In `Off` no key but the draw key gets past the decoder.
     keys: KeyDisplay,
-    draw_key: Option<DrawKey>,
+    draw_key: DrawKey,
     mouse: MouseSettings,
 }
 
@@ -268,8 +272,7 @@ impl Decoder {
         if !counts && motion != Motion::Release {
             return;
         }
-        let is_draw_key = self.scope.draw_key.is_some_and(|key| key.0 == code);
-        if self.scope.keys != KeyDisplay::Off || is_draw_key {
+        if self.scope.keys != KeyDisplay::Off || self.scope.draw_key.0 == code {
             batch.inputs.push(Input::Key(KeyInput {
                 device: self.id,
                 code,
@@ -363,7 +366,7 @@ struct Device {
 }
 
 impl Device {
-    /// `None` for a device that is not read here, or gone again.
+    /// `None` for a device that is not read here.
     fn open(
         node: PathBuf,
         identity: Identity,
@@ -372,14 +375,15 @@ impl Device {
     ) -> io::Result<Option<Self>> {
         let file = open_node(&node)?;
         let fd = file.as_raw_fd();
-        let Some(kinds) = Kinds::of(fd).filter(|kinds| kinds.keyboard) else {
+        let kinds = Kinds::of(fd).ok_or_else(io::Error::last_os_error)?;
+        if !kinds.keyboard {
             return Ok(None);
-        };
+        }
         let clock = libc::CLOCK_MONOTONIC;
         // SAFETY: EVIOCSCLOCKID reads one int through a valid pointer.
         if unsafe { libc::ioctl(fd, EVIOCSCLOCKID, &raw const clock) } != 0 {
             // Without the right times nothing it says can be placed.
-            return Ok(None);
+            return Err(io::Error::last_os_error());
         }
         if decoder.scope.keys == KeyDisplay::All && identity.keyboard {
             let (mut has_lights, mut lights) = ([0_u64; 1], [0_u64; 1]);
@@ -404,16 +408,17 @@ impl Device {
         }))
     }
 
-    /// Reads everything there is. False once the device is gone.
-    fn read(&mut self, batch: &mut Batch) -> bool {
+    /// Reads everything there is. An error is the end of it.
+    fn read(&mut self, batch: &mut Batch) -> io::Result<()> {
         const SIZE: usize = size_of::<libc::input_event>();
         let mut buffer = [0_u8; SIZE * 64];
-        let alive = loop {
+        let end = loop {
             let length = match self.file.read(&mut buffer) {
-                Ok(0) => break false,
+                Ok(0) => break Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(length) => length,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => break error.kind() == io::ErrorKind::WouldBlock,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break Ok(()),
+                Err(error) => break Err(error),
             };
             for bytes in buffer[..length].as_chunks::<SIZE>().0 {
                 // SAFETY: `bytes` holds one whole input_event, a plain C
@@ -431,7 +436,7 @@ impl Device {
         // The keys just read must not stay on the stack.
         buffer.fill(0);
         std::hint::black_box(&buffer);
-        alive
+        end
     }
 }
 
@@ -443,13 +448,20 @@ pub(super) fn open_node(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Whether the device is not there any more, for niri as well.
+fn is_gone(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT | libc::ENODEV | libc::ENXIO)
+    )
+}
+
 /// How a recording reads its devices.
 pub(super) struct Setup {
     pub(super) seat: String,
     pub(super) keys: KeyDisplay,
-    pub(super) draw_key: Option<DrawKey>,
+    pub(super) draw_key: DrawKey,
     pub(super) settings: InputSettings,
-    pub(super) config: Option<ConfigWatch>,
 }
 
 /// Every keyboard and pointer, including those plugged in later.
@@ -460,10 +472,13 @@ pub(super) struct Devices {
     /// Tells of devices once udev knows them.
     arrivals: Option<udev::MonitorSocket>,
     pointers: Option<Pointers>,
-    config: Option<ConfigWatch>,
     open: Vec<Device>,
     opened: u32,
     denied: bool,
+    /// Whether udev tells of every device.
+    all_told: bool,
+    /// Keyboards that niri may hear and that could not be opened.
+    unread: BTreeSet<PathBuf>,
 }
 
 impl Devices {
@@ -474,10 +489,11 @@ impl Devices {
             allow_virtual,
             arrivals: None,
             pointers: None,
-            config: None,
             open: Vec::new(),
             opened: 0,
             denied: false,
+            all_told: true,
+            unread: BTreeSet::new(),
         }
     }
 
@@ -492,7 +508,6 @@ impl Devices {
             mouse: MouseSettings::of(&setup.settings.mouse),
         };
         let mut devices = Self::new(setup.seat, scope, allow_virtual);
-        devices.config = setup.config;
         devices.pointers = Pointers::open(setup.settings, &devices.seat)
             .inspect_err(|error| tracing::warn!("Reading no mice: {error}"))
             .ok();
@@ -501,7 +516,9 @@ impl Devices {
             .and_then(|monitor| monitor.match_subsystem("input"))
             .and_then(udev::MonitorBuilder::listen)
             .ok();
-        for device in known_devices().unwrap_or_default() {
+        let known = known_devices();
+        devices.all_told = devices.arrivals.is_some() && known.is_ok();
+        for device in known.unwrap_or_default() {
             devices.add(&device, batch);
         }
         devices
@@ -540,7 +557,10 @@ impl Devices {
         let Some(node) = device.devnode().filter(|_| is_event) else {
             return;
         };
-        let identity = Identity::of(device);
+        self.add_node(node, Identity::of(device), batch);
+    }
+
+    fn add_node(&mut self, node: &Path, identity: Identity, batch: &mut Batch) {
         if identity.seat != self.seat
             || identity.ignored
             || self.open.iter().any(|open| open.node == node)
@@ -553,14 +573,29 @@ impl Devices {
             scope: self.scope,
             ..Decoder::default()
         };
+        let has_keys = identity.has_keys;
         match Device::open(node.to_owned(), identity, decoder, batch) {
             Ok(Some(device)) => {
                 self.open.push(device);
                 self.judge(batch);
             }
             Ok(None) => {}
-            Err(error) => self.denied |= error.kind() == io::ErrorKind::PermissionDenied,
+            Err(error) => {
+                self.denied |= error.kind() == io::ErrorKind::PermissionDenied;
+                if has_keys && !is_gone(&error) {
+                    self.unread.insert(node.to_owned());
+                }
+            }
         }
+    }
+
+    /// Whether niri may hear a keyboard that is not read here, while presses
+    /// come from another. keyd's keyboards do not count: keyd has them to
+    /// itself, but they still open.
+    fn unseen(&self) -> bool {
+        let mut open = self.open.iter();
+        (!self.all_told || !self.unread.is_empty())
+            && open.any(|device| device.decoder.standing == Standing::Counts)
     }
 
     /// Decides anew whose keys count, after a device came or went. keyd
@@ -604,8 +639,7 @@ impl Devices {
         let raw = |fd: Option<RawFd>| fd.unwrap_or(-1);
         let arrivals = raw(self.arrivals.as_ref().map(AsRawFd::as_raw_fd));
         let pointers = raw(self.pointers.as_ref().map(Pointers::raw_fd));
-        let config = raw(self.config.as_ref().map(ConfigWatch::raw_fd));
-        let mut polled: Vec<libc::pollfd> = [stop, wake, arrivals, pointers, config]
+        let mut polled: Vec<libc::pollfd> = [stop, wake, arrivals, pointers]
             .into_iter()
             .chain(self.open.iter().map(|device| device.file.as_raw_fd()))
             .map(|fd| libc::pollfd {
@@ -630,21 +664,35 @@ impl Devices {
             return false;
         }
         let mut lost = false;
-        let mut index = 4;
+        let mut index = 3;
+        let unread = &mut self.unread;
         self.open.retain_mut(|device| {
             index += 1;
-            let alive = !is_ready(index) || device.read(batch);
-            if !alive {
+            let read = if is_ready(index) {
+                device.read(batch)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = &read {
                 batch.inputs.push(device.decoder.lost());
                 lost = true;
+                if device.identity.has_keys && !is_gone(error) {
+                    unread.insert(device.node.clone());
+                }
             }
-            alive
+            read.is_ok()
         });
         if lost {
             self.judge(batch);
         }
         if is_ready(2) {
-            for device in self.arrived() {
+            for (event, device) in self.news() {
+                if let Some(node) = device.devnode() {
+                    self.unread.remove(node);
+                }
+                if event != udev::EventType::Add {
+                    continue;
+                }
                 let first = batch.inputs.len();
                 self.add(&device, batch);
                 // Its lights are off until niri sets them.
@@ -660,19 +708,17 @@ impl Devices {
             tracing::warn!("libinput stopped, and clicks with it: {error}");
             self.pointers = None;
         }
-        if is_ready(4)
-            && let Some(config) = &mut self.config
-        {
-            batch.config_changed |= config.changed();
-        }
+        batch.unseen = self.unseen();
         true
     }
 
-    fn arrived(&self) -> Vec<udev::Device> {
+    /// Devices that came and went.
+    fn news(&self) -> Vec<(udev::EventType, udev::Device)> {
+        use udev::EventType::{Add, Remove};
         let events = self.arrivals.iter().flat_map(udev::MonitorSocket::iter);
         events
-            .filter(|event| event.event_type() == udev::EventType::Add)
-            .map(|event| event.device())
+            .filter(|event| matches!(event.event_type(), Add | Remove))
+            .map(|event| (event.event_type(), event.device()))
             .collect()
     }
 }

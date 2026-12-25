@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::json;
 
-use super::super::keymap::keycode;
-use super::super::keys::tests::{keymap, remembers_typing, shortcuts, typing};
+use super::super::keymap::{Modifier, keycode};
+use super::super::keys::tests::{a_programs_own, announced, remembers_typing};
 use super::super::niri::tests::{fake_niri, window};
 use super::*;
 use crate::capture::model::{Button, Rect, TargetMode};
@@ -43,36 +43,26 @@ struct Bench {
 
 impl Bench {
     fn new(display: KeyDisplay) -> Self {
-        let bench = Self::closed(display);
+        let mut bench = Self::closed(display);
         bench.act(|core| core.resume(0));
+        bench.look(4);
         bench.feed.drain();
         bench
     }
 
     /// Before anything is recorded.
     fn closed(display: KeyDisplay) -> Self {
-        Self::with(display, || match display {
-            KeyDisplay::Off => None,
-            KeyDisplay::Shortcuts => Some(shortcuts("us")),
-            KeyDisplay::All => Some(typing()),
-        })
+        Self::with(display, Ok(announced("us", "", "")))
     }
 
-    fn with(display: KeyDisplay, keys: impl FnOnce() -> Option<Keys>) -> Self {
+    fn with(display: KeyDisplay, keymap: Result<String, String>) -> Self {
         let mut core = Core::new(target(), display, Arc::new(Signal::new()));
         core.space = Some(TargetSpace::new(&target(), (0.0, 0.0)));
-        core.trust = Trust::Holds;
-        core.draw_key = Some(DrawKey::default());
+        core.keymap_changed(keymap, 0);
         let feed = core.feed.clone();
         let core = Arc::new(Mutex::new(core));
         Self {
-            reader: KeyReader {
-                keys: keys(),
-                epoch: 0,
-                touchpads_on: true,
-                news: Arc::default(),
-                core: Arc::clone(&core),
-            },
+            reader: KeyReader::new(DrawKey::default(), Arc::default(), Arc::clone(&core)),
             core,
             feed,
         }
@@ -262,105 +252,143 @@ fn nothing_is_heard_after_the_stop() {
     assert_eq!((collected.events.len(), collected.cursor.len()), (1, 1));
 }
 
-/// Trust can go between a press and its decision, and by any of three ways.
+/// Whatever a new keymap means: what is held, and what still waits, belongs to
+/// the old one. The new one then counts from scratch, without a warning.
 #[test]
-fn losing_the_trust_ends_shortcuts_at_once_with_one_warning() {
-    for undecided in [true, false] {
-        let mut bench = Bench::new(KeyDisplay::Shortcuts);
-        bench.key(CTRL, Motion::Press, 10);
-        bench.tap(C, 100);
-        if !undecided {
-            bench.look(140);
-        }
-        bench.act(|core| core.distrust("niri read its config again"));
-        bench.act(|core| core.distrust("niri stopped answering"));
-        bench.key(CTRL, Motion::Release, 210);
-        bench.key(CTRL, Motion::Press, 220);
-        bench.tap(C, 300);
-        bench.tap(ENTER, 400);
-        bench.look(500);
-        let shown = bench.live_keys();
-        assert_eq!(shown.len(), usize::from(!undecided), "{shown:?}");
-        let warnings = lock(&bench.core).warnings.clone();
-        assert_eq!(warnings.len(), 1);
-        assert!(
-            warnings[0].contains("read its config again"),
-            "{warnings:?}"
-        );
-        assert!(warnings[0].contains("capture.draw_key"), "{warnings:?}");
-    }
+fn a_new_keymap_lets_go_of_everything_and_is_judged_afresh() {
     let mut bench = Bench::new(KeyDisplay::Shortcuts);
-    let mut batch = Batch {
-        config_changed: true,
-        ..Batch::default()
-    };
-    bench.reader.take(&mut batch, 50 * MS);
+    bench.key(CTRL, Motion::Press, 10);
+    bench.key(RIGHT_CTRL, Motion::Press, 20);
+    bench.tap(C, 100);
+    bench.act(|core| core.keymap_changed(Ok(a_programs_own()), 120 * MS));
+    bench.look(200);
+    let told: Vec<_> = bench.feed.drain();
+    assert!(!told.iter().any(|live| matches!(live, Live::Keys(_))));
+    assert_eq!(told.last(), Some(&draw_key(false, 120)));
+    assert_eq!(lock(&bench.core).warnings(), [""; 0]);
+    // The keys it shares codes with are Ctrl no more.
+    bench.key(CTRL, Motion::Release, 210);
+    bench.key(CTRL, Motion::Press, 220);
+    bench.tap(C, 300);
+    bench.look(400);
+    assert_eq!(bench.live_keys(), [""; 0]);
+    let swapped = announced("us", "", "ctrl:swapcaps");
+    bench.act(|core| core.keymap_changed(Ok(swapped), 500 * MS));
+    bench.tap(C, 510);
+    // Read late: this Caps Lock went down before it was Ctrl.
+    bench.key(58, Motion::Press, 490);
+    bench.tap(C, 600);
+    bench.look(700);
+    assert_eq!(bench.live_keys(), [""; 0]);
+    bench.key(58, Motion::Press, 710);
+    bench.tap(C, 800);
+    bench.look(900);
+    assert_eq!(bench.live_keys(), ["Ctrl+C"]);
+    assert!(lock(&bench.core).draw_key.is_some());
+}
+
+/// A keymap that comes while the reader is judging another, or publishing.
+#[test]
+fn nothing_shows_between_a_new_keymap_and_its_judgement() {
+    let mut bench = Bench::new(KeyDisplay::Shortcuts);
+    bench.key(CTRL, Motion::Press, 10);
+    bench.tap(C, 100);
+    bench.act(|core| core.keymap_changed(Err("The connection ended".into()), 131 * MS));
+    assert!(lock(&bench.core).draw_key.is_none());
+    bench.look(200);
+    assert_eq!(bench.live_keys(), [""; 0]);
     assert!(bench.reader.keys.is_none());
-}
-
-fn read_with(layout: Result<Xkb, String>, draw_key: DrawKey, display: KeyDisplay) -> KeyReader {
-    let core = Core::new(target(), display, Arc::new(Signal::new()));
-    let core = Arc::new(Mutex::new(core));
-    let repeat = RepeatRate::default();
-    KeyReader::new(layout, draw_key, repeat, Arc::default(), core)
-}
-
-fn named(layout: &str, variant: &str) -> Result<Xkb, String> {
-    Ok(Xkb {
-        layout: layout.into(),
-        variant: variant.into(),
-        ..Xkb::default()
-    })
+    let warnings = lock(&bench.core).warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("keys stay hidden"), "{warnings:?}");
 }
 
 #[test]
-fn the_draw_key_works_only_where_it_provably_types_nothing() {
-    let unknown = || Err("niri's config could not be read".to_owned());
+fn typed_text_and_caps_lock_outlast_a_programs_keymap() {
+    let mut bench = Bench::new(KeyDisplay::All);
+    bench.tap(58, 10);
+    bench.tap(A, 20);
+    bench.look(100);
+    for (keymap, ms) in [(a_programs_own(), 110), (announced("us", "", ""), 120)] {
+        bench.act(|core| core.keymap_changed(Ok(keymap), ms * MS));
+        bench.look(ms + 4);
+    }
+    bench.tap(A, 200);
+    bench.look(300);
+    assert_eq!(key_texts(&bench.finish(&CaptureClock::new(0))), ["AA"]);
+}
+
+#[test]
+fn the_draw_key_works_only_where_the_keymap_has_nothing_typed_there() {
+    let known = |layout, variant| Ok(announced(layout, variant, ""));
+    let f13_types = || {
+        let us = announced("us", "", "");
+        let start = us.find("key <FK13>").unwrap();
+        let end = start + us[start..].find("};").unwrap() + 2;
+        us.replace(&us[start..end], "key <FK13> { [ a, A ] };")
+    };
     let right_ctrl = DrawKey::default();
     let f13 = DrawKey::parse("f13").unwrap();
+    let unknown = || Err("niri's keyboard layout is not known".to_owned());
     let cases = [
-        (named("us", ""), right_ctrl, true, 0),
-        (named("br", "thinkpad"), right_ctrl, false, 1),
-        (named("us,br", ",thinkpad"), right_ctrl, false, 1),
-        (unknown(), right_ctrl, false, 1),
-        (unknown(), f13, true, 0),
-        (named("us", ""), f13, true, 0),
+        (known("us", ""), right_ctrl, true),
+        (known("br", "thinkpad"), right_ctrl, false),
+        (known("us,br", ",thinkpad"), right_ctrl, false),
+        (known("us", ""), f13, true),
+        (Ok(f13_types()), f13, false),
+        (unknown(), right_ctrl, false),
+        (unknown(), f13, false),
+        (Ok("xkb_keymap {".into()), f13, false),
+        (Ok(String::new()), f13, false),
     ];
-    for (layout, draw_key, works, warned) in cases {
-        let reader = read_with(layout, draw_key, KeyDisplay::Off);
-        let core = lock(&reader.core);
-        assert_eq!(core.draw_key.is_some(), works);
-        assert_eq!(core.warnings.len(), warned, "{:?}", core.warnings);
-        assert!(core.warnings.iter().all(|w| w.contains("capture.draw_key")));
+    for (keymap, key, works) in cases {
+        for display in [KeyDisplay::Off, KeyDisplay::Shortcuts, KeyDisplay::All] {
+            let mut bench = Bench::with(display, Err(String::new()));
+            bench.reader.draw_key = key;
+            bench.act(|core| {
+                core.keymap_changed(keymap.clone(), 0);
+                core.resume(0)
+            });
+            bench.look(4);
+            bench.feed.drain();
+            bench.key(key.0, Motion::Press, 10);
+            let told = bench.feed.drain();
+            assert_eq!(told.contains(&draw_key(true, 10)), works);
+            let warnings = lock(&bench.core).warnings();
+            assert_eq!(warnings.len(), usize::from(!works), "{warnings:?}");
+            assert!(warnings.iter().all(|w| w.contains("draw key")));
+        }
     }
 }
 
 #[test]
-fn without_a_trusted_layout_nothing_is_read_from_keys() {
-    let unknown = Err("niri's config could not be read".to_owned());
-    let reader = read_with(unknown, DrawKey::default(), KeyDisplay::Shortcuts);
-    assert!(reader.keys.is_none());
-    let warnings = lock(&reader.core).warnings.clone();
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("could not be read"), "{warnings:?}");
-    assert!(
-        warnings[0].contains("shortcuts stay hidden"),
-        "{warnings:?}"
-    );
-    // Taken away before anyone looked at the layout.
-    let core = Core::new(target(), KeyDisplay::Shortcuts, Arc::new(Signal::new()));
-    let core = Arc::new(Mutex::new(core));
-    lock(&core).distrust("niri stopped answering");
-    let repeat = RepeatRate::default();
-    let reader = KeyReader::new(
-        named("us", ""),
-        DrawKey::default(),
-        repeat,
-        Arc::default(),
-        core,
-    );
-    assert!(reader.keys.is_none());
-    assert_eq!(lock(&reader.core).warnings.len(), 1);
+fn without_a_keymap_no_key_shows_in_any_mode() {
+    for display in [KeyDisplay::Shortcuts, KeyDisplay::All] {
+        let core = Core::new(target(), display, Arc::new(Signal::new()));
+        let core = Arc::new(Mutex::new(core));
+        let reader = KeyReader::new(DrawKey::default(), Arc::default(), core);
+        assert!(reader.keys.is_none());
+        let warnings = lock(&reader.core).warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("is not known, so keys stay hidden"));
+    }
+}
+
+#[test]
+fn an_unread_keyboard_is_warned_of_while_it_is_there() {
+    let mut bench = Bench::new(KeyDisplay::Shortcuts);
+    let warnings = |bench: &Bench| lock(&bench.core).warnings().len();
+    let look = |bench: &mut Bench, unseen, ms: u64| {
+        let mut batch = Batch {
+            unseen,
+            ..Batch::default()
+        };
+        bench.reader.take(&mut batch, ms * MS);
+    };
+    look(&mut bench, true, 50);
+    assert_eq!(warnings(&bench), 1);
+    look(&mut bench, false, 60);
+    assert_eq!(warnings(&bench), 0);
 }
 
 #[test]
@@ -444,6 +472,7 @@ fn a_pause_lets_go_of_the_draw_key_and_a_late_press_is_not_heard() {
     bench.key(RIGHT_CTRL, Motion::Release, 30);
     bench.key(RIGHT_CTRL, Motion::Press, 40);
     bench.act(|core| core.resume(50 * MS));
+    bench.look(54);
     bench.feed.drain();
     // From before the pause, and from within it.
     bench.key(RIGHT_CTRL, Motion::Press, 15);
@@ -654,6 +683,28 @@ fn a_click_uses_only_a_position_from_its_own_span() {
         })
         .collect();
     assert_eq!(clicks, [(110, 0.5, 0.5)]);
+}
+
+/// A move made in a pause tells where the pointer is, but not when it moved,
+/// and one right after the resume corrects it.
+#[test]
+fn a_resume_reports_the_pointer_as_of_then_and_only_after_the_margin() {
+    let mut bench = Bench::new(KeyDisplay::Off);
+    bench.act(|core| {
+        core.pause(50 * MS);
+        core.pointer_moved(Some((350, 250)), 60 * MS);
+        core.resume(100 * MS);
+        core.pointer_moved(Some((200, 250)), 101 * MS);
+    });
+    bench.look(103);
+    assert!(bench.feed.drain().is_empty());
+    bench.look(104);
+    let told = bench.feed.drain();
+    assert!(
+        matches!(told[..], [Live::Pointer(Some(at))]
+            if at.at_ns == 102 * MS && at.global == (200.0, 250.0)),
+        "{told:?}"
+    );
 }
 
 fn focused_window(id: u64) -> Desktop {
@@ -959,6 +1010,10 @@ struct Compositor {
     keymap: Keymap,
     state: xkbcommon::xkb::State,
     down: BTreeMap<u16, ()>,
+    /// Down since before the last change of keymap, and whether pressed again
+    /// since on another keyboard. niri does not count that press, but the user
+    /// does hold the key, and nothing tells the recorder of the first one.
+    stale: BTreeMap<u16, bool>,
     pressed: Vec<Pressed>,
 }
 
@@ -969,27 +1024,61 @@ struct Pressed {
     stamped_ns: u64,
     /// Super, Ctrl, Alt and Shift, as they were then.
     mods: [bool; 4],
+    /// What it is called in a shortcut.
+    name: Option<String>,
+    types: bool,
 }
 
 impl Compositor {
-    fn new(keymap: Keymap) -> Self {
+    fn new(keymap: &str) -> Self {
+        let keymap = Keymap::read(keymap.to_owned()).unwrap();
         Self {
             state: xkbcommon::xkb::State::new(&keymap.map),
             keymap,
             down: BTreeMap::new(),
+            stale: BTreeMap::new(),
             pressed: Vec::new(),
         }
     }
 
+    /// What is down stays down, but does nothing in the new one.
+    fn set_keymap(&mut self, keymap: &str) {
+        let pressed = std::mem::take(&mut self.pressed);
+        let down = std::mem::take(&mut self.down);
+        *self = Self {
+            pressed,
+            stale: down.keys().map(|code| (*code, false)).collect(),
+            down,
+            ..Self::new(keymap)
+        };
+    }
+
     fn press(&mut self, code: u16, stamped_ns: u64) {
-        let names = ["Mod4", "Control", "Mod1", "Shift"];
-        let effective = xkbcommon::xkb::STATE_MODS_EFFECTIVE;
-        let mods = names.map(|name| self.state.mod_name_is_active(name, effective));
+        let mods = [
+            ("Mod4", Modifier::Super),
+            ("Control", Modifier::Ctrl),
+            ("Mod1", Modifier::Alt),
+            ("Shift", Modifier::Shift),
+        ];
+        let mods = mods.map(|(name, modifier)| {
+            let effective = xkbcommon::xkb::STATE_MODS_EFFECTIVE;
+            let mut again = self.stale.iter().filter(|(_, again)| **again);
+            self.state.mod_name_is_active(name, effective)
+                || again.any(|(code, _)| self.keymap.modifier(*code) == Some(modifier))
+        });
         self.pressed.push(Pressed {
             code,
             stamped_ns,
             mods,
+            name: match code {
+                ENTER => self.keymap.named(code).map(str::to_owned),
+                code => self.keymap.chord_key(code, 0),
+            },
+            types: self.keymap.types(code),
         });
+        if let Some(again) = self.stale.get_mut(&code) {
+            *again = true;
+        }
         if self.down.insert(code, ()).is_none() {
             let down = xkbcommon::xkb::KeyDirection::Down;
             self.state.update_key(keycode(code), down);
@@ -997,6 +1086,7 @@ impl Compositor {
     }
 
     fn release(&mut self, code: u16) {
+        self.stale.remove(&code);
         if self.down.remove(&code).is_some() {
             let up = xkbcommon::xkb::KeyDirection::Up;
             self.state.update_key(keycode(code), up);
@@ -1040,89 +1130,205 @@ impl Board {
     }
 }
 
-/// A look at every keyboard: only after it can anything be decided.
-fn look(bench: &mut Bench, boards: &mut [Board], now: u64) {
-    let mut batch = Batch::default();
-    for board in boards {
-        while board.queue.front().is_some_and(|(at, _)| *at <= now) {
-            batch.inputs.push(match board.queue.pop_front().unwrap().1 {
-                Ok(key) => Input::Key(key),
-                Err(device) => Input::Lost { device, at_ns: now },
-            });
+/// Everything that types, and what of it is still on its way to the recorder.
+struct World {
+    bench: Bench,
+    display: KeyDisplay,
+    niri: Compositor,
+    boards: [Board; 2],
+    /// A keyboard that only niri hears, with what it holds.
+    unread: Option<Vec<u16>>,
+    /// Whether the recorder knows of that one.
+    unseen: bool,
+    /// Keymaps niri has changed to, with when it tells.
+    keymaps: VecDeque<(u64, String)>,
+    now: u64,
+    shown: Vec<Live>,
+}
+
+impl World {
+    /// Lets the recorder look at every keyboard: only after that can anything
+    /// be decided.
+    fn look(&mut self) {
+        self.unseen = self.unread.is_some();
+        let mut batch = Batch {
+            unseen: self.unseen,
+            ..Batch::default()
+        };
+        for board in &mut self.boards {
+            while board.queue.front().is_some_and(|(at, _)| *at <= self.now) {
+                batch
+                    .inputs
+                    .extend(match board.queue.pop_front().unwrap().1 {
+                        Err(device) => Some(Input::Lost {
+                            device,
+                            at_ns: self.now,
+                        }),
+                        // As the decoder has it.
+                        Ok(key) if self.display == KeyDisplay::Off && key.code != RIGHT_CTRL => {
+                            (key.motion == Motion::Press).then_some(Input::AnotherKey {
+                                types: true,
+                                at_ns: key.at_ns,
+                            })
+                        }
+                        Ok(key) => Some(Input::Key(key)),
+                    });
+            }
+        }
+        self.bench.reader.take(&mut batch, self.now);
+    }
+
+    /// The reader wakes by itself when something can be decided, and then
+    /// nothing older may be left.
+    fn wake(&mut self) {
+        let next_ns = |bench: &mut Bench| bench.reader.keys.as_mut().and_then(Keys::next_ns);
+        if next_ns(&mut self.bench).is_some_and(|next| next <= self.now) {
+            self.look();
+            let next = next_ns(&mut self.bench);
+            assert!(next.is_none_or(|next| next + MARGIN_NS > self.now));
+        }
+        self.shown.extend(self.bench.feed.drain());
+    }
+
+    fn hear_of_keymaps(&mut self) {
+        while self.keymaps.front().is_some_and(|(at, _)| *at <= self.now) {
+            let (at, keymap) = self.keymaps.pop_front().unwrap();
+            self.bench.act(|core| core.keymap_changed(Ok(keymap), at));
         }
     }
-    bench.reader.take(&mut batch, now);
 }
+
+const LAYOUTS: [(&str, &str, &str); 8] = [
+    ("us", "", ""),
+    ("us", "intl", ""),
+    ("de", "", ""),
+    ("fr", "", ""),
+    ("br", "thinkpad", ""),
+    ("jp", "", ""),
+    ("us,ru", "", "grp:ctrl_shift_toggle"),
+    ("us,ru", "", "ctrl:swapcaps"),
+];
 
 /// Two keyboards type at random, at intervals from nothing to a tenth of a
 /// second, while recordings pause, events get lost, keyboards come and go with
-/// keys held, and everything arrives late and in any order. Whatever is shown
-/// is then checked against what niri made of the same keys.
-#[test]
-fn no_interleaving_shows_or_keeps_a_character_typed_without_a_modifier() {
-    let layouts = [
-        ("us", "", ""),
-        ("us", "intl", ""),
-        ("de", "", ""),
-        ("fr", "", ""),
-        ("br", "thinkpad", ""),
-        ("jp", "", ""),
-        ("us,ru", "", "grp:ctrl_shift_toggle"),
-        ("us,ru", "", "ctrl:swapcaps"),
-    ];
-    for (layout, variant, options) in layouts {
-        let mut chords = 0;
-        for seed in 1..=8 {
-            let map = || keymap(layout, variant, options);
-            chords += interleave(&mut Random(seed), &map);
-        }
-        assert!(chords > 40, "only {chords} chords on {layout} {variant}");
-    }
+/// keys held, one of them unreadable, niri changes its keymap, and everything
+/// arrives late and in any order. Whatever is shown is then checked against
+/// what niri made of the same keys.
+fn check(display: KeyDisplay, (layout, variant, options): (&str, &str, &str)) {
+    let own = announced(layout, variant, options);
+    let other = if options.is_empty() {
+        announced("us,ru", "", "ctrl:swapcaps")
+    } else {
+        announced("br", "thinkpad", "")
+    };
+    let keymaps = [own.clone(), other, own, a_programs_own()];
+    let shown: usize = (1..=8)
+        .map(|seed| interleave(&mut Random(seed), display, &keymaps))
+        .sum();
+    assert!(shown > 40, "only {shown} shown on {layout} {variant}");
 }
 
-fn interleave(random: &mut Random, keymap: &dyn Fn() -> Keymap) -> usize {
-    let mut bench = Bench::with(KeyDisplay::Shortcuts, || {
-        Some(Keys::Shortcuts(Shortcuts::new(keymap())))
+#[test]
+fn no_interleaving_shows_or_keeps_a_character_typed_without_a_modifier() {
+    std::thread::scope(|scope| {
+        for layout in LAYOUTS {
+            scope.spawn(move || check(KeyDisplay::Shortcuts, layout));
+        }
     });
-    bench.act(|core| core.resume(0));
-    let mut niri = Compositor::new(keymap());
-    let mut now = 100 * MS;
-    let mut boards = [1, 2].map(|device| Board {
-        device,
-        down: Vec::new(),
-        stamped_ns: 0,
-        queue: VecDeque::new(),
+}
+
+#[test]
+fn with_keys_off_only_a_draw_key_that_types_nothing_shows() {
+    std::thread::scope(|scope| {
+        for layout in LAYOUTS {
+            scope.spawn(move || check(KeyDisplay::Off, layout));
+        }
     });
+}
+
+/// How many chords or draw keys showed.
+fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -> usize {
+    let mut world = World {
+        bench: Bench::with(display, Ok(keymaps[0].clone())),
+        display,
+        niri: Compositor::new(&keymaps[0]),
+        boards: [1, 2].map(|device| Board {
+            device,
+            down: Vec::new(),
+            stamped_ns: 0,
+            queue: VecDeque::new(),
+        }),
+        unread: None,
+        unseen: false,
+        keymaps: VecDeque::new(),
+        now: 100 * MS,
+        shown: Vec::new(),
+    };
+    world.bench.act(|core| core.resume(0));
     let mut devices = 2;
     let mut spans = vec![(0, u64::MAX)];
-    let mut shown = Vec::new();
     let modifier = |random: &mut Random| MODIFIERS[random.below(9) as usize];
 
     for _ in 0..2_500 {
-        now += match random.below(6) {
+        world.now += match random.below(6) {
             0 => 0,
             1 => 1_000,
             2 => 1_000 * random.below(3_000),
             3 | 4 => MS * random.below(12),
             _ => MS * random.below(100),
         };
-        let board = &mut boards[random.below(2) as usize];
+        world.hear_of_keymaps();
+        let now = world.now;
+        let board = &mut world.boards[random.below(2) as usize];
+        let niri = &mut world.niri;
         let arrives = |random: &mut Random| now + 1_000 * random.below(25_000);
+        match random.below(400) {
+            0 | 1 => {
+                let keymap = &keymaps[random.below(4) as usize];
+                niri.set_keymap(keymap);
+                // The draw key does not wait long enough for a late word.
+                let late = match display {
+                    KeyDisplay::Off => 0,
+                    _ => arrives(random) - now,
+                };
+                let last = world.keymaps.back().map_or(0, |(at, _)| *at);
+                let at = last.max(now + late);
+                world.keymaps.push_back((at, keymap.clone()));
+            }
+            2 => match world.unread.take() {
+                None => world.unread = Some(Vec::new()),
+                Some(down) => down.into_iter().for_each(|code| niri.release(code)),
+            },
+            3..=30 => {
+                // Nobody types on it before the recorder has heard of it.
+                if let Some(down) = world.unread.as_mut().filter(|_| world.unseen) {
+                    let code = modifier(random);
+                    match down.iter().position(|down| *down == code) {
+                        Some(index) => niri.release(down.swap_remove(index)),
+                        None => {
+                            down.push(code);
+                            niri.press(code, now);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         match random.below(40) {
             0 => {
                 let paused = spans.last().is_some_and(|span| span.1 != u64::MAX);
                 if paused {
                     spans.push((now, u64::MAX));
-                    bench.act(|core| core.resume(now));
+                    world.bench.act(|core| core.resume(now));
                 } else {
                     spans.last_mut().unwrap().1 = now;
-                    bench.act(|core| core.pause(now));
+                    world.bench.act(|core| core.pause(now));
                 }
             }
             1 => {
                 board.lose(arrives(random));
                 for _ in 0..random.below(4) {
-                    board.toggle(modifier(random), now, &mut niri);
+                    board.toggle(modifier(random), now, niri);
                 }
             }
             2 => {
@@ -1134,10 +1340,10 @@ fn interleave(random: &mut Random, keymap: &dyn Fn() -> Keymap) -> usize {
                 board.device = devices;
                 // It comes back with something already held.
                 if random.one_in(2) {
-                    board.toggle(modifier(random), now, &mut niri);
+                    board.toggle(modifier(random), now, niri);
                 }
             }
-            3..=14 => look(&mut bench, &mut boards, now),
+            3..=14 => world.look(),
             choice => {
                 let code = match choice {
                     15..=27 => TYPED[random.below(4) as usize],
@@ -1149,7 +1355,7 @@ fn interleave(random: &mut Random, keymap: &dyn Fn() -> Keymap) -> usize {
                 let late = now - 1_000 * random.below(2_000);
                 let at_ns = late.max(board.stamped_ns) / 1_000 * 1_000;
                 board.stamped_ns = at_ns;
-                let motion = board.toggle(code, at_ns, &mut niri);
+                let motion = board.toggle(code, at_ns, niri);
                 let mut at = arrives(random);
                 if let Some((last, _)) = board.queue.back() {
                     at = at.max(*last);
@@ -1165,60 +1371,69 @@ fn interleave(random: &mut Random, keymap: &dyn Fn() -> Keymap) -> usize {
                 ));
             }
         }
-        // The reader wakes by itself when something can be decided, and then
-        // nothing older may be left.
-        let next_ns = |bench: &mut Bench| bench.reader.keys.as_mut().and_then(Keys::next_ns);
-        if next_ns(&mut bench).is_some_and(|next| next <= now) {
-            look(&mut bench, &mut boards, now);
-            assert!(next_ns(&mut bench).is_none_or(|next| next + MARGIN_NS > now));
-        }
-        shown.extend(bench.feed.drain());
+        world.wake();
     }
-    now += 200 * MS;
-    look(&mut bench, &mut boards, now);
-    shown.extend(bench.feed.drain());
-    let keys = bench.reader.keys.as_ref().unwrap();
-    assert!(!remembers_typing(keys), "something typed is still kept");
-
-    let mut chords = 0;
-    for live in shown {
-        let Live::Keys(item) = live else { continue };
-        let at = item.last_ns;
-        let (mods, key) = match item.text.rsplit_once('+') {
-            Some((mods, key)) => (mods, key),
-            None => ("", item.text.as_str()),
-        };
-        let recorded = spans
+    world.now += 200 * MS;
+    world.hear_of_keymaps();
+    world.look();
+    world.wake();
+    let keys = world.bench.reader.keys.as_ref();
+    assert!(
+        !keys.is_some_and(remembers_typing),
+        "something typed is still kept"
+    );
+    let recorded = |at: u64| {
+        let mut spans = spans.iter();
+        spans.any(|&(from, to)| at >= from + 2 * MS && at + 2 * MS <= to)
+    };
+    let pressed = |at: u64| {
+        world
+            .niri
+            .pressed
             .iter()
-            .any(|&(from, to)| at >= from + 2 * MS && at + 2 * MS <= to);
-        assert!(recorded, "shown from a pause or its edge");
-        let said = ["Super", "Ctrl", "Alt", "Shift"].map(|name| mods.split('+').any(|m| m == name));
-        if key != "Enter" {
-            assert!(said[..3].contains(&true), "typed text");
-            chords += 1;
+            .filter(move |p| p.stamped_ns == at)
+    };
+    let mut count = 0;
+    for live in world.shown {
+        match live {
+            Live::Keys(item) => {
+                assert!(display == KeyDisplay::Shortcuts, "a key with keys off");
+                let at = item.last_ns;
+                assert!(recorded(at), "shown from a pause or its edge");
+                let (mods, key) = item.text.rsplit_once('+').unwrap_or(("", &item.text));
+                let said = ["Super", "Ctrl", "Alt", "Shift"];
+                let said = said.map(|name| mods.split('+').any(|m| m == name));
+                if key != "Enter" {
+                    assert!(said[..3].contains(&true), "typed text");
+                    count += 1;
+                }
+                let explained = pressed(at).any(|pressed| {
+                    let mut mods = said.iter().zip(pressed.mods);
+                    pressed.name.as_deref() == Some(key) && mods.all(|(said, was)| !said || was)
+                });
+                let near = world.niri.pressed.iter();
+                let near = near.filter(|p| p.stamped_ns.abs_diff(at) < 400 * MS);
+                let near: Vec<_> = near.map(|p| (p.code, p.stamped_ns, p.mods)).collect();
+                assert!(
+                    explained,
+                    "{} at {at} was something else to niri: {near:?}",
+                    item.text
+                );
+            }
+            Live::DrawKey {
+                pressed: true,
+                at_ns,
+            } if display == KeyDisplay::Off => {
+                assert!(recorded(at_ns), "shown from a pause or its edge");
+                let silent = |p: &Pressed| p.code == RIGHT_CTRL && !p.types;
+                assert!(pressed(at_ns).any(silent), "a draw key that types");
+                count += 1;
+            }
+            Live::Button { .. } => panic!("there is no mouse"),
+            Live::Pointer(_) | Live::DrawKey { .. } | Live::DrawKeyCancelled { .. } => {}
         }
-        let explained = niri.pressed.iter().any(|pressed| {
-            let name = match pressed.code {
-                ENTER => Some("Enter".to_owned()),
-                code => niri.keymap.chord_key(code, 0),
-            };
-            pressed.stamped_ns == at
-                && name.as_deref() == Some(key)
-                && said
-                    .iter()
-                    .zip(pressed.mods)
-                    .all(|(said, was)| !said || was)
-        });
-        let near = niri.pressed.iter();
-        let near = near.filter(|p| p.stamped_ns.abs_diff(at) < 400 * MS);
-        let near: Vec<_> = near.map(|p| (p.code, p.stamped_ns, p.mods)).collect();
-        assert!(
-            explained,
-            "{} at {at} was something else to niri: {near:?}",
-            item.text
-        );
     }
-    chords
+    count
 }
 
 /// The other output's window runs left onto the recorded one in global
@@ -1263,8 +1478,7 @@ fn a_silent_compositor_delays_neither_start_nor_stop_for_long() {
     let places = Places {
         niri: Some(niri),
         wayland: Some(path),
-        config: Some(directory.path().join("none")),
-        fresh: Duration::ZERO,
+        config: directory.path().join("none"),
         devices: false,
     };
     let (done, is_done) = mpsc::channel();
@@ -1291,38 +1505,15 @@ fn hello() -> Vec<serde_json::Value> {
         json!({"WindowsChanged": {"windows": [focused, outside]}}),
         json!({"KeyboardLayoutsChanged":
             {"keyboard_layouts": {"names": ["English (US)"], "current_idx": 0}}}),
-        json!({"ConfigLoaded": {"failed": false}}),
     ]
 }
 
-fn start_with(
-    config: &str,
-    fresh: Duration,
-    events: Vec<serde_json::Value>,
-    keys: KeyDisplay,
-) -> (Collector, tempfile::TempDir) {
-    let options = Options {
-        target: target(),
-        keys,
-        ..Options::default()
-    };
-    start_options(options, config, fresh, events)
-}
-
-fn start_options(
-    options: Options,
-    config: &str,
-    fresh: Duration,
-    events: Vec<serde_json::Value>,
-) -> (Collector, tempfile::TempDir) {
+fn start(options: Options, events: Vec<serde_json::Value>) -> (Collector, tempfile::TempDir) {
     let (directory, socket) = fake_niri(events);
-    let path = directory.path().join("config.kdl");
-    std::fs::write(&path, config).unwrap();
     let places = Places {
         niri: Some(socket),
         wayland: None,
-        config: Some(path),
-        fresh,
+        config: directory.path().join("none"),
         devices: false,
     };
     (Collector::start_in(options, places), directory)
@@ -1335,16 +1526,22 @@ pub(crate) fn simulated(options: Options) -> (Collector, tempfile::TempDir) {
         target: target(),
         ..options
     };
-    start_options(options, US, Duration::ZERO, hello())
+    start(options, hello())
 }
 
-const US: &str = r#"input { keyboard { xkb { layout "us"; }; }; }"#;
+fn shortcuts() -> Options {
+    Options {
+        target: target(),
+        keys: KeyDisplay::Shortcuts,
+        ..Options::default()
+    }
+}
 
 #[test]
 fn a_recording_without_input_devices_or_wayland_still_collects_windows() {
-    let (collector, _directory) = start_with(US, Duration::ZERO, hello(), KeyDisplay::Shortcuts);
+    let (collector, _directory) = start(shortcuts(), hello());
     let warnings = collector.warnings();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
     let clock = CaptureClock::new(monotonic_ns());
     std::thread::sleep(Duration::from_millis(5));
     let collected = collector.stop(&clock);
@@ -1375,12 +1572,10 @@ fn starting_paused_keeps_even_the_windows_out_until_resume() {
     let clock = CaptureClock::new(monotonic_ns());
     let start = || {
         let options = Options {
-            target: target(),
-            keys: KeyDisplay::Shortcuts,
             paused: true,
-            ..Options::default()
+            ..shortcuts()
         };
-        start_options(options, US, Duration::ZERO, hello())
+        start(options, hello())
     };
     let (collector, _directory) = start();
     std::thread::sleep(Duration::from_millis(5));
@@ -1396,48 +1591,6 @@ fn starting_paused_keeps_even_the_windows_out_until_resume() {
     assert!(collector.stop(&clock) == Collected::default());
 }
 
-/// Each of these leaves it open whether niri uses the layout in the file.
-#[test]
-fn whatever_leaves_the_layout_in_doubt_ends_the_trust() {
-    let reloaded = json!({"ConfigLoaded": {"failed": false}});
-    let refused = json!({"ConfigLoaded": {"failed": true}});
-    let with = |last: serde_json::Value| hello().into_iter().chain([last]).collect::<Vec<_>>();
-    let failed = hello()
-        .into_iter()
-        .take(2)
-        .chain([refused])
-        .collect::<Vec<_>>();
-    let cases = [
-        ("an unreadable config", "input {", Duration::ZERO, hello()),
-        ("a config niri refused", US, Duration::ZERO, failed),
-        ("a config from just now", US, trust::FRESH, hello()),
-        ("a reload", US, Duration::ZERO, with(reloaded)),
-        (
-            "the end of niri",
-            US,
-            Duration::ZERO,
-            with(json!("hang up")),
-        ),
-    ];
-    for (case, config, fresh, events) in cases {
-        let (collector, _directory) = start_with(config, fresh, events, KeyDisplay::Shortcuts);
-        let hidden = || {
-            let warnings = collector.warnings();
-            warnings
-                .iter()
-                .filter(|w| w.contains("shortcuts stay hidden"))
-                .count()
-        };
-        assert!(soon(|| hidden() == 1), "{case}: {:?}", collector.warnings());
-        assert!(
-            !matches!(lock(&collector.core).trust, Trust::Holds),
-            "{case}"
-        );
-    }
-    let (collector, _directory) = start_with(US, Duration::ZERO, hello(), KeyDisplay::Shortcuts);
-    assert!(matches!(lock(&collector.core).trust, Trust::Holds));
-}
-
 /// The reader sleeps until something happens, and a switched touchpad or
 /// layout is something.
 #[test]
@@ -1447,8 +1600,7 @@ fn a_changed_device_setting_wakes_the_reader() {
         json!({"KeyboardLayoutSwitched": {"idx": 0}}),
     ] {
         let events = hello().into_iter().chain([json!("wait"), change]);
-        let (collector, _directory) =
-            start_with(US, Duration::ZERO, events.collect(), KeyDisplay::Shortcuts);
+        let (collector, _directory) = start(shortcuts(), events.collect());
         let wake = Arc::clone(&lock(&collector.core).wake);
         let woken = || {
             let mut polled = libc::pollfd {
@@ -1463,27 +1615,6 @@ fn a_changed_device_setting_wakes_the_reader() {
         assert!(!woken());
         assert!(soon(woken));
     }
-}
-
-/// Says whether shortcuts and the draw key would work in this session. It asks
-/// niri and locale1, opens no device and prints no title.
-#[test]
-#[ignore = "asks the niri session it is started in"]
-fn is_this_session_trusted() {
-    let options = Options {
-        keys: KeyDisplay::Shortcuts,
-        ..Options::default()
-    };
-    let places = Places {
-        wayland: None,
-        devices: false,
-        ..Places::session()
-    };
-    let collector = Collector::start_in(options, places);
-    let core = lock(&collector.core);
-    println!("trusted {}", matches!(core.trust, Trust::Holds));
-    println!("draw key works {}", core.draw_key.is_some());
-    println!("warnings {:?}", core.warnings);
 }
 
 /// Runs against the session it is started in. For a throwaway compositor
@@ -1556,6 +1687,10 @@ fn live_session() {
     let expected = std::env::var("CAPTURE_INPUT_EXPECT").unwrap_or_default();
     let expected: Vec<&str> = expected.split_terminator('|').collect();
     println!("keys {} as expected {}", keys.len(), keys == expected);
+    if keys != expected {
+        let same = keys.iter().zip(&expected).take_while(|(a, b)| a == *b);
+        println!("the first {} are", same.count());
+    }
     let mut times = collected.events.iter().filter_map(|event| match event {
         Event::Keys { t, .. } => Some(t),
         _ => None,

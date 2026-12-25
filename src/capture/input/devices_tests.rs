@@ -18,7 +18,7 @@ fn raw(kind: u16, code: u16, value: i32) -> RawInput {
 fn scope(keys: KeyDisplay) -> Scope {
     Scope {
         keys,
-        draw_key: Some(DrawKey::default()),
+        draw_key: DrawKey::default(),
         ..Scope::default()
     }
 }
@@ -177,6 +177,7 @@ fn lost_events_are_reported_and_the_broken_packet_skipped() {
 fn physical() -> Identity {
     Identity {
         seat: "seat0".into(),
+        has_keys: true,
         keyboard: true,
         ..Identity::default()
     }
@@ -262,6 +263,45 @@ fn a_second_keyd_ends_the_trust_in_both_until_one_leaves() {
     assert!(devices.wait(-1, -1, timeout, &mut batch).is_some());
     assert_eq!(standings(&devices), [Counts, Counts]);
     assert!(told(&mut batch).contains(&"lost".to_owned()));
+}
+
+/// niri may hear a keyboard that fails to open here, unless it is gone.
+#[test]
+fn a_keyboard_that_cannot_be_read_is_noticed_beside_one_that_can() {
+    let buttons = Identity {
+        has_keys: false,
+        keyboard: false,
+        ..physical()
+    };
+    let elsewhere = Identity {
+        seat: "seat1".into(),
+        ..physical()
+    };
+    let cases = [
+        // Opens, but is no input device: its clock cannot be set either.
+        ("/dev/null", physical(), true),
+        ("/dev/null", buttons, false),
+        ("/dev/null", elsewhere, false),
+        ("/dev/input/gone", physical(), false),
+    ];
+    for (node, identity, noticed) in cases {
+        let mut devices = Devices::new("seat0".into(), scope(KeyDisplay::Shortcuts), false);
+        let mut batch = Batch::default();
+        devices.add_node(Path::new(node), identity, &mut batch);
+        // Alone it does no harm: no press comes from anywhere.
+        assert!(!devices.unseen());
+        let (device, _writer) = piped(keyd());
+        devices.open.push(device);
+        devices.judge(&mut batch);
+        devices.wait(-1, -1, Some(Duration::ZERO), &mut batch);
+        assert_eq!(batch.unseen, noticed, "{node}");
+    }
+    let mut devices = Devices::new("seat0".into(), scope(KeyDisplay::Shortcuts), false);
+    let (device, _writer) = piped(physical());
+    devices.open.push(device);
+    devices.judge(&mut Batch::default());
+    devices.all_told = false;
+    assert!(devices.unseen());
 }
 
 #[test]
