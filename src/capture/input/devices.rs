@@ -361,6 +361,9 @@ struct Device {
     node: PathBuf,
     identity: Identity,
     file: File,
+    /// Only asked which keys are down, in `Shortcuts`. Asking `file` would
+    /// throw away the events that wait in it.
+    state: Option<File>,
     decoder: Decoder,
     kinds: Kinds,
 }
@@ -395,6 +398,8 @@ impl Device {
                 });
             }
         }
+        let shortcuts = decoder.scope.keys == KeyDisplay::Shortcuts;
+        let state = shortcuts.then(|| open_deaf(&node)).transpose()?;
         let fine_wheel = (moves(fd, REL_HWHEEL_HI_RES), moves(fd, REL_WHEEL_HI_RES));
         Ok(Some(Self {
             node,
@@ -404,6 +409,7 @@ impl Device {
                 ..decoder
             },
             file,
+            state,
             kinds,
         }))
     }
@@ -446,6 +452,19 @@ pub(super) fn open_node(path: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
+}
+
+/// Opens a node that is never told of any event.
+fn open_deaf(path: &Path) -> io::Result<File> {
+    let file = open_node(path)?;
+    // No type at all: this is `struct input_mask` with an empty list for
+    // `EV_SYN`, which stands for the types.
+    let mask = [0_u64; 2];
+    // SAFETY: EVIOCSMASK reads the 16 bytes of `mask`, and no codes.
+    if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSMASK, mask.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 /// Whether the device is not there any more, for niri as well.
@@ -522,6 +541,15 @@ impl Devices {
             devices.add(&device, batch);
         }
         devices
+    }
+
+    /// Whether a key is physically down, also while another program has the
+    /// keyboard to itself. `None` if that cannot be told.
+    pub(super) fn is_down(&self, device: u32, code: u16) -> Option<bool> {
+        let device = self.open.iter().find(|open| open.decoder.id == device)?;
+        let mut keys = Bits::default();
+        let state = device.state.as_ref()?.as_raw_fd();
+        read_bits(state, EVIOCGKEY_NR, &mut keys.0).then(|| keys.has(code))
     }
 
     /// Follows niri's `toggle-touchpad`.
@@ -765,6 +793,9 @@ fn missing(keyboard: bool, doubtful: bool, pointer: bool, denied: bool) -> Optio
 
 /// `_IOW('E', 0xa0, int)`.
 const EVIOCSCLOCKID: libc::c_ulong = 0x4004_45a0;
+/// `_IOW('E', 0x93, struct input_mask)`.
+const EVIOCSMASK: libc::c_ulong = 0x4010_4593;
+const EVIOCGKEY_NR: u16 = 0x18;
 const EVIOCGLED_NR: u16 = 0x19;
 
 fn event_bits(kind: u16) -> u16 {

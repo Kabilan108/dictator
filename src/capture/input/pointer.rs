@@ -28,10 +28,13 @@ struct Press {
     wandered: f64,
 }
 
+/// With the time of everything it was made of, so that it goes when a pause
+/// turns out to have begun in the middle of it.
 #[derive(Clone)]
 enum Gesture {
     Click {
         at: PointerPosition,
+        released_ns: u64,
         button: Button,
     },
     Drag {
@@ -39,12 +42,50 @@ enum Gesture {
         to: PointerPosition,
         button: Button,
     },
-    Scroll {
-        at: PointerPosition,
-        last_ns: u64,
-        dx: f64,
-        dy: f64,
-    },
+    /// One turn of the wheel. `collect` puts them together.
+    Scroll(Turn),
+}
+
+#[derive(Clone, Copy)]
+struct Turn {
+    at: PointerPosition,
+    dx: f64,
+    dy: f64,
+}
+
+/// Turns so far, and when the last one was.
+struct Scroll {
+    first: Turn,
+    last_ns: u64,
+}
+
+impl Scroll {
+    fn goes_on_with(&self, turn: Turn, kept: Kept<'_>) -> bool {
+        turn.at.at_ns.saturating_sub(self.last_ns) < SCROLL_GAP_NS
+            && turn.dx * self.first.dx >= 0.0
+            && turn.dy * self.first.dy >= 0.0
+            && in_one_go(self.last_ns, turn.at.at_ns, kept).is_some()
+    }
+
+    fn event(&self, kept: Kept<'_>) -> Option<Event> {
+        let Turn { at, dx, dy } = self.first;
+        Some(Event::Scroll {
+            t: kept(at.at_ns)? / MS,
+            x: at.fraction.0,
+            y: at.fraction.1,
+            dx: dx as f32,
+            dy: dy as f32,
+        })
+    }
+}
+
+/// Gives the capture time of what counts, in nanoseconds.
+type Kept<'a> = &'a dyn Fn(u64) -> Option<u64>;
+
+/// The capture times of two moments with no pause between them.
+fn in_one_go(from_ns: u64, to_ns: u64, kept: Kept<'_>) -> Option<(u64, u64)> {
+    let (from, to) = (kept(from_ns)?, kept(to_ns)?);
+    (to.checked_sub(from) == to_ns.checked_sub(from_ns)).then_some((from, to))
 }
 
 #[derive(Clone, Default)]
@@ -115,7 +156,11 @@ impl PointerLog {
         if from.on_target() {
             let wandered = press.wandered.max(distance(from, to));
             self.gestures.push(if wandered < CLICK_SLOP {
-                Gesture::Click { at: from, button }
+                Gesture::Click {
+                    at: from,
+                    released_ns: at_ns,
+                    button,
+                }
             } else {
                 Gesture::Drag { from, to, button }
             });
@@ -129,27 +174,7 @@ impl PointerLog {
         let Some(at) = at.filter(PointerPosition::on_target) else {
             return;
         };
-        if let Some(Gesture::Scroll {
-            last_ns,
-            dx: total_x,
-            dy: total_y,
-            ..
-        }) = self.gestures.last_mut()
-            && at_ns.saturating_sub(*last_ns) < SCROLL_GAP_NS
-            && dx * *total_x >= 0.0
-            && dy * *total_y >= 0.0
-        {
-            *last_ns = at_ns;
-            *total_x += dx;
-            *total_y += dy;
-            return;
-        }
-        self.gestures.push(Gesture::Scroll {
-            at,
-            last_ns: at_ns,
-            dx,
-            dy,
-        });
+        self.gestures.push(Gesture::Scroll(Turn { at, dx, dy }));
     }
 
     /// Forgets presses under way, as when a pause or a stroke begins.
@@ -209,21 +234,40 @@ impl PointerLog {
         moved && position.on_target()
     }
 
-    /// `kept` gives the capture time of what counts, in nanoseconds.
-    pub(super) fn collect(
-        &self,
-        kept: &dyn Fn(u64) -> Option<u64>,
-    ) -> (Vec<Event>, Vec<CursorSample>) {
+    fn events(&self, kept: Kept<'_>) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut scroll: Option<Scroll> = None;
+        for gesture in self.gestures.iter() {
+            if let Gesture::Scroll(turn) = *gesture {
+                if let Some(scroll) = &mut scroll
+                    && scroll.goes_on_with(turn, kept)
+                {
+                    scroll.last_ns = turn.at.at_ns;
+                    scroll.first.dx += turn.dx;
+                    scroll.first.dy += turn.dy;
+                    continue;
+                }
+                let next = Scroll {
+                    first: turn,
+                    last_ns: turn.at.at_ns,
+                };
+                events.extend(scroll.replace(next).and_then(|scroll| scroll.event(kept)));
+            } else {
+                events.extend(scroll.take().and_then(|scroll| scroll.event(kept)));
+                events.extend(gesture.event(kept));
+            }
+        }
+        events.extend(scroll.and_then(|scroll| scroll.event(kept)));
+        events
+    }
+
+    pub(super) fn collect(&self, kept: Kept<'_>) -> (Vec<Event>, Vec<CursorSample>) {
         let resting = self.waiting.zip(self.samples.last()).map(|(rest, last)| {
             let at_ns = rest.at_ns.max(last.at_ns + SAMPLE_NS);
             PointerPosition { at_ns, ..rest }
         });
         let resting = resting.filter(|rest| self.is_worth_a_sample(rest));
-        let events = self
-            .gestures
-            .iter()
-            .filter_map(|gesture| gesture.event(kept))
-            .collect();
+        let events = self.events(kept);
         let mut samples: Vec<CursorSample> = Vec::new();
         let mut last_ns = None;
         for sample in self.samples.iter().chain(&resting) {
@@ -246,32 +290,32 @@ impl PointerLog {
 }
 
 impl Gesture {
-    fn event(&self, kept: &dyn Fn(u64) -> Option<u64>) -> Option<Event> {
-        let ms = |at_ns| Some(kept(at_ns)? / MS);
-        Some(match *self {
-            Self::Click { at, button } => Event::Click {
-                t: ms(at.at_ns)?,
+    fn event(&self, kept: Kept<'_>) -> Option<Event> {
+        match *self {
+            Self::Click {
+                at,
+                released_ns,
+                button,
+            } => Some(Event::Click {
+                t: in_one_go(at.at_ns, released_ns, kept)?.0 / MS,
                 x: at.fraction.0,
                 y: at.fraction.1,
                 button,
-            },
-            Self::Drag { from, to, button } => Event::Drag {
-                t: ms(from.at_ns)?,
-                t1: ms(to.at_ns)?,
-                x0: from.fraction.0,
-                y0: from.fraction.1,
-                x1: to.fraction.0.clamp(0.0, 1.0),
-                y1: to.fraction.1.clamp(0.0, 1.0),
-                button,
-            },
-            Self::Scroll { at, dx, dy, .. } => Event::Scroll {
-                t: ms(at.at_ns)?,
-                x: at.fraction.0,
-                y: at.fraction.1,
-                dx: dx as f32,
-                dy: dy as f32,
-            },
-        })
+            }),
+            Self::Drag { from, to, button } => {
+                let (t, t1) = in_one_go(from.at_ns, to.at_ns, kept)?;
+                Some(Event::Drag {
+                    t: t / MS,
+                    t1: t1 / MS,
+                    x0: from.fraction.0,
+                    y0: from.fraction.1,
+                    x1: to.fraction.0.clamp(0.0, 1.0),
+                    y1: to.fraction.1.clamp(0.0, 1.0),
+                    button,
+                })
+            }
+            Self::Scroll(_) => None,
+        }
     }
 }
 
@@ -402,6 +446,44 @@ mod tests {
         }
         let times: Vec<_> = finish(log, &clock).0.iter().map(Event::time).collect();
         assert_eq!(times, [50, 200]);
+    }
+
+    fn before(end_ms: u64) -> impl Fn(u64) -> Option<u64> {
+        move |at_ns| (at_ns < end_ms * MS).then_some(at_ns)
+    }
+
+    #[test]
+    fn a_scroll_keeps_only_the_turns_from_before_a_pause() {
+        let mut log = PointerLog::default();
+        step(&mut log, at(1, 500.0, 500.0));
+        for ms in [100, 200, 300, 400] {
+            log.scrolled(0.0, 1.0, ms * MS);
+        }
+        let turns = |events: Vec<Event>| -> Vec<(u64, f32)> {
+            let turns = events.iter().map(|event| match event {
+                Event::Scroll { t, dy, .. } => (*t, *dy),
+                _ => unreachable!(),
+            });
+            turns.collect()
+        };
+        assert_eq!(turns(log.collect(&before(250)).0), [(100, 2.0)]);
+        // One pause in the middle makes two of it.
+        let mut clock = CaptureClock::new(0);
+        clock.pause(210 * MS);
+        clock.resume(290 * MS);
+        assert_eq!(turns(finish(log, &clock).0), [(100, 2.0), (220, 2.0)]);
+    }
+
+    /// The position came at 120 ms and the button up at 130 ms.
+    #[test]
+    fn a_click_goes_when_a_pause_began_before_all_of_it_was_there() {
+        let mut log = PointerLog::default();
+        log.pressed(Button::Left, 100 * MS);
+        step(&mut log, at(120, 200.0, 300.0));
+        log.released(Button::Left, 130 * MS);
+        for (end_ms, clicks) in [(110, 0), (125, 0), (140, 1)] {
+            assert_eq!(log.collect(&before(end_ms)).0.len(), clicks, "{end_ms}");
+        }
     }
 
     #[test]

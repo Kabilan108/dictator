@@ -19,8 +19,8 @@ use super::jobs::{self, Failure};
 use super::journal::{Content, Entry, Journals, Reached};
 use super::lane::{Calls, Lane, Watchdog};
 use super::machine::{
-    After, Effect, Info, JobContext, JobId, JobOutput, Machine, Now, Recovered, Run, UNFINISHED,
-    sentences,
+    After, Effect, Info, JobContext, JobId, JobOutput, Machine, NO_SOUND, Now, Recovered, Run,
+    UNFINISHED, sentences, tracks_in,
 };
 use super::naming;
 use super::ports::{
@@ -1857,6 +1857,7 @@ fn recover(
         duration_ms: 0,
         narrated: false,
         unfinished: false,
+        silent: false,
         warnings: Vec::new(),
     });
 
@@ -1922,8 +1923,13 @@ fn recover(
             Err(error) => warnings.push(format!("The bundle could not be built: {error}")),
         }
     }
-    let meeting =
+    let tracks = tracks_in(&movie, &spec.tracks);
+    let to_hand_off =
         entry.journal.after == After::Meeting && entry.journal.reached == Reached::Finished;
+    let meeting = to_hand_off && !tracks.is_empty();
+    if to_hand_off && !meeting {
+        warnings.push(NO_SOUND.to_string());
+    }
     if entry.journal.reached == Reached::HandingOff {
         warnings.push(
             "It may already have been handed to the meeting command, so that was not repeated"
@@ -1940,7 +1946,7 @@ fn recover(
             desktop_audio: spec.desktop_audio,
             keys: spec.keys,
             created_at_ms: spec.created_at_ms,
-            tracks: spec.tracks.clone(),
+            tracks,
         },
         result: CaptureResult {
             recording: spec.movie.clone(),

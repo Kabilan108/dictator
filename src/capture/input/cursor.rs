@@ -11,10 +11,13 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat};
+use wayland_client::protocol::{
+    wl_callback, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat,
+};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
@@ -38,6 +41,9 @@ pub(super) enum News {
     /// The keymap niri reads keys with from now on, or why it is not known.
     Keymap(Result<String, String>),
     Repeat(RepeatRate),
+    /// The answer to an `Asker`'s question. Every keymap that was sent before
+    /// it has been told of.
+    Answered(u64),
 }
 
 pub(super) type OnNews = Box<dyn FnMut(News) + Send>;
@@ -48,6 +54,24 @@ pub(super) struct Opened {
     pub(super) seat: Option<String>,
     /// Why the pointer cannot be followed.
     pub(super) problem: Option<String>,
+    pub(super) asker: Option<Asker>,
+}
+
+/// Lets another thread make sure that no keymap is still on its way.
+pub(super) struct Asker {
+    connection: Connection,
+    handle: QueueHandle<Session>,
+    asked: AtomicU64,
+}
+
+impl Asker {
+    /// Never waits. The question's number comes back as `News::Answered`.
+    pub(super) fn ask(&self) -> Option<u64> {
+        let number = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        self.connection.display().sync(&self.handle, number);
+        self.connection.flush().ok()?;
+        Some(number)
+    }
 }
 
 struct Session {
@@ -102,7 +126,16 @@ pub(super) fn run(
         Err(error) => (None, Some(error)),
     };
     let seat = session.seat.take();
-    let _ = ready.send(Opened { seat, problem });
+    let asker = queue.as_ref().map(|queue| Asker {
+        connection: connection.clone(),
+        handle: queue.handle(),
+        asked: AtomicU64::new(0),
+    });
+    let _ = ready.send(Opened {
+        seat,
+        problem,
+        asker,
+    });
     if let Some(mut queue) = queue {
         while turn(&mut queue, &mut session, stop) {}
     }
@@ -246,6 +279,21 @@ impl Dispatch<wl_seat::WlSeat, ()> for Session {
         }
         if capabilities.contains(wl_seat::Capability::Keyboard) && session.keyboard.is_none() {
             session.keyboard = Some(seat.get_keyboard(handle, ()));
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, u64> for Session {
+    fn event(
+        session: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        number: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            (session.on_news)(News::Answered(*number));
         }
     }
 }

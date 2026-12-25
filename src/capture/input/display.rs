@@ -210,27 +210,34 @@ impl KeyLog {
         item
     }
 
-    /// Ends the open item with what is in it up to `last_ns`, as at a pause.
-    pub(super) fn cut(&mut self, last_ns: u64) -> Option<KeyItem> {
-        let entry = self.open()?;
-        let left = match &mut entry.content {
-            Content::Chord(_, times) => {
-                times.retain(|at| *at <= last_ns);
-                times.last().copied()
+    /// Ends the open item, and takes back what came after `last_ns` from any,
+    /// as at a pause. Returns what is left of the items that changes; the text
+    /// is empty where that is nothing.
+    pub(super) fn cut(&mut self, last_ns: u64) -> Vec<KeyItem> {
+        let mut changed = Vec::new();
+        while let Some(entry) = self.entries.last_mut()
+            && (!entry.closed || entry.last_ns > last_ns)
+        {
+            let left = match &mut entry.content {
+                Content::Chord(_, times) => {
+                    times.retain(|at| *at <= last_ns);
+                    times.last().copied()
+                }
+                Content::Text(steps) => {
+                    steps.retain(|(at, _)| *at <= last_ns);
+                    steps.last().map(|(at, _)| *at)
+                }
+            };
+            entry.last_ns = left.unwrap_or(last_ns);
+            entry.closed = true;
+            let mut item = entry.item();
+            if left.is_none() {
+                item.text.clear();
+                self.entries.pop();
             }
-            Content::Text(steps) => {
-                steps.retain(|(at, _)| *at <= last_ns);
-                steps.last().map(|(at, _)| *at)
-            }
-        };
-        entry.last_ns = left.unwrap_or(last_ns);
-        entry.closed = true;
-        let mut item = entry.item();
-        if left.is_none() {
-            item.text.clear();
-            self.entries.pop();
+            changed.push(item);
         }
-        Some(item)
+        changed
     }
 
     /// Ends the open item.

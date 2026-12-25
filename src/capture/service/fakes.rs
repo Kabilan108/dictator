@@ -38,6 +38,8 @@ pub struct Script {
     pub recover: Act,
     /// The movie plays but cannot be finished.
     pub no_room: bool,
+    /// The movie is too short for a sound track.
+    pub silent: bool,
     /// A failed repair is worth another try.
     pub recovers_later: bool,
     pub discard: Act,
@@ -90,7 +92,6 @@ pub struct Clocks {
     /// From when until when input was read.
     pub reads: Vec<(u64, u64)>,
     reading_since: Option<u64>,
-    handled_ns: u64,
 }
 
 #[derive(Clone, Default)]
@@ -292,10 +293,12 @@ impl Recorder for Fakes {
             .and_then(|()| append(&spec.movie, " repaired"))
             .map_err(|message| Unrecovered { message, useless })?;
         self.call("recover");
+        let script = self.script();
         Ok(Movie {
             duration_ms: 3000,
             narrated: spec.narration.is_some(),
-            unfinished: self.script().no_room,
+            unfinished: script.no_room,
+            silent: script.silent,
             warnings: Vec::new(),
         })
     }
@@ -355,10 +358,12 @@ impl Recording for FakeRecording {
         let how = self.fakes.script().stop;
         act(how, "encoder", None)?;
         append(&self.spec.movie, " finished")?;
+        let script = self.fakes.script();
         Ok(Movie {
             duration_ms: 3000,
             narrated: self.spec.narration.is_some(),
-            unfinished: self.fakes.script().no_room,
+            unfinished: script.no_room,
+            silent: script.silent,
             warnings: Vec::new(),
         })
     }
@@ -399,10 +404,8 @@ impl Collecting for Fakes {
         self.dawdle();
         self.call("input pause");
         let mut script = self.script();
-        script.cutoff.close(at_ns);
-        script.clocks.handled_ns = at_ns;
         // What came after the first close is taken back.
-        let until = script.cutoff.cut_ns();
+        let until = script.cutoff.pause(at_ns);
         if let Some(since) = script.clocks.reading_since.take()
             && since < until
         {
@@ -414,7 +417,7 @@ impl Collecting for Fakes {
         self.dawdle();
         self.call("input resume");
         let mut script = self.script();
-        let opened = script.cutoff.open(script.clocks.handled_ns);
+        let opened = script.cutoff.open();
         if opened {
             script.clocks.reading_since = Some(monotonic_ns());
         }

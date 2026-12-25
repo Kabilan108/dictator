@@ -5,6 +5,10 @@
 //! let go of until a moment after. A press that fails this leaves nothing
 //! behind. Showing too little is a small loss; showing a password is not.
 //!
+//! What was heard can be stale, so a chord is confirmed right before it shows:
+//! the compositor has no newer keymap on the way, and the modifiers really are
+//! down on the keyboards they went down on.
+//!
 //! niri takes all keyboards for one: the first release of a key ends it, on
 //! whichever keyboard, and so it does here.
 //!
@@ -22,12 +26,14 @@ use std::ffi::OsString;
 use xkbcommon::xkb::{self, Keycode};
 
 use super::keymap::{Keymap, is_on_keypad, keycode};
+use super::live::MARGIN_NS;
 
 const MS: u64 = 1_000_000;
 /// How long a press waits before it is shown, so that everything other
-/// keyboards did around then has arrived. It also has to cover a change of
-/// niri's keymap, which niri uses a moment before it tells of it.
+/// keyboards did around then has arrived.
 const HOLD_NS: u64 = 30 * MS;
+/// How long the compositor may take to confirm a chord.
+const ANSWER_NS: u64 = 250 * MS;
 /// Two keyboards' events closer together than this have no certain order.
 const CLEAR_NS: u64 = 5 * MS;
 
@@ -115,6 +121,44 @@ impl DrawKey {
     }
 }
 
+/// What can still be asked right before a chord shows.
+pub(super) trait Witness {
+    fn now_ns(&self) -> u64;
+
+    /// Asks the compositor for an answer, which comes after every keymap it
+    /// has sent by then. Returns the question's number.
+    fn ask(&self) -> Option<u64>;
+
+    /// Whether a key is physically down on a keyboard, if that can be told.
+    fn is_down(&self, device: u32, code: u16) -> Option<bool>;
+}
+
+/// A modifier that a chord rests on.
+struct Claim {
+    device: u32,
+    code: u16,
+    /// Its release was heard after the press it goes with, so it was down then.
+    released: bool,
+    /// When it turned out not to be down. Its release may be on the way.
+    up_ns: Option<u64>,
+}
+
+impl Claim {
+    fn unexplained_ns(&self) -> Option<u64> {
+        self.up_ns.filter(|_| !self.released)
+    }
+}
+
+enum Step {
+    /// Other keyboards' events may still come in.
+    Holding,
+    Asked {
+        number: Option<u64>,
+        at_ns: u64,
+    },
+    Settled,
+}
+
 /// Something to show once its time to be taken back has passed.
 struct Pending {
     at_ns: u64,
@@ -123,6 +167,78 @@ struct Pending {
     /// What is left when the modifiers turn out uncertain: a named key's
     /// name, or nothing.
     bare: Option<&'static str>,
+    claims: Vec<Claim>,
+    step: Step,
+}
+
+impl Pending {
+    fn typed(shown: Shown, times: u32, at_ns: u64) -> Self {
+        Self {
+            at_ns,
+            shown,
+            times,
+            bare: None,
+            claims: Vec::new(),
+            step: Step::Holding,
+        }
+    }
+
+    /// Takes the modifiers back. False if nothing is left without them.
+    fn is_worth_something_bare(&mut self) -> bool {
+        if let Some(name) = self.bare {
+            self.shown = Shown::Chord(name.into());
+        }
+        self.claims.clear();
+        if matches!(self.step, Step::Asked { .. }) {
+            self.step = Step::Settled;
+        }
+        self.bare.is_some()
+    }
+
+    /// Looks at the modifiers and asks about the keymap. That a modifier is
+    /// down now says it was down at the press: nobody lets go and presses it
+    /// again unheard in that time.
+    fn question(&mut self, number: Option<u64>, witness: &dyn Witness) {
+        for claim in self.claims.iter_mut().filter(|claim| !claim.released) {
+            claim.up_ns = match witness.is_down(claim.device, claim.code) {
+                Some(true) => None,
+                Some(false) => Some(witness.now_ns()),
+                None => Some(0),
+            };
+        }
+        self.step = Step::Asked {
+            number,
+            at_ns: witness.now_ns(),
+        };
+    }
+
+    /// Whether it is confirmed, once that is certain.
+    fn verdict(&self, looked_ns: u64, answered: u64) -> Option<bool> {
+        let Step::Asked { number, at_ns } = self.step else {
+            return None;
+        };
+        let unexplained = self.claims.iter().filter_map(Claim::unexplained_ns);
+        match (unexplained.min(), number) {
+            (Some(up_ns), _) if up_ns + MARGIN_NS <= looked_ns => Some(false),
+            (_, None) => Some(false),
+            (None, Some(number)) if number <= answered => Some(true),
+            _ if at_ns + ANSWER_NS <= looked_ns => Some(false),
+            _ => None,
+        }
+    }
+
+    /// When something can be said about it next.
+    fn next_ns(&self) -> Option<u64> {
+        match self.step {
+            Step::Holding => Some(self.at_ns + HOLD_NS),
+            Step::Asked { at_ns, .. } => {
+                let unexplained = self.claims.iter().filter_map(Claim::unexplained_ns);
+                let up_ns = unexplained.min().map(|up_ns| up_ns + MARGIN_NS);
+                Some(up_ns.unwrap_or(at_ns + ANSWER_NS))
+            }
+            Step::Settled => None,
+        }
+    }
 }
 
 /// Something to show now.
@@ -219,27 +335,68 @@ impl Keys {
     /// When the next press can be decided.
     pub(super) fn next_ns(&mut self) -> Option<u64> {
         let pending = self.pending().iter();
-        pending.map(|pending| pending.at_ns + HOLD_NS).min()
+        pending.filter_map(Pending::next_ns).min()
     }
 
     /// What can be shown now that every event up to `looked_ns` has been
-    /// handed in.
-    pub(super) fn decide(&mut self, looked_ns: u64) -> Vec<Decided> {
-        let mut decided: Vec<Decided> = self
-            .pending()
-            .extract_if(.., |pending| pending.at_ns + HOLD_NS <= looked_ns)
-            .map(|pending| Decided {
-                shown: pending.shown,
-                times: pending.times,
-                at_ns: pending.at_ns,
-            })
-            .collect();
-        decided.sort_by_key(|decided| decided.at_ns);
+    /// handed in, and the compositor has answered questions up to `answered`.
+    /// Nothing overtakes an earlier press.
+    pub(super) fn decide(
+        &mut self,
+        looked_ns: u64,
+        answered: u64,
+        witness: &dyn Witness,
+    ) -> Vec<Decided> {
+        let mut up = Vec::new();
+        let mut number = None;
+        let pending = self.pending();
+        pending.sort_by_key(|pending| pending.at_ns);
+        pending.retain_mut(|pending| {
+            if matches!(pending.step, Step::Holding) && pending.at_ns + HOLD_NS <= looked_ns {
+                if pending.claims.is_empty() {
+                    pending.step = Step::Settled;
+                } else {
+                    // One question does for all that are due.
+                    let number = *number.get_or_insert_with(|| witness.ask());
+                    pending.question(number, witness);
+                }
+            }
+            match pending.verdict(looked_ns, answered) {
+                None => true,
+                Some(true) => {
+                    pending.step = Step::Settled;
+                    true
+                }
+                Some(false) => {
+                    let claims = pending.claims.iter();
+                    let claims = claims.filter(|claim| claim.unexplained_ns().is_some());
+                    up.extend(claims.map(|claim| (claim.code, pending.at_ns)));
+                    pending.is_worth_something_bare()
+                }
+            }
+        });
+        let settled = pending
+            .iter()
+            .take_while(|pending| matches!(pending.step, Step::Settled))
+            .count();
+        let decided = pending.drain(..settled).map(|pending| Decided {
+            shown: pending.shown,
+            times: pending.times,
+            at_ns: pending.at_ns,
+        });
+        let decided = decided.collect();
+        if let Self::Shortcuts(keys) = self {
+            keys.held.retain(|held| {
+                let is_up = |(code, at_ns): &(u16, u64)| held.code == *code && held.at_ns < *at_ns;
+                !up.iter().any(is_up)
+            });
+        }
         decided
     }
 }
 
 struct Held {
+    device: u32,
     code: u16,
     at_ns: u64,
 }
@@ -270,10 +427,10 @@ impl Shortcuts {
 
     fn input(&mut self, input: KeyInput) {
         let KeyInput {
+            device,
             code,
             motion,
             at_ns,
-            ..
         } = input;
         let modifies = self.keymap.modifier(code).is_some();
         match motion {
@@ -283,13 +440,24 @@ impl Shortcuts {
                 let ended = self.disturbed_ns.is_some_and(|at| at_ns <= at + CLEAR_NS);
                 if !ended {
                     let later = self.held.partition_point(|held| held.at_ns <= at_ns);
-                    self.held.insert(later, Held { code, at_ns });
+                    let held = Held {
+                        device,
+                        code,
+                        at_ns,
+                    };
+                    self.held.insert(later, held);
                 }
                 self.spoil(|pending| at_ns <= pending.at_ns + CLEAR_NS);
             }
             Motion::Release if modifies => {
                 self.held.retain(|held| held.code != code);
-                self.disturb(at_ns);
+                self.disturbed_ns = self.disturbed_ns.max(Some(at_ns));
+                self.spoil(|pending| at_ns <= pending.at_ns + HOLD_NS);
+                // Any press left came clearly before it.
+                let claims = self.pending.iter_mut().flat_map(|p| &mut p.claims);
+                for claim in claims.filter(|c| (c.device, c.code) == (device, code)) {
+                    claim.released = true;
+                }
             }
             Motion::Press => self.pending.extend(self.consider(code, at_ns)),
             Motion::Release | Motion::Repeat => {}
@@ -304,15 +472,8 @@ impl Shortcuts {
     /// Takes the modifiers back from presses that are not shown yet, and with
     /// them every press that would have been typing without.
     fn spoil(&mut self, which: impl Fn(&Pending) -> bool) {
-        self.pending.retain_mut(|pending| {
-            if !which(pending) {
-                return true;
-            }
-            if let Some(name) = pending.bare {
-                pending.shown = Shown::Chord(name.into());
-            }
-            pending.bare.is_some()
-        });
+        self.pending
+            .retain_mut(|pending| !which(pending) || pending.is_worth_something_bare());
     }
 
     fn consider(&self, code: u16, at_ns: u64) -> Option<Pending> {
@@ -337,11 +498,17 @@ impl Shortcuts {
                 mods.join(&self.keymap.chord_key(code, self.layout)?)
             }
         };
+        let held = self.held.iter().filter(|_| mods.is_some());
+        let claims = held.map(|held| Claim {
+            device: held.device,
+            code: held.code,
+            released: false,
+            up_ns: None,
+        });
         Some(Pending {
-            at_ns,
-            shown: Shown::Chord(label),
-            times: 1,
             bare: named,
+            claims: claims.collect(),
+            ..Pending::typed(Shown::Chord(label), 1, at_ns)
         })
     }
 }
@@ -460,12 +627,8 @@ impl Typing {
                 None => (None, 0),
             },
         };
-        self.pending.extend(shown.map(|shown| Pending {
-            at_ns,
-            shown,
-            times,
-            bare: None,
-        }));
+        let shown = shown.map(|shown| Pending::typed(shown, times, at_ns));
+        self.pending.extend(shown);
     }
 
     /// The kernel repeats sooner and at another rate than niri does.
