@@ -7,10 +7,12 @@ use ffmpeg_sys_next as ff;
 use tokio_util::sync::CancellationToken;
 
 use super::audio::{Chunk, Heard, Source};
+use super::disk::SmallDisk;
 use super::engine::{Engine, Inbox, Input, MOST_QUEUED, Parts, SharedClock, inbox};
 use super::ffi::Frame;
 use super::movie::{AudioFormat, Movie, SAMPLE_RATE};
 use super::narration::Narration;
+use super::recover::{recover_on_a_full_disk, scan};
 use super::screen::{Control, Crop, Picture};
 use super::video::{Encoder, VideoFormat};
 use super::*;
@@ -387,6 +389,7 @@ fn a_cancelled_export_ends_at_once_and_leaves_nothing_behind() {
 
 /// An engine fed by hand instead of by a screen and `parec`.
 struct Driven {
+    control: Arc<Control>,
     inputs: Inbox,
     clock: SharedClock,
     engine: JoinHandle<anyhow::Result<Option<Recording>>>,
@@ -394,12 +397,24 @@ struct Driven {
 }
 
 impl Driven {
-    /// `queued` is waiting before the engine runs, as after a stall.
     fn new(directory: &Path, sources: &[Source], hold: bool, queued: Vec<Input>) -> Self {
+        Self::on_disk(directory, u64::MAX, sources, hold, queued)
+    }
+
+    /// `queued` is waiting before the engine runs, as after a stall, and the
+    /// movie's disk only takes `room` bytes.
+    fn on_disk(
+        directory: &Path,
+        room: u64,
+        sources: &[Source],
+        hold: bool,
+        queued: Vec<Input>,
+    ) -> Self {
         let movie_path = directory.join("driven.mp4");
         let layout = audio_layout(sources);
         let formats: Vec<_> = layout.iter().map(AudioTrack::format).collect();
         let file = File::create(&movie_path).unwrap();
+        let file = SmallDisk { file, room };
         let movie = Movie::create(file, format(), &[Encoder::X264], None, &formats).unwrap();
         let narration = sources.contains(&Source::Microphone).then(|| {
             let path = directory.join("driven.wav");
@@ -411,6 +426,7 @@ impl Driven {
         for input in queued {
             inputs.send(input);
         }
+        let control = Control::new().unwrap();
         let engine = Engine::new(Parts {
             movie,
             movie_path,
@@ -419,7 +435,7 @@ impl Driven {
             layout,
             sources: sources.to_vec(),
             clock: Arc::clone(&clock),
-            control: Control::new().unwrap(),
+            control: Arc::clone(&control),
             listeners: Vec::new(),
             screen: std::thread::spawn(|| {}),
             events: sender,
@@ -427,10 +443,21 @@ impl Driven {
             hold,
         });
         Self {
+            control,
             inputs,
             clock,
             engine: std::thread::spawn(move || engine.run()),
             events,
+        }
+    }
+
+    /// The handle a caller has.
+    fn into_recorder(self) -> Recorder {
+        Recorder {
+            clock: self.clock,
+            control: self.control,
+            inputs: self.inputs,
+            engine: Some(self.engine),
         }
     }
 
@@ -608,4 +635,149 @@ fn sound_nobody_takes_is_bounded_and_does_not_block_commands() {
     // Taking it out makes room again.
     inbox.send(sound(0));
     assert!(matches!(outbox.recv(), Some(Input::Heard(..))));
+}
+
+/// Nothing in the file is cut off.
+fn assert_whole(path: &Path) {
+    let length = path.metadata().unwrap().len();
+    let boxes = scan(path).unwrap();
+    assert!(!boxes.unfinished || boxes.complete == length, "a torn end");
+}
+
+/// Pictures and sound of `tenths` tenths of a second.
+fn recorded(start: u64, tenths: u64) -> Vec<Input> {
+    (0..tenths)
+        .flat_map(|tenth| {
+            let at = start + tenth * 100 * MS;
+            let shown = Input::Picture(Picture {
+                frame: noise(tenth as u32),
+                at_ns: at,
+            });
+            std::iter::once(shown).chain((1..=10).map(move |n| sound(at + n * 10 * MS)))
+        })
+        .collect()
+}
+
+#[test]
+fn a_disk_that_fills_up_leaves_a_whole_movie_and_the_reason() {
+    let start = monotonic_ns() - 6_000 * MS;
+    let record = |directory: &Path, room| {
+        let queued = recorded(start, 55);
+        let sources = [Source::Microphone];
+        let driven = Driven::on_disk(directory, room, &sources, false, queued);
+        driven.stop(start + 5_500 * MS).unwrap().unwrap()
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let size = record(directory.path(), u64::MAX).size_bytes;
+    // The last does not even have room for the end of the movie.
+    for room in [size / 5, size / 2, size * 9 / 10, size - 100] {
+        let directory = tempfile::tempdir().unwrap();
+        let done = record(directory.path(), room);
+        let reason = done.ended_early.unwrap();
+        assert!(reason.contains("No space left"), "{reason}");
+        assert_whole(&done.movie);
+        let info = probe(&done.movie).unwrap();
+        assert_eq!(info.duration_ms, done.duration_ms);
+        let expected = 5_500 * room / size;
+        assert!(
+            info.duration_ms + 800 >= expected && info.duration_ms <= 5_500,
+            "{room} of {size}: {info:?}"
+        );
+        frames_every(&done.movie, 100, 64).unwrap();
+    }
+}
+
+#[test]
+fn a_torn_movie_plays_even_without_room_to_finish_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("killed.mp4");
+    killed_movie(&path);
+    let whole = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &whole[..whole.len() - 300]).unwrap();
+    let cut = recover_on_a_full_disk(&path).unwrap();
+    assert!(cut.unfinished && cut.duration_ms > 9_000, "{cut:?}");
+    assert_whole(&path);
+    // Later there is room.
+    let finished = recover(&path).unwrap();
+    assert!(!finished.unfinished);
+    assert_eq!(finished.duration_ms, cut.duration_ms);
+}
+
+#[test]
+fn a_kill_costs_little_of_a_recording() {
+    for (lasted_ms, paused) in [(700, false), (1_500, false), (2_500, false), (1_500, true)] {
+        // In memory: a busy disk is not what this measures.
+        let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+        let begin = monotonic_ns();
+        let queued = vec![picture(RED, begin)];
+        let driven = Driven::new(directory.path(), &[Source::Microphone], false, queued);
+        // A still screen, so all but the first picture are the engine's own.
+        while monotonic_ns() < begin + lasted_ms * MS {
+            std::thread::sleep(Duration::from_millis(10));
+            driven.inputs.send(sound(monotonic_ns()));
+        }
+        if paused {
+            change_clock(&driven, |clock| clock.pause(monotonic_ns()));
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(10));
+                driven.inputs.send(sound(monotonic_ns()));
+            }
+        }
+        // What the file holds at this moment is what a kill would leave.
+        let path = directory.path().join("left.mp4");
+        std::fs::copy(directory.path().join("driven.mp4"), &path).unwrap();
+        let info = recover(&path).unwrap_or_else(|err| panic!("{lasted_ms} ms: {err:#}"));
+        let most = if paused { 60 } else { 700 };
+        for (track, kept) in [
+            ("picture", info.duration_ms),
+            ("sound", info.audio[0].duration_ms),
+        ] {
+            let lost = lasted_ms.saturating_sub(kept);
+            assert!(
+                lost <= most,
+                "{lasted_ms} ms, paused {paused}: lost {lost} ms of {track}"
+            );
+        }
+        driven.inputs.send(Input::Cancel);
+        driven.engine.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn what_the_caller_never_allowed_is_not_kept() {
+    for stop in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let start = monotonic_ns();
+        let mut queued = vec![picture(RED, start)];
+        queued.extend((1..=20).map(|n| sound(start + n * 10 * MS)));
+        let driven = Driven::new(directory.path(), &[Source::Microphone], true, queued);
+        driven.events.recv().unwrap();
+        let recorder = driven.into_recorder();
+        if stop {
+            let err = recorder.stop().unwrap_err();
+            assert!(err.to_string().contains("nothing was recorded"), "{err}");
+        } else {
+            drop(recorder);
+        }
+        let left: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "stopped: {stop}, left {left:?}");
+    }
+}
+
+#[test]
+fn a_source_that_never_starts_does_not_keep_the_rest_off_the_disk() {
+    let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let start = monotonic_ns();
+    let sources = [Source::Desktop, Source::Microphone];
+    let driven = Driven::new(directory.path(), &sources, false, vec![picture(RED, start)]);
+    std::thread::sleep(Duration::from_millis(1_500));
+    let path = directory.path().join("left.mp4");
+    std::fs::copy(directory.path().join("driven.mp4"), &path).unwrap();
+    let info = recover(&path).unwrap();
+    assert!(info.duration_ms >= 800, "{info:?}");
+    driven.inputs.send(Input::Cancel);
+    driven.engine.join().unwrap().unwrap();
 }

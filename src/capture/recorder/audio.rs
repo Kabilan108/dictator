@@ -25,8 +25,9 @@ use crate::audio::devices::resolve_microphone;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 
 const RETRY_EVERY: Duration = Duration::from_secs(2);
-/// How long a chunk waits for the ones after it.
-const SETTLE_NS: u64 = 700_000_000;
+/// How long a chunk waits for the ones after it. A burst after a stall comes
+/// within moments, however long the stall was.
+pub(super) const SETTLE_NS: u64 = 300_000_000;
 /// The most that waits to be placed, in samples per channel. More only comes
 /// while a recording is held back; the rest is dropped.
 const MOST_WAITING: u64 = 60 * SAMPLE_RATE as u64;
@@ -282,6 +283,8 @@ pub(super) struct Aligned {
     /// Samples per channel received from the newest stream.
     received: u64,
     waiting: VecDeque<Waiting>,
+    /// Samples per channel in `waiting`, whatever stream they are from.
+    waiting_samples: u64,
     /// The stream the last placed chunk came from, and when it began. The first
     /// chunk of a stream is placed exactly rather than nudged.
     placed: Option<(u32, i64)>,
@@ -305,6 +308,7 @@ impl Aligned {
             channels,
             received: 0,
             waiting: VecDeque::new(),
+            waiting_samples: 0,
             placed: None,
             ready: VecDeque::new(),
             taken: 0,
@@ -327,12 +331,10 @@ impl Aligned {
             self.received = 0;
         }
         let count = (chunk.samples.len() / self.channels) as u64;
-        if self.waiting.front().is_some_and(|oldest| {
-            oldest.chunk.stream == chunk.stream
-                && self.received + count - oldest.first > MOST_WAITING
-        }) {
+        if self.waiting_samples + count > MOST_WAITING {
             return;
         }
+        self.waiting_samples += count;
         let first = self.received;
         self.received += count;
         self.waiting.push_back(Waiting {
@@ -349,8 +351,14 @@ impl Aligned {
             .front()
             .is_some_and(|oldest| oldest.chunk.arrived_ns < at_ns)
         {
-            self.waiting.pop_front();
+            self.next_waiting();
         }
+    }
+
+    fn next_waiting(&mut self) -> Option<Waiting> {
+        let next = self.waiting.pop_front()?;
+        self.waiting_samples -= (next.chunk.samples.len() / self.channels) as u64;
+        Some(next)
     }
 
     /// Places the chunks that have waited long enough at `now_ns`.
@@ -374,7 +382,7 @@ impl Aligned {
     }
 
     fn place_next(&mut self, clock: &CaptureClock, known: Option<(u32, i64)>) {
-        let Some(next) = self.waiting.pop_front() else {
+        let Some(next) = self.next_waiting() else {
             return;
         };
         let stream = next.chunk.stream;
@@ -629,6 +637,30 @@ mod tests {
         let samples = aligned.take_to(5 * RATE as u64);
         let latest = samples.iter().fold(0f32, |most, sample| most.max(*sample));
         assert!(latest < 5.01, "sound from {latest} s is in the first 5 s");
+    }
+
+    #[test]
+    fn what_waits_is_bounded_however_often_the_source_returns() {
+        let mut aligned = Aligned::new(1);
+        for stream in 1..=3 {
+            for second in 1..=60 {
+                aligned.push(Chunk {
+                    samples: vec![0.5; RATE],
+                    arrived_ns: START + second * SECOND,
+                    stream,
+                });
+            }
+        }
+        let waiting: usize = aligned.waiting.iter().map(|w| w.chunk.samples.len()).sum();
+        assert_eq!(waiting, 60 * RATE);
+        // Room comes back as sound leaves.
+        aligned.settle_all(&CaptureClock::new(START));
+        aligned.push(Chunk {
+            samples: vec![0.5; RATE],
+            arrived_ns: START + 61 * SECOND,
+            stream: 3,
+        });
+        assert_eq!(aligned.waiting.len(), 1);
     }
 
     #[test]
