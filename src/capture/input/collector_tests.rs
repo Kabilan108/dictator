@@ -549,6 +549,8 @@ const MODIFIERS: [(u16, &str); 4] = [
 struct Board {
     device: u32,
     down: BTreeMap<u16, u64>,
+    /// The time on its last event.
+    stamped_ns: u64,
     /// With when each arrives; `Err` is the loss of a device's events.
     queue: VecDeque<(u64, Result<KeyInput, u32>)>,
 }
@@ -610,12 +612,14 @@ fn interleave(random: &mut Random) -> usize {
     let mut boards = [1, 2].map(|device| Board {
         device,
         down: BTreeMap::new(),
+        stamped_ns: 0,
         queue: VecDeque::new(),
     });
     let mut devices = 2;
     // Code, down and up.
     let mut held: Vec<(u16, u64, u64)> = Vec::new();
-    let mut pressed: Vec<(u16, u64)> = Vec::new();
+    // Code, the time on the event, and when it really was.
+    let mut pressed: Vec<(u16, u64, u64)> = Vec::new();
     let mut spans = vec![(0, u64::MAX)];
     let mut shown = Vec::new();
 
@@ -667,11 +671,14 @@ fn interleave(random: &mut Random) -> usize {
                     28 => ENTER,
                     _ => MODIFIERS[random.below(4) as usize].0,
                 };
-                // evdev rounds down to a microsecond.
-                let at_ns = now / 1_000 * 1_000;
+                // A keyboard's clock runs up to 2 ms behind, but never back,
+                // and evdev rounds down to a microsecond.
+                let late = now - 1_000 * random.below(2_000);
+                let at_ns = late.max(board.stamped_ns) / 1_000 * 1_000;
+                board.stamped_ns = at_ns;
                 let motion = board.toggle(code, now, &mut held);
                 if motion == Motion::Press {
-                    pressed.push((code, at_ns));
+                    pressed.push((code, at_ns, now));
                 }
                 let mut at = arrives(random);
                 if let Some((last, _)) = board.queue.back() {
@@ -718,28 +725,25 @@ fn interleave(random: &mut Random) -> usize {
             .iter()
             .any(|&(from, to)| at >= from + 2 * MS && at + 2 * MS <= to);
         assert!(recorded, "shown from a pause or its edge");
-        for part in &parts {
-            let (code, _) = MODIFIERS.iter().find(|(_, name)| name == part).unwrap();
-            let throughout = held
-                .iter()
-                .any(|&(held, from, to)| held == *code && from <= at && to > at);
-            let near: Vec<_> = held
-                .iter()
-                .filter(|&&(held, from, to)| {
-                    held == *code && from < at + 100 * MS && to.saturating_add(100 * MS) > at
-                })
-                .collect();
-            assert!(throughout, "{} at {at}: held {near:?}", item.text);
-        }
-        if key != "Enter" {
-            let (code, _) = TYPED
-                .iter()
-                .find(|(_, name)| key == name.to_string())
-                .expect("only keys that were pressed");
-            assert!(pressed.contains(&(*code, at)), "not pressed then");
-            assert!(parts.iter().any(|part| *part != "Shift"), "typed text");
-            chords += 1;
-        }
+        let code = match key {
+            "Enter" => ENTER,
+            _ => {
+                assert!(parts.iter().any(|part| *part != "Shift"), "typed text");
+                chords += 1;
+                let mut names = TYPED.iter();
+                let typed = names.find(|(_, name)| key == name.to_string());
+                typed.expect("only keys that were pressed").0
+            }
+        };
+        let throughout = |part: &str, really: u64| {
+            let (code, _) = MODIFIERS.iter().find(|(_, name)| *name == part).unwrap();
+            held.iter()
+                .any(|&(held, from, to)| held == *code && from <= really && to > really)
+        };
+        let explained = pressed.iter().any(|&(pressed, stamped, really)| {
+            (pressed, stamped) == (code, at) && parts.iter().all(|part| throughout(part, really))
+        });
+        assert!(explained, "{} at {at} was not held together", item.text);
     }
     chords
 }
@@ -891,6 +895,7 @@ fn live_session() {
         },
         keys: match std::env::var("CAPTURE_INPUT_KEYS").as_deref() {
             Ok("all") => KeyDisplay::All,
+            Ok("off") => KeyDisplay::Off,
             _ => KeyDisplay::Shortcuts,
         },
         draw_key: DrawKey::default(),
@@ -909,8 +914,10 @@ fn live_session() {
             }
         }
     }
+    let warnings = collector.warnings();
     let collected = collector.stop(&CaptureClock::new(started));
     println!("moves {moves} key items {items}");
+    println!("warnings by the end {warnings:?}");
     println!("cursor samples {}", collected.cursor.len());
     for snapshot in &collected.windows {
         let ids: Vec<_> = snapshot.windows.iter().map(|w| (w.id, w.focused)).collect();
