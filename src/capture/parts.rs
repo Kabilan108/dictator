@@ -56,6 +56,7 @@ struct ScreenRecording {
     movie: PathBuf,
     narration: Option<PathBuf>,
     warnings: Arc<Mutex<Vec<String>>>,
+    watcher: std::thread::JoinHandle<()>,
 }
 
 /// Waits for the first picture. `Err` when there will be none.
@@ -116,7 +117,7 @@ impl Recorder for ScreenRecorder {
             }
         };
         let warnings = Arc::new(Mutex::new(early));
-        std::thread::Builder::new()
+        let watcher = std::thread::Builder::new()
             .name("capture-events".into())
             .spawn({
                 let warnings = Arc::clone(&warnings);
@@ -129,6 +130,7 @@ impl Recorder for ScreenRecorder {
             movie: spec.movie.clone(),
             narration: spec.narration.clone(),
             warnings,
+            watcher,
         }))
     }
 
@@ -209,6 +211,12 @@ impl Recording for ScreenRecording {
         if let Err(error) = self.recorder.pause(at_ns) {
             tracing::warn!("the recorder did not stop on time: {error:#}");
         }
+        let stopped = self.recorder.stop();
+        // It ends with the recorder. Until then the last warnings may be on
+        // their way.
+        if self.watcher.join().is_err() {
+            tracing::warn!("the recorder's warnings could not be read");
+        }
         let warnings = |ended_early: Option<&String>| {
             let mut all = self
                 .warnings
@@ -218,7 +226,7 @@ impl Recording for ScreenRecording {
             all.extend(ended_early.map(|why| ended_early_because(why)));
             all
         };
-        let done = match self.recorder.stop() {
+        let done = match stopped {
             Ok(done) => done,
             Err(error) => {
                 // What was written before it failed is often still a movie.

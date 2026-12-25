@@ -61,7 +61,16 @@ pub fn serve(options: Options) -> Result<()> {
         exporter: Arc::new(MovieExporter),
         desktop: Arc::new(SessionDesktop),
     };
-    let service = Service::start(parts, options, move || port.quit())?;
+    let service = Service::start(parts, options, move |ended| {
+        if let Err(stuck) = ended {
+            eprintln!("{stuck}");
+            // The UI may be what hangs, so nothing is left to it. An
+            // unsuccessful end makes systemd start the service again.
+            // SAFETY: ends the process at once; nothing after it runs.
+            unsafe { libc::_exit(1) }
+        }
+        port.quit();
+    })?;
     service.stop_on_signals()?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -175,7 +184,7 @@ impl Bridge {
 
     fn request(&mut self, request: UiRequest) {
         match request {
-            UiRequest::Pick { id, request, reply } => self.pick(id, &request, reply),
+            UiRequest::Pick { request, reply } => self.pick(&request, reply),
             UiRequest::StopPicking { id } => {
                 // It may have been answered, and another one opened since.
                 if self.picking.take_if(|picking| picking.id == id).is_some() {
@@ -221,7 +230,7 @@ impl Bridge {
         }
     }
 
-    fn pick(&mut self, id: u64, request: &PickRequest, reply: PickReply) {
+    fn pick(&mut self, request: &PickRequest, reply: PickReply) {
         let desktop = match Desktop::read() {
             Ok(desktop) => desktop,
             Err(error) => {
@@ -252,7 +261,7 @@ impl Bridge {
             focused_output,
         });
         self.picking = Some(Picking {
-            id,
+            id: request.id,
             choice,
             reply,
             outputs: desktop
@@ -295,6 +304,9 @@ impl Bridge {
             return;
         };
         for live in shown.feed.drain() {
+            if matches!(live, Live::Keys(_)) && !shown.service.input_is_open() {
+                continue;
+            }
             if let Some(input) = overlay_input(live) {
                 self.overlay.send(input);
             }

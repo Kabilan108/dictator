@@ -298,7 +298,7 @@ async fn ask(door: &Door, request: &Request) -> Result<(), String> {
     let answer = Box::new(move |result| {
         let _ = answer.send(result);
     });
-    door.command(request.command.clone(), answer);
+    door.command(None, request.command.clone(), answer);
     answered
         .await
         .unwrap_or_else(|_| Err("The capture service is shutting down".to_string()))

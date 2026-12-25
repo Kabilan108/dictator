@@ -6,7 +6,7 @@
 //! poll handles [`UiInbox::next`] until it is `None`. `docs/capture-service.md`
 //! says what each request needs.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::Cell;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -40,8 +40,6 @@ pub enum UiRequest {
     /// Open the picker and answer with the choice, `Ok(None)` when the user
     /// backs out.
     Pick {
-        /// Names this pick for `StopPicking`.
-        id: u64,
         request: PickRequest,
         reply: Reply<Result<Option<Picked>, String>>,
     },
@@ -85,15 +83,19 @@ pub fn ui_channel() -> (UiPort, UiInbox) {
         UiPort {
             requests,
             wake: Arc::clone(&wake),
-            picks: Arc::default(),
         },
-        UiInbox { inbox, wake },
+        UiInbox {
+            inbox,
+            wake,
+            newest_pick: Cell::new(0),
+        },
     )
 }
 
 /// The main thread's end.
 pub struct UiInbox {
     inbox: Receiver<UiRequest>,
+    newest_pick: Cell<u64>,
     wake: Arc<Mutex<Option<Wake>>>,
 }
 
@@ -105,8 +107,22 @@ impl UiInbox {
         *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
     }
 
+    /// Picks are asked for from threads of their own, so an abandoned one can
+    /// arrive after the one that replaced it. It is left out, and so is its
+    /// end.
     pub fn next(&self) -> Option<UiRequest> {
-        self.inbox.try_recv().ok()
+        loop {
+            let request = self.inbox.try_recv().ok()?;
+            let id = match &request {
+                UiRequest::Pick { request, .. } => request.id,
+                UiRequest::StopPicking { id } => *id,
+                _ => return Some(request),
+            };
+            if id >= self.newest_pick.get() {
+                self.newest_pick.set(id);
+                return Some(request);
+            }
+        }
     }
 }
 
@@ -115,7 +131,6 @@ impl UiInbox {
 pub struct UiPort {
     requests: Sender<UiRequest>,
     wake: Arc<Mutex<Option<Wake>>>,
-    picks: Arc<AtomicU64>,
 }
 
 impl UiPort {
@@ -146,9 +161,7 @@ impl Picker for UiPort {
         cancel: &CancellationToken,
     ) -> Result<Option<Picked>, String> {
         let (reply, answer) = channel();
-        let id = self.picks.fetch_add(1, Ordering::Relaxed);
         self.ask(UiRequest::Pick {
-            id,
             request: request.clone(),
             reply: Reply(reply),
         });
@@ -157,7 +170,7 @@ impl Picker for UiPort {
                 Ok(answer) => return answer,
                 Err(RecvTimeoutError::Timeout) if !cancel.is_cancelled() => {}
                 Err(RecvTimeoutError::Timeout) => {
-                    self.ask(UiRequest::StopPicking { id });
+                    self.ask(UiRequest::StopPicking { id: request.id });
                     return Ok(None);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -218,12 +231,13 @@ impl Overlay for UiPort {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
-    fn request() -> PickRequest {
+    fn request(id: u64) -> PickRequest {
         PickRequest {
+            id,
             kind: Default::default(),
             output: None,
         }
@@ -242,7 +256,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let picking = std::thread::spawn({
             let (port, cancel) = (port.clone(), cancel.clone());
-            move || port.pick(&request(), &cancel)
+            move || port.pick(&request(1), &cancel)
         });
         let next = || loop {
             if let Some(request) = inbox.next() {
@@ -250,29 +264,46 @@ mod tests {
             }
             std::thread::yield_now();
         };
-        let UiRequest::Pick {
-            id: first, reply, ..
-        } = next()
-        else {
+        let UiRequest::Pick { reply, .. } = next() else {
             panic!("expected a pick");
         };
         cancel.cancel();
-        assert!(matches!(next(), UiRequest::StopPicking { id } if id == first));
+        assert!(matches!(next(), UiRequest::StopPicking { id: 1 }));
         assert_eq!(picking.join().unwrap(), Ok(None));
         reply.send(Ok(None));
         assert!(woken.load(Ordering::Relaxed) >= 3);
 
         let picking = std::thread::spawn({
             let port = port.clone();
-            move || port.pick(&request(), &CancellationToken::new())
+            move || port.pick(&request(2), &CancellationToken::new())
         });
-        let second = next();
-        assert!(matches!(second, UiRequest::Pick { id, .. } if id != first));
-        drop(second);
+        drop(next());
         assert!(picking.join().unwrap().is_err());
 
         drop(inbox);
-        assert!(port.pick(&request(), &CancellationToken::new()).is_err());
+        assert!(port.pick(&request(2), &CancellationToken::new()).is_err());
         assert!(port.finish().is_none());
+    }
+
+    #[test]
+    fn a_pick_that_was_replaced_is_never_shown() {
+        let (port, inbox) = ui_channel();
+        let pick = |id| {
+            let (reply, answer) = channel();
+            port.ask(UiRequest::Pick {
+                request: request(id),
+                reply: Reply(reply),
+            });
+            answer
+        };
+        let newer = pick(2);
+        let older = pick(1);
+        port.ask(UiRequest::StopPicking { id: 1 });
+        port.quit();
+        let shown = inbox.next();
+        assert!(matches!(&shown, Some(UiRequest::Pick { request, .. }) if request.id == 2));
+        assert!(matches!(inbox.next(), Some(UiRequest::Quit)));
+        assert!(older.try_recv().is_err());
+        drop((shown, newer));
     }
 }

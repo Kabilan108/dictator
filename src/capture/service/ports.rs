@@ -34,6 +34,8 @@ pub struct Parts {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickRequest {
+    /// Counts up with every start, so that a late request is known for one.
+    pub id: u64,
     pub kind: TargetKind,
     /// The output to pick on, or the focused one.
     pub output: Option<String>,

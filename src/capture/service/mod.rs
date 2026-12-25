@@ -7,7 +7,7 @@
 //! - [`guard`]: pausing when the session locks or sleeps
 //! - [`input`]: the real input collector as one of the parts
 //! - `gate`: when a request arrived, and closing the input at that moment
-//! - `stage`: the thread that waits for the screen and the input devices
+//! - `lane`: an ordered queue for each part, and the watchdog over them
 //! - [`ui`]: the channel to the overlay and picker on the main thread
 //! - `socket`, [`client`], [`cli`]: how everyone else talks to it
 //! - [`journal`]: what survives a crash
@@ -28,10 +28,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 pub use self::engine::Limits;
-use self::engine::{Engine, Msg};
-use self::gate::Door;
+use self::engine::{Engine, Msg, Wiring};
+use self::gate::{Door, Ears, Input};
 use self::guard::Guard;
 use self::journal::Journals;
+use self::lane::{Calls, Lane};
 use self::machine::Run;
 use self::ports::Parts;
 use self::socket::{Bound, Hub};
@@ -52,8 +53,8 @@ pub mod journal;
 pub mod machine;
 pub mod naming;
 pub mod ports;
+mod lane;
 mod socket;
-mod stage;
 pub mod ui;
 
 #[cfg(test)]
@@ -99,15 +100,16 @@ impl ServiceHandle {
         Self { door, run }
     }
 
-    /// A command as from the socket. A refusal is only logged; the state
-    /// says what can be asked for.
+    /// A command for the recording this was made for. It is refused once that
+    /// one is over, and a refusal is only logged; the state says what can be
+    /// asked for.
     pub fn send(&self, command: Command) {
         let answer = Box::new(|result: Result<(), String>| {
             if let Err(refusal) = result {
                 warn!("a capture command was refused: {refusal}");
             }
         });
-        self.door.command(command, answer);
+        self.door.command(Some(self.run), command, answer);
     }
 
     /// The overlay started or stopped drawing. `active` is whether it has the
@@ -116,6 +118,12 @@ impl ServiceHandle {
     /// Neither comes back through `Overlay::draw`.
     pub fn set_drawing(&self, active: bool, pen: bool) {
         self.door.send(Msg::Drawing(self.run, active, pen));
+    }
+
+    /// Whether keys may be shown now. False from the moment the session locks
+    /// or a stop arrives, which can be before the collector has heard of it.
+    pub fn input_is_open(&self) -> bool {
+        self.door.input_is_open()
     }
 
     /// Every stroke of the recording so far, sent whenever one is finished,
@@ -147,11 +155,13 @@ pub struct Service {
 
 impl Service {
     /// Starts serving. Fails when another service already does. `on_exit`
-    /// runs when the service has finished its work, whoever ended it.
+    /// runs when the service has finished its work, whoever ended it. With an
+    /// error something is stuck for good, perhaps the UI itself: the process
+    /// should end at once, unsuccessfully, for systemd to start it again.
     pub fn start(
         parts: Parts,
         options: Options,
-        on_exit: impl FnOnce() + Send + 'static,
+        on_exit: impl FnOnce(&Result<(), String>) + Send + 'static,
     ) -> Result<Self> {
         if options.socket == default_socket_path() {
             ensure_private_socket_parent(&options.socket)?;
@@ -166,16 +176,24 @@ impl Service {
             .context("failed to start the capture runtime")?;
 
         let (tx, rx) = channel();
-        let door = Door {
-            engine: tx,
+        let calls = Calls::default();
+        let input = Input {
             gate: Arc::default(),
+            ears: Lane::new("capture-input", Ears::default(), &calls),
+            limit: options.limits.part,
         };
+        let door = Door::new(tx.clone(), input.clone());
         let hub = Arc::new(Hub::default());
         let engine = Engine::new(
             parts,
             options.sources,
             Journals::new(options.journals),
-            door.clone(),
+            Wiring {
+                tx,
+                door: door.clone(),
+                input,
+                calls,
+            },
             Box::new({
                 let hub = Arc::clone(&hub);
                 move |state| hub.publish(state)
@@ -194,7 +212,8 @@ impl Service {
             .spawn(move || {
                 // The UI must leave its main loop even if this thread fails.
                 let ended = catch_unwind(AssertUnwindSafe(|| engine.run(&rx)));
-                on_exit();
+                let failed = Err("the capture engine failed".to_string());
+                on_exit(ended.as_ref().unwrap_or(&failed));
                 ended.unwrap_or_else(|panic| resume_unwind(panic))
             })
             .context("failed to start the capture engine")?;

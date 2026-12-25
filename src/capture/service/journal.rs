@@ -42,7 +42,7 @@ pub enum Reached {
 /// alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileId {
-    device: u64,
+    filesystem: u64,
     inode: u64,
 }
 
@@ -50,7 +50,7 @@ impl FileId {
     pub fn of(path: &Path) -> Option<Self> {
         let file = fs::symlink_metadata(path).ok()?;
         Some(Self {
-            device: file.dev(),
+            filesystem: filesystem_of(path)?,
             inode: file.ino(),
         })
     }
@@ -76,10 +76,11 @@ pub struct Journal {
     /// The bundle's folder, from before anything was put in it.
     #[serde(default)]
     pub bundle: Option<PathBuf>,
-    /// The device the movie's folder is on, to tell a drive that is away from
-    /// a movie that is gone.
+    /// The filesystem the movie is on, to tell a drive that is away from a
+    /// movie that is gone, and a file on the drive from one that shows in its
+    /// place while it is away.
     #[serde(default)]
-    pub device: Option<u64>,
+    pub filesystem: Option<u64>,
 }
 
 /// What is left of a recording's movie.
@@ -94,24 +95,41 @@ pub enum Content {
 
 impl Journal {
     pub fn content(&self) -> Content {
-        match fs::metadata(&self.spec.movie) {
+        let movie = &self.spec.movie;
+        let found = fs::metadata(movie);
+        let looked_in = match &found {
+            Ok(_) => filesystem_of(movie),
+            Err(_) => movie.parent().and_then(filesystem_of),
+        };
+        let elsewhere = self.filesystem.is_some() && looked_in != self.filesystem;
+        match found {
+            _ if elsewhere || looked_in.is_none() => Content::Unreachable,
             Ok(file) if file.len() > 0 => Content::Some,
             Ok(_) => Content::None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let folder = device_of(&self.spec.movie);
-                if folder.is_some() && (self.device.is_none() || folder == self.device) {
-                    Content::None
-                } else {
-                    Content::Unreachable
-                }
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Content::None,
             Err(_) => Content::Unreachable,
         }
     }
+
+    /// The movie is somewhere else from now on.
+    pub fn moved_to(&mut self, movie: PathBuf) {
+        self.filesystem = filesystem_of(&movie).or(self.filesystem);
+        self.spec.movie = movie;
+    }
 }
 
-fn device_of(movie: &Path) -> Option<u64> {
-    Some(fs::metadata(movie.parent()?).ok()?.dev())
+/// The filesystem's own identifier. Device numbers are handed out anew at every
+/// boot, which would make every recording look out of reach after one.
+fn filesystem_of(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs is plain data, `path` ends in NUL and both live through
+    // the call, which fills the struct when it returns 0.
+    unsafe {
+        let mut found: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &raw mut found) == 0).then_some(found.f_fsid)
+    }
 }
 
 pub struct Entry {
@@ -248,7 +266,7 @@ impl Journals {
         create_private_dir(&self.root)
             .and_then(|()| create_private_dir(&folder))
             .with_context(|| format!("failed to create {}", folder.display()))?;
-        let device = device_of(&spec.movie);
+        let filesystem = spec.movie.parent().and_then(filesystem_of);
         let entry = Entry {
             folder,
             journal: Journal {
@@ -262,7 +280,7 @@ impl Journals {
                 collected: None,
                 discarded: None,
                 bundle: None,
-                device,
+                filesystem,
             },
         };
         entry.save()?;
