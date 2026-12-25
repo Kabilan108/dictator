@@ -121,6 +121,8 @@ audio.wav           16 kHz mono narration
 
 Field names follow Hex's format so its readers and skill text carry over.
 Dictator adds `tool` and `color` to strokes and marks, and `keys` events.
+An optional `actionT` on a keyframe is the time of the action it was picked to
+show; readers fall back to nearby times when it is missing.
 
 ## What an agent gets
 
