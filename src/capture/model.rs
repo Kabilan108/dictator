@@ -158,6 +158,9 @@ pub struct Mark {
     pub t1: u64,
     /// `[x0, y0, x1, y1]`.
     pub box_norm: [f32; 4],
+    /// What it was drawn with. With the pen, `shape` is a guess.
+    #[serde(default)]
+    pub tool: Tool,
     pub shape: Shape,
     #[serde(default)]
     pub color: InkColor,
