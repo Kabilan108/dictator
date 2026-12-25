@@ -792,6 +792,24 @@ fn a_meeting_cut_short_is_handed_over_after_the_restart() {
 }
 
 #[test]
+fn a_meeting_cut_short_before_any_sound_is_kept_after_the_restart() {
+    let rig = Rig::new();
+    let handed = rig.path("handed");
+    rig.configure(json!({"meeting_command": ["cp", "{recording}", handed]}));
+    let (process, _client) = recording_process(&rig, Preset::Meeting, "");
+    process.end(libc::SIGKILL);
+
+    let _service = rig.serve(&scripted(|script| script.silent = true));
+    let mut client = rig.client();
+    let state = wait_phase(&mut client, Phase::Done);
+    let result = state.result.unwrap();
+    assert!(result.warning.unwrap().contains("has no sound"));
+    assert!(result.recording.is_file());
+    eventually("the journal is done with", || rig.journals() == 0);
+    assert!(!handed.exists());
+}
+
+#[test]
 fn messages_reach_followers_in_order() {
     let fakes = Fakes::default();
     let rig = Rig::new();
@@ -1233,7 +1251,7 @@ fn a_crash_during_a_repeated_hand_off_is_remembered_too() {
     rig.configure(json!({
         "meeting_command": ["/bin/sh", "-c", script, "sh", runs]
     }));
-    let (process, mut client) = recording_process(&rig, Preset::Record, "");
+    let (process, mut client) = recording_process(&rig, Preset::Annotate, "");
     client.send(STOP).unwrap();
     wait_phase(&mut client, Phase::Done);
     client

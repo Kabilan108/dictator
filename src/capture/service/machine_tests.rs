@@ -38,6 +38,7 @@ fn movie() -> Result<(Movie, PathBuf, u64), String> {
         duration_ms: 4000,
         narrated: true,
         unfinished: false,
+        silent: false,
         warnings: Vec::new(),
     };
     Ok((movie, "/rec/demo.mp4".into(), 99))
@@ -239,7 +240,12 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             Phase::Processing,
             vec![],
         ),
-        ("done", done(Preset::Record), Phase::Done, without(&[])),
+        (
+            "done without sound",
+            done(Preset::Record),
+            Phase::Done,
+            without(&[Meeting]),
+        ),
         (
             "done with a bundle",
             done(Preset::Annotate),
@@ -264,7 +270,12 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             Phase::Done,
             without(&[Rename, Export, Publish, Meeting]),
         ),
-        ("after a failed job", failed_job, Phase::Done, without(&[])),
+        (
+            "after a failed job",
+            failed_job,
+            Phase::Done,
+            without(&[Meeting]),
+        ),
         (
             "no publish command",
             unpublishable,
@@ -295,7 +306,7 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
         ),
         (
             "done, locked",
-            locked(done(Preset::Record)),
+            locked(done(Preset::Annotate)),
             Phase::Done,
             without(&[Start]),
         ),
@@ -620,6 +631,28 @@ fn a_meeting_stop_overrides_the_preset_and_skips_the_bundle() {
 }
 
 #[test]
+fn a_recording_without_sound_is_not_handed_over() {
+    let mut machine = recording(Preset::Meeting);
+    machine.command(STOP, at(5000)).unwrap();
+    let silent = movie().map(|(movie, path, size)| {
+        let movie = Movie {
+            silent: true,
+            ..movie
+        };
+        (movie, path, size)
+    });
+    assert_eq!(machine.stopped(1, silent), [Effect::Settle]);
+    let state = machine.state(0);
+    assert_eq!((state.phase, state.job), (Phase::Done, None));
+    assert!(state.result.unwrap().warning.unwrap().contains(NO_SOUND));
+    assert!(!state.actions.contains(&Action::Meeting));
+    assert_eq!(
+        machine.command(Command::Meeting, at(6000)).unwrap_err(),
+        "The recording has no sound"
+    );
+}
+
+#[test]
 fn a_published_link_is_copied_even_after_a_dismissal() {
     let link = || JobOutput {
         output: Some("https://x.test/1".into()),
@@ -786,7 +819,7 @@ fn a_hand_off_can_be_repeated_until_it_succeeds() {
 
 #[test]
 fn an_unknown_hand_off_stays_unknown_after_other_jobs() {
-    let mut machine = done(Preset::Record);
+    let mut machine = done(Preset::Annotate);
     machine.command(Command::Meeting, at(9000)).unwrap();
     machine.job_finished(1, Err(Failure::uncertain("It was killed".into())), true);
     let error = machine.state(0).job.unwrap().error.unwrap();
@@ -805,10 +838,11 @@ fn an_unknown_hand_off_stays_unknown_after_other_jobs() {
     assert!(refusal.contains("may already"), "{refusal}");
 
     // It says nothing about the next recording.
-    machine.command(start(Preset::Record), at(9300)).unwrap();
+    machine.command(start(Preset::Annotate), at(9300)).unwrap();
     machine.picked(2, Ok(Some(target())));
     machine.started(2, Ok(9400 * MS));
     machine.command(STOP, at(9900)).unwrap();
     machine.stopped(2, movie());
+    machine.analysed(2, bundle());
     assert!(machine.actions().contains(&Meeting));
 }

@@ -13,11 +13,13 @@ use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::model::{CursorSample, Event, Target, WindowEntry, WindowSnapshot};
 use crate::capture::protocol::KeyDisplay;
 
-use super::cursor::{self, News, OnNews, Signal};
+use super::cursor::{self, Asker, News, OnNews, Signal};
 use super::devices::{self, Batch, Devices, Input};
 use super::display::{KeyItem, KeyLog};
 use super::keymap::Keymap;
-use super::keys::{Decided, DrawKey, KeyInput, Keys, Motion, RepeatRate, Shortcuts, Typing};
+use super::keys::{
+    Decided, DrawKey, KeyInput, Keys, Motion, RepeatRate, Shortcuts, Typing, Witness,
+};
 use super::live::{Cutoff, Live, LiveFeed, MARGIN_NS, PointerPosition};
 use super::log::Log;
 use super::niri::{self, Change, Desktop, Follower};
@@ -92,6 +94,8 @@ struct Core {
     /// Open since niri has the keymap it has. A key from before that meant
     /// something else.
     keymap: Gate,
+    /// The newest question the compositor has answered.
+    answered: u64,
     /// What the keymap makes impossible, ready to show. That can pass: a
     /// program that types brings its own keymap for as long as it does.
     keys_off: Option<String>,
@@ -111,9 +115,7 @@ struct Core {
     listening: Gate,
     drawing: bool,
     ended: bool,
-    /// Up to when a pause has dealt with the cutoff.
-    handled_ns: u64,
-    /// The spans that were recorded, from resume to pause.
+    /// The spans that were recorded, from resume to pause, in order.
     spans: Vec<(u64, u64)>,
     /// Counts the times keys had to be forgotten.
     epoch: u64,
@@ -137,6 +139,7 @@ impl Core {
             waiting: Vec::new(),
             announced: Some(Err("niri's keyboard layout is not known".into())),
             keymap: Gate::default(),
+            answered: 0,
             keys_off: None,
             unseen: false,
             display,
@@ -148,7 +151,6 @@ impl Core {
             listening: Gate::default(),
             drawing: false,
             ended: false,
-            handled_ns: 0,
             spans: Vec::new(),
             epoch: 0,
             feed: LiveFeed::default(),
@@ -192,19 +194,13 @@ impl Core {
     }
 
     /// Lets go of everything that is under way, and takes back what came
-    /// after `at_ns` or after the cutoff, whichever is earlier.
+    /// after `at_ns` or after the cutoff, whichever is earlier. So does a
+    /// pause in a pause, which can be the earlier one.
     fn pause(&mut self, at_ns: u64) {
-        self.handled_ns = self.handled_ns.max(at_ns);
-        self.feed.cutoff().close(at_ns);
-        let at_ns = self.feed.cutoff().cut_ns();
-        let Some(since) = self.recording.0.take() else {
-            // Paused already, but it should have been sooner.
-            if let Some((since, until)) = self.spans.last_mut() {
-                *until = at_ns.clamp(*since, *until);
-            }
-            return;
-        };
-        self.spans.push((since, at_ns.max(since)));
+        let at_ns = self.feed.cutoff().pause(at_ns);
+        let running = self.recording.0.take().map(|since| (since, at_ns));
+        self.spans.extend(running);
+        self.spans = until(&self.spans, at_ns);
         self.listening = Gate::default();
         self.epoch += 1;
         self.waiting.clear();
@@ -212,14 +208,13 @@ impl Core {
         self.feed.withdraw();
         self.forget_draw_key(at_ns);
         self.pointer.forget();
-        let cut = self.shown.cut(at_ns.saturating_sub(MARGIN_NS));
-        self.end_item(cut);
+        self.cut_shown(at_ns);
     }
 
     /// Opens the next span, with the pointer and the windows as they are now.
     /// False if input stays cut off because no pause has dealt with that yet.
     fn resume(&mut self, at_ns: u64) -> bool {
-        if self.ended || !self.feed.cutoff().open(self.handled_ns) {
+        if self.ended || !self.feed.cutoff().open() {
             return false;
         }
         if self.recording.0.is_some() {
@@ -255,8 +250,7 @@ impl Core {
         };
         if drawing {
             self.pointer.abandon_presses();
-            let cut = self.shown.cut(at_ns.saturating_sub(MARGIN_NS));
-            self.end_item(cut);
+            self.cut_shown(at_ns);
         }
     }
 
@@ -479,15 +473,27 @@ impl Core {
         }
         for _ in 0..times {
             for item in self.shown.show(shown.clone(), at_ns) {
-                self.feed.push(at_ns, Live::Keys(item));
+                self.tell(item, at_ns);
             }
         }
     }
 
-    /// Publishes that an item is over, whatever is cut off.
-    fn end_item(&self, item: Option<KeyItem>) {
-        if let Some(item) = item {
-            self.feed.push(0, Live::Keys(item));
+    /// Publishes an item with the time of what is in it, so that a pause can
+    /// still take it back.
+    fn tell(&self, item: KeyItem, emptied_ns: u64) {
+        let at_ns = if item.text.is_empty() {
+            emptied_ns
+        } else {
+            item.last_ns
+        };
+        self.feed.push(at_ns, Live::Keys(item));
+    }
+
+    /// Ends the open item and corrects those that hold something from after
+    /// `at_ns`.
+    fn cut_shown(&mut self, at_ns: u64) {
+        for item in self.shown.cut(at_ns.saturating_sub(MARGIN_NS)) {
+            self.tell(item, 0);
         }
     }
 
@@ -528,15 +534,22 @@ impl Core {
     /// Copies what was recorded up to `now_ns`. That takes a moment however
     /// long the recording is.
     fn copy(&self, now_ns: u64) -> Recorded {
-        let until = now_ns.min(self.feed.cutoff().cut_ns());
-        let running = self.recording.0.map(|since| (since, until));
+        let end_ns = now_ns.min(self.feed.cutoff().cut_ns());
+        let running = self.recording.0.map(|since| (since, end_ns));
+        let spans: Vec<_> = self.spans.iter().copied().chain(running).collect();
         Recorded {
-            spans: self.spans.iter().copied().chain(running).collect(),
+            spans: until(&spans, end_ns),
             pointer: self.pointer.clone(),
             shown: self.shown.clone(),
             windows: self.windows.clone(),
         }
     }
+}
+
+/// What of the spans is before `end_ns`.
+fn until(spans: &[(u64, u64)], end_ns: u64) -> Vec<(u64, u64)> {
+    let ended = spans.iter().map(|&(from, to)| (from, to.min(end_ns)));
+    ended.filter(|(from, to)| from < to).collect()
 }
 
 /// A copy of what was recorded, to work on without the lock.
@@ -557,7 +570,11 @@ impl Recorded {
         let kept = |at_ns: u64| clear_of_pauses(clock, at_ns).filter(|_| recorded(at_ns));
         let (mut events, cursor) = self.pointer.collect(&kept);
         events.extend(self.shown.events(&kept));
-        let windows = settle(&self.windows, clock.start_ns() + MARGIN_NS, &kept);
+        let first_ns = clock.start_ns() + MARGIN_NS;
+        let before = |at_ns: u64| (at_ns < first_ns && recorded(at_ns)).then_some(0);
+        let windows = settle(&self.windows, &|at_ns| {
+            before(at_ns).or_else(|| kept(at_ns))
+        });
         let mut focused = None;
         for snapshot in &windows {
             if let Some(window) = snapshot.windows.iter().find(|window| window.focused)
@@ -600,21 +617,17 @@ fn same_windows(a: &[WindowEntry], b: &[WindowEntry]) -> bool {
 }
 
 /// Unlike an event, a state from before the movie's first frame still holds at
-/// it, so the last such state moves there.
+/// it, so `kept` moves it there, and the last such state stays.
 fn settle(
     states: &Log<(u64, Vec<WindowEntry>)>,
-    first_ns: u64,
     kept: &dyn Fn(u64) -> Option<u64>,
 ) -> Vec<WindowSnapshot> {
     let mut settled: Vec<WindowSnapshot> = Vec::new();
     for &(at_ns, ref windows) in states.iter() {
-        let t = if at_ns < first_ns {
-            0
-        } else if let Some(at) = kept(at_ns) {
-            at / 1_000_000
-        } else {
+        let Some(at) = kept(at_ns) else {
             continue;
         };
+        let t = at / 1_000_000;
         if settled.last().is_some_and(|last| last.t == t) {
             settled.pop();
         }
@@ -654,6 +667,26 @@ fn update(core: &Mutex<Core>, change: impl FnOnce(&mut Core)) {
         core.feed.clone()
     };
     feed.wake();
+}
+
+/// The session as it is right now.
+struct Session<'a> {
+    devices: &'a Devices,
+    asker: Option<&'a Asker>,
+}
+
+impl Witness for Session<'_> {
+    fn now_ns(&self) -> u64 {
+        monotonic_ns()
+    }
+
+    fn ask(&self) -> Option<u64> {
+        self.asker?.ask()
+    }
+
+    fn is_down(&self, device: u32, code: u16) -> Option<bool> {
+        self.devices.is_down(device, code)
+    }
 }
 
 /// Feeds devices into the core, on the thread that reads them.
@@ -719,7 +752,7 @@ impl KeyReader {
 
     /// Hands a batch in and publishes what can be, now that nothing up to
     /// `looked_ns` is missing.
-    fn take(&mut self, batch: &mut Batch, looked_ns: u64) {
+    fn take(&mut self, batch: &mut Batch, looked_ns: u64, witness: &dyn Witness) {
         self.judge_keymap();
         let (layout, repeat) = {
             let news = lock(&self.news);
@@ -770,13 +803,15 @@ impl KeyReader {
                 }
             }
             // Keys have been handed in only up to the margin.
-            let decided = keys.map(|keys| keys.decide(looked_ns.saturating_sub(MARGIN_NS)));
+            let handed_in_ns = looked_ns.saturating_sub(MARGIN_NS);
+            let decided = keys.map(|keys| keys.decide(handed_in_ns, core.answered, witness));
             for decided in decided.into_iter().flatten() {
                 core.show(decided);
             }
-            if core.records(looked_ns.saturating_sub(MARGIN_NS)) {
-                let closed = core.shown.expire(looked_ns);
-                core.end_item(closed);
+            if core.records(handed_in_ns)
+                && let Some(closed) = core.shown.expire(looked_ns)
+            {
+                core.tell(closed, 0);
             }
         });
     }
@@ -794,7 +829,13 @@ impl KeyReader {
             .min()
     }
 
-    fn run(mut self, setup: devices::Setup, stop: &Signal, ready: &mpsc::Sender<()>) {
+    fn run(
+        mut self,
+        setup: devices::Setup,
+        asker: Option<&Asker>,
+        stop: &Signal,
+        ready: &mpsc::Sender<()>,
+    ) {
         let mut batch = Batch::default();
         let wake = Arc::clone(&lock(&self.core).wake);
         let mut devices = Devices::open(setup, &mut batch);
@@ -810,7 +851,11 @@ impl KeyReader {
                 return;
             };
             wake.clear();
-            self.take(&mut batch, looked_ns);
+            let session = Session {
+                devices: &devices,
+                asker,
+            };
+            self.take(&mut batch, looked_ns, &session);
             devices.set_touchpads(!lock(&self.news).touchpads_off);
         }
     }
@@ -922,7 +967,7 @@ impl Collector {
             let space = TargetSpace::new(&core.target, (output.frame.x, output.frame.y));
             core.space = Some(space);
         }
-        let seat = collector.follow_wayland(places.wayland, output, &news, deadline);
+        let (seat, asker) = collector.follow_wayland(places.wayland, output, &news, deadline);
         let settings = InputSettings::load(&places.config);
         let setup = devices::Setup {
             seat,
@@ -931,7 +976,7 @@ impl Collector {
             settings: settings.unwrap_or_else(|_| InputSettings::of_niri()),
         };
         let started = [
-            collector.follow_devices(setup, places.devices, Arc::clone(&news), deadline),
+            collector.follow_devices(setup, places.devices, asker, Arc::clone(&news), deadline),
             follower.map_or(Ok(()), |follower| collector.follow_niri(follower, &news)),
         ];
         warnings.extend(started.into_iter().filter_map(Result::err));
@@ -1000,6 +1045,7 @@ impl Collector {
         &mut self,
         setup: devices::Setup,
         open: bool,
+        asker: Option<Asker>,
         news: Arc<Mutex<DeviceNews>>,
         deadline: Deadline,
     ) -> Result<(), String> {
@@ -1010,7 +1056,7 @@ impl Collector {
         self.threads.spawn("keys", move || {
             let reader = KeyReader::new(setup.draw_key, news, core);
             if open {
-                reader.run(setup, &stop, &ready);
+                reader.run(setup, asker.as_ref(), &stop, &ready);
             } else {
                 let _ = ready.send(());
             }
@@ -1020,23 +1066,26 @@ impl Collector {
             .map_err(|_| "Reading keyboards and mice took too long to start.".into())
     }
 
-    /// Follows the pointer and the keymap. Returns the seat's name.
+    /// Follows the pointer and the keymap. Returns the seat's name, and a way
+    /// to ask the compositor.
     fn follow_wayland(
         &mut self,
         display: Option<PathBuf>,
         output: String,
         news: &Arc<Mutex<DeviceNews>>,
         deadline: Deadline,
-    ) -> String {
+    ) -> (String, Option<Asker>) {
         let opened = self.open_wayland(display, output, Arc::clone(news), deadline);
         let opened = opened.unwrap_or_else(|problem| cursor::Opened {
             seat: None,
             problem: Some(problem),
+            asker: None,
         });
         if let Some(problem) = opened.problem {
             lock(&self.core).warn(problem);
         }
-        opened.seat.unwrap_or_else(|| "seat0".into())
+        let seat = opened.seat.unwrap_or_else(|| "seat0".into());
+        (seat, opened.asker)
     }
 
     fn open_wayland(
@@ -1061,6 +1110,11 @@ impl Collector {
                 update(&core, |core| core.keymap_changed(keymap, monotonic_ns()));
             }
             News::Repeat(repeat) => lock(&news).repeat = repeat,
+            News::Answered(number) => {
+                let mut core = lock(&core);
+                core.answered = number;
+                core.wake.send();
+            }
         });
         let (ready, is_ready) = mpsc::channel();
         self.threads.spawn("pointer", move || {

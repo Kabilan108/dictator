@@ -36,6 +36,9 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
 - Keys are read with the keymap niri itself announces. While that is not known,
   while there is more than one seat, and in a layout where the draw key types
   something, shortcuts or the draw key are off.
+- Right before a shortcut shows, niri has to answer that no newer keymap is on
+  its way, and the keyboards have to say that its modifiers are down, or were
+  until a release that was heard. Without that within 250 ms it does not show.
 - One limit is accepted: niri can stop counting a modifier that is still held
   down, when a program with a virtual keyboard clears it, or when the keymap
   changes and the same key goes down on a second keyboard. A letter typed while
@@ -99,7 +102,8 @@ a client can show its switches without knowing the rules. Audio defaults: `annot
 `meeting` hands a finished recording to the meeting command, whatever it was
 recorded as, and again after a hand-off failed. It is not offered once a hand-off
 succeeded, or while nobody can say whether one did: the command ran out of time
-or was killed, or the service crashed during it.
+or was killed, or the service crashed during it. A recording without sound is
+never handed over: it is kept, with a warning that says so.
 
 ## CLI
 

@@ -1,7 +1,6 @@
 //! What the overlay hears while a recording runs.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::capture::model::Button;
@@ -16,38 +15,45 @@ const CAPACITY: usize = 1024;
 /// also waits this long before it is published.
 pub(super) const MARGIN_NS: u64 = 2_000_000;
 
-/// Stops a recording's input at once, from any thread and without waiting.
+/// Stops a recording's input at once, from any thread and without waiting for
+/// anything that takes time.
 ///
 /// `close` takes effect where input is kept, where it is published and where
 /// the overlay reads it. It is the fast half of a pause: `Collector::pause_at`
 /// has to follow with the same time or a later one, and until it has,
 /// `Collector::resume` does nothing.
-#[derive(Clone, Debug)]
-pub struct Cutoff(Arc<Times>);
+#[derive(Clone, Debug, Default)]
+pub struct Cutoff(Arc<Mutex<Times>>);
 
+/// Only ever locked to read or set these.
 #[derive(Debug)]
 struct Times {
     /// Nothing from here on passes.
-    cut_ns: AtomicU64,
-    /// The latest `close`.
-    closed_ns: AtomicU64,
+    cut_ns: u64,
+    /// The latest `close` that no pause has dealt with, however early it is.
+    open_ended_ns: Option<u64>,
 }
 
-impl Default for Cutoff {
+impl Default for Times {
     fn default() -> Self {
-        Self(Arc::new(Times {
-            cut_ns: AtomicU64::new(u64::MAX),
-            closed_ns: AtomicU64::new(0),
-        }))
+        Self {
+            cut_ns: u64::MAX,
+            open_ended_ns: None,
+        }
     }
 }
 
 impl Cutoff {
+    fn lock(&self) -> MutexGuard<'_, Times> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Lets nothing pass that happened at `at_ns` (`CLOCK_MONOTONIC`) or
     /// later, even if that is a little in the past.
     pub fn close(&self, at_ns: u64) {
-        self.0.closed_ns.fetch_max(at_ns, SeqCst);
-        self.0.cut_ns.fetch_min(at_ns, SeqCst);
+        let mut times = self.lock();
+        times.cut_ns = times.cut_ns.min(at_ns);
+        times.open_ended_ns = times.open_ended_ns.max(Some(at_ns));
     }
 
     pub(super) fn passes(&self, at_ns: u64) -> bool {
@@ -55,24 +61,25 @@ impl Cutoff {
     }
 
     pub(in crate::capture) fn cut_ns(&self) -> u64 {
-        self.0.cut_ns.load(SeqCst)
+        self.lock().cut_ns
     }
 
-    /// Opens again, unless there was a `close` later than `handled_ns`.
-    pub(in crate::capture) fn open(&self, handled_ns: u64) -> bool {
-        let handled = || self.0.closed_ns.load(SeqCst) <= handled_ns;
-        if !handled() {
-            return false;
+    /// Closes as of `at_ns` for a pause, which deals with every `close` up to
+    /// then. Returns from when on nothing passes.
+    pub(in crate::capture) fn pause(&self, at_ns: u64) -> u64 {
+        let mut times = self.lock();
+        times.cut_ns = times.cut_ns.min(at_ns);
+        times.open_ended_ns = times.open_ended_ns.filter(|closed| *closed > at_ns);
+        times.cut_ns
+    }
+
+    /// Opens again, unless a `close` still waits for its pause.
+    pub(in crate::capture) fn open(&self) -> bool {
+        let mut times = self.lock();
+        if times.open_ended_ns.is_none() {
+            times.cut_ns = u64::MAX;
         }
-        self.0.cut_ns.store(u64::MAX, SeqCst);
-        // One that came in between was just overwritten.
-        let still = handled();
-        if !still {
-            self.0
-                .cut_ns
-                .fetch_min(self.0.closed_ns.load(SeqCst), SeqCst);
-        }
-        still
+        times.open_ended_ns.is_none()
     }
 }
 
@@ -121,7 +128,8 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct Shared {
-    /// With when each happened, or 0 for what only ends something.
+    /// With when each happened, or 0 for what only ends something and says
+    /// nothing of a key.
     queue: VecDeque<(u64, Live)>,
     news: bool,
     waker: Option<Waker>,
@@ -147,9 +155,11 @@ impl LiveFeed {
 
     /// Takes what is new. What a cutoff has overtaken since is left out.
     pub fn drain(&self) -> Vec<Live> {
-        let queue = std::mem::take(&mut self.lock().queue);
+        // Under the lock, which a pause takes as well: the cutoff cannot open
+        // again between taking these and looking at them.
+        let mut shared = self.lock();
+        let queue = shared.queue.drain(..);
         queue
-            .into_iter()
             .filter(|(at_ns, _)| self.cutoff.passes(*at_ns))
             .map(|(_, live)| live)
             .collect()
@@ -237,11 +247,51 @@ mod tests {
         cutoff.close(10 * MARGIN_NS);
         assert!(cutoff.passes(9 * MARGIN_NS) && !cutoff.passes(9 * MARGIN_NS + 1));
         cutoff.close(20 * MARGIN_NS);
-        assert_eq!(cutoff.cut_ns(), 10 * MARGIN_NS);
-        assert!(!cutoff.open(10 * MARGIN_NS));
+        assert_eq!(cutoff.pause(10 * MARGIN_NS), 10 * MARGIN_NS);
+        assert!(!cutoff.open());
         assert!(!cutoff.passes(10 * MARGIN_NS));
-        assert!(cutoff.open(20 * MARGIN_NS));
+        cutoff.pause(20 * MARGIN_NS);
+        assert!(cutoff.open());
         assert!(cutoff.passes(30 * MARGIN_NS));
+        // Earlier than a pause long dealt with, and still a new one.
+        cutoff.close(5 * MARGIN_NS);
+        assert!(!cutoff.open() && !cutoff.passes(5 * MARGIN_NS));
+        cutoff.pause(5 * MARGIN_NS);
+        assert!(cutoff.open());
+    }
+
+    /// Another thread closes, pauses and opens again while this one drains.
+    #[test]
+    fn a_drain_under_way_hands_out_nothing_from_before_a_pause_that_ended() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        const ROUNDS: u64 = 400;
+        let feed = LiveFeed::default();
+        let closed = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    let at_ns = round * 10 * MARGIN_NS;
+                    for _ in 0..CAPACITY {
+                        feed.push(at_ns, Live::DrawKeyCancelled { at_ns: round });
+                    }
+                    feed.cutoff().close(at_ns);
+                    closed.store(round, SeqCst);
+                    std::thread::yield_now();
+                    feed.cutoff().pause(at_ns);
+                    feed.withdraw();
+                    assert!(feed.cutoff().open());
+                }
+            });
+            while closed.load(SeqCst) < ROUNDS {
+                let gone = closed.load(SeqCst);
+                for live in feed.drain() {
+                    let Live::DrawKeyCancelled { at_ns: round } = live else {
+                        unreachable!()
+                    };
+                    assert!(round > gone, "{round} was over, and {gone} was closed");
+                }
+            }
+        });
     }
 
     #[test]
@@ -258,7 +308,8 @@ mod tests {
         assert_eq!(feed.drain(), left);
         fill();
         feed.withdraw();
-        assert!(feed.cutoff().open(1_010 * MARGIN_NS));
+        feed.cutoff().pause(1_010 * MARGIN_NS);
+        assert!(feed.cutoff().open());
         assert_eq!(feed.drain(), left);
     }
 }

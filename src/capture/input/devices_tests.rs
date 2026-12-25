@@ -223,6 +223,7 @@ fn piped(identity: Identity) -> (Device, File) {
         node: PathBuf::new(),
         identity,
         file,
+        state: None,
         decoder: Decoder {
             scope: scope(KeyDisplay::Shortcuts),
             ..Decoder::default()

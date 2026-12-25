@@ -364,6 +364,9 @@ impl Machine {
                     outcome.hand_off != HandOff::Taken,
                     "The meeting command has taken the recording",
                 ),
+                Some(_) if action == Action::Meeting && self.info.tracks.is_empty() => {
+                    (false, "The recording has no sound")
+                }
                 Some(outcome) if action == Action::Meeting => match outcome.hand_off {
                     HandOff::Open => (
                         !self.settings.meeting_command.is_empty(),
@@ -773,12 +776,13 @@ impl Machine {
         if let Some(reason) = died {
             self.warn(ended_early_because(&reason));
         }
-        for warning in movie.warnings {
+        for warning in movie.warnings.clone() {
             self.warn(warning);
         }
         if movie.unfinished {
             self.warn(UNFINISHED.to_string());
         }
+        self.info.tracks = tracks_in(&movie, &self.info.tracks);
         let result = CaptureResult {
             recording,
             size_bytes,
@@ -798,6 +802,11 @@ impl Machine {
                 vec![Effect::Analyse]
             }
             After::Keep => {
+                self.done(result, None);
+                vec![Effect::Settle]
+            }
+            After::Meeting if self.info.tracks.is_empty() => {
+                self.warn(NO_SOUND.to_string());
                 self.done(result, None);
                 vec![Effect::Settle]
             }
@@ -1076,9 +1085,19 @@ pub fn ended_early_because(reason: &str) -> String {
 
 pub const UNFINISHED: &str = "The movie plays, but there was no room to finish it. \
                               That is done at a later start of the service";
+pub const NO_SOUND: &str =
+    "The recording has no sound, so it was not handed to the meeting command";
 const HELD: &str = "It was paused when the session locked or went to sleep";
 const CLIPBOARD_FAILED: &str = "The clipboard was not set";
 const BUNDLE_CANCELLED: &str = "The bundle was not built because it was cancelled";
+
+/// The sound a movie really has, of what it was to have.
+pub fn tracks_in(movie: &Movie, wanted: &[AudioTrack]) -> Vec<AudioTrack> {
+    if movie.silent {
+        return Vec::new();
+    }
+    wanted.to_vec()
+}
 
 fn job_context(info: &Info, result: &CaptureResult) -> JobContext {
     JobContext {

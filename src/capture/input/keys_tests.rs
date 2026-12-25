@@ -1,3 +1,5 @@
+use std::cell::{Cell, RefCell};
+
 use super::*;
 use Motion::{Press, Release, Repeat};
 
@@ -87,6 +89,23 @@ fn plain(keymap: Keymap) -> Typing {
     typing
 }
 
+/// Every modifier is still down, and the compositor answers at once.
+pub(crate) struct Calm;
+
+impl Witness for Calm {
+    fn now_ns(&self) -> u64 {
+        0
+    }
+
+    fn ask(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn is_down(&self, _: u32, _: u16) -> Option<bool> {
+        Some(true)
+    }
+}
+
 /// Whether the keys keep anything that a key without a modifier left.
 pub(crate) fn remembers_typing(keys: &Keys) -> bool {
     let Keys::Shortcuts(keys) = keys else {
@@ -126,7 +145,7 @@ impl Board {
     /// Everything that can be decided a while later.
     fn shown(&mut self) -> Vec<String> {
         self.now_ms += 100;
-        let decided = self.keys.decide(self.now_ms * MS);
+        let decided = self.keys.decide(self.now_ms * MS, 0, &Calm);
         decided
             .into_iter()
             .map(|decided| match decided.shown {
@@ -279,9 +298,152 @@ fn nothing_shows_before_its_time() {
     board.at(1, CTRL, Press, 10_000);
     board.at(1, C, Press, 100_000);
     assert_eq!(board.keys.next_ns(), Some(130 * MS));
-    assert!(board.keys.decide(130 * MS - 1).is_empty());
-    assert_eq!(board.keys.decide(130 * MS).len(), 1);
+    assert!(board.keys.decide(130 * MS - 1, 0, &Calm).is_empty());
+    assert_eq!(board.keys.decide(130 * MS, 0, &Calm).len(), 1);
     assert_eq!(board.keys.next_ns(), None);
+}
+
+/// Answers nothing by itself.
+struct Told {
+    now_ms: Cell<u64>,
+    asked: Cell<u64>,
+    reachable: bool,
+    down: RefCell<Vec<(u32, u16)>>,
+    unknown: bool,
+}
+
+impl Told {
+    fn new(down: &[(u32, u16)]) -> Self {
+        Self {
+            now_ms: Cell::new(0),
+            asked: Cell::new(0),
+            reachable: true,
+            down: RefCell::new(down.to_vec()),
+            unknown: false,
+        }
+    }
+}
+
+impl Witness for Told {
+    fn now_ns(&self) -> u64 {
+        self.now_ms.get() * MS
+    }
+
+    fn ask(&self) -> Option<u64> {
+        self.asked.set(self.asked.get() + 1);
+        self.reachable.then_some(self.asked.get())
+    }
+
+    fn is_down(&self, device: u32, code: u16) -> Option<bool> {
+        (!self.unknown).then(|| self.down.borrow().contains(&(device, code)))
+    }
+}
+
+impl Board {
+    fn told(&mut self, told: &Told, ms: u64, answered: u64) -> Vec<String> {
+        told.now_ms.set(ms);
+        let decided = self.keys.decide(ms * MS, answered, told);
+        let texts = decided.into_iter().map(|decided| match decided.shown {
+            Shown::Chord(label) => label,
+            Shown::Text(_) | Shown::Erase => unreachable!(),
+        });
+        texts.collect()
+    }
+}
+
+/// Ctrl at 10 ms, then a key at 100 ms on another keyboard.
+fn chord_with(code: u16) -> Board {
+    let mut board = Board::new(shortcuts("us"));
+    board.at(1, CTRL, Press, 10_000);
+    board.at(2, code, Press, 100_000);
+    board
+}
+
+#[test]
+fn a_chord_shows_once_the_compositor_has_answered() {
+    let told = Told::new(&[(1, CTRL)]);
+    let mut board = chord_with(C);
+    board.at(2, ENTER, Press, 110_000);
+    assert_eq!(board.told(&told, 129, 0), [""; 0]);
+    assert_eq!(told.asked.get(), 0);
+    // Asked about once, and nothing overtakes it.
+    for ms in [130, 150, 300] {
+        assert_eq!(board.told(&told, ms, 0), [""; 0]);
+    }
+    assert_eq!(told.asked.get(), 2);
+    assert_eq!(board.keys.next_ns(), Some(380 * MS));
+    assert_eq!(board.told(&told, 301, 1), ["Ctrl+C"]);
+    assert_eq!(board.told(&told, 302, 2), ["Ctrl+Enter"]);
+    assert_eq!(board.keys.next_ns(), None);
+}
+
+#[test]
+fn without_an_answer_only_a_named_key_is_left() {
+    for reachable in [true, false] {
+        for (code, left) in [(C, &[][..]), (ENTER, &["Enter"][..])] {
+            let told = Told {
+                reachable,
+                ..Told::new(&[(1, CTRL)])
+            };
+            let mut board = chord_with(code);
+            let mut shown = board.told(&told, 130, 0);
+            assert!(shown.is_empty() || !reachable);
+            shown.extend(board.told(&told, 379, 0));
+            assert!(shown.is_empty() || !reachable);
+            shown.extend(board.told(&told, 380, 0));
+            assert_eq!(shown, left);
+            assert_eq!(board.keys.next_ns(), None);
+        }
+    }
+}
+
+/// Another program has the keyboard to itself, and Ctrl went up there.
+#[test]
+fn a_modifier_that_is_not_down_any_more_takes_its_chord_along() {
+    for unknown in [false, true] {
+        let told = Told {
+            unknown,
+            ..Told::new(&[])
+        };
+        let mut board = chord_with(C);
+        let mut shown = board.told(&told, 130, 1);
+        shown.extend(board.told(&told, 132, 1));
+        assert_eq!(shown, [""; 0]);
+        assert!(!remembers_typing(&board.keys));
+        // It holds nothing any more, whatever is asked next.
+        board.at(2, C, Press, 200_000);
+        assert!(!remembers_typing(&board.keys));
+        // Pressed again it counts again.
+        board.at(1, CTRL, Press, 300_000);
+        board.at(2, C, Press, 400_000);
+        let told = Told::new(&[(1, CTRL)]);
+        assert_eq!(board.told(&told, 430, 1), ["Ctrl+C"]);
+    }
+}
+
+/// The keyboard already says it is up while its release is still being read.
+#[test]
+fn a_quick_chord_shows_although_its_modifier_is_up_by_then() {
+    for (release_us, heard) in [(130_500, true), (131_500, true), (125_000, false)] {
+        let told = Told::new(&[]);
+        let mut board = chord_with(C);
+        if release_us < 130_000 {
+            board.at(1, CTRL, Release, release_us);
+        }
+        assert_eq!(board.told(&told, 130, 1), [""; 0]);
+        if release_us > 130_000 {
+            assert_eq!(board.keys.next_ns(), Some(132 * MS));
+            board.at(1, CTRL, Release, release_us);
+        }
+        let shown = board.told(&told, 132, 1);
+        assert_eq!(shown.len(), usize::from(heard), "{release_us}");
+    }
+    // Another keyboard's Ctrl going up does not explain it.
+    let told = Told::new(&[]);
+    let mut board = chord_with(C);
+    assert_eq!(board.told(&told, 130, 1), [""; 0]);
+    board.at(3, CTRL, Release, 131_000);
+    assert_eq!(board.told(&told, 132, 1), [""; 0]);
 }
 
 #[test]
@@ -559,7 +721,7 @@ fn typed_repeats_follow_niris_rate_not_the_kernels() {
     for n in 0..=30 {
         board.at(1, A, Repeat, (250 + n * 33) * 1_000);
     }
-    let decided = board.keys.decide(5_000 * MS);
+    let decided = board.keys.decide(5_000 * MS, 0, &Calm);
     assert_eq!(decided.iter().map(|decided| decided.times).sum::<u32>(), 8);
 }
 

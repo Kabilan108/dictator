@@ -160,6 +160,7 @@ fn recovered(movie: &Path, narration: Option<&Path>) -> Result<Movie, String> {
         duration_ms: info.duration_ms,
         narrated,
         unfinished: info.unfinished,
+        silent: info.audio.is_empty(),
         warnings: Vec::new(),
     })
 }
@@ -261,6 +262,7 @@ impl Recording for ScreenRecording {
             duration_ms: done.duration_ms,
             narrated: done.narration.is_some(),
             unfinished: recorder::probe(&done.movie).is_ok_and(|info| info.unfinished),
+            silent: done.audio_tracks.is_empty(),
             warnings: all_warnings(done.ended_early.as_ref()),
         })
     }

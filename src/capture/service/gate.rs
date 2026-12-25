@@ -34,6 +34,9 @@ pub(super) struct Gate {
     state: AtomicU64,
     /// When the latest request arrived that closed it.
     closed_ns: AtomicU64,
+    /// How often it was closed. Raised last, so a close that counts has its
+    /// time in `closed_ns` and has reached the cutoff.
+    closes: AtomicU64,
     /// Of the collector now running. Held only to copy or replace it.
     cutoff: Mutex<Option<Cutoff>>,
 }
@@ -53,6 +56,7 @@ impl Gate {
         if let Some(cutoff) = &*self.cutoff() {
             cutoff.close(at_ns);
         }
+        self.closes.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -61,8 +65,9 @@ impl Gate {
 pub(super) struct Ears {
     collector: Option<Box<dyn Collecting>>,
     reading: bool,
-    /// The latest close that a pause has followed.
-    handled_ns: u64,
+    /// How many closes a pause has followed. Counted, because the cutoff wants
+    /// a pause after each, also after one that is no later than the last.
+    handled: u64,
 }
 
 impl Ears {
@@ -71,7 +76,7 @@ impl Ears {
         *gate.cutoff() = Some(collector.cutoff());
         self.collector = Some(collector);
         self.reading = false;
-        self.handled_ns = 0;
+        self.handled = 0;
         self.follow(gate);
     }
 
@@ -90,10 +95,10 @@ impl Ears {
         let Some(collector) = &self.collector else {
             return;
         };
-        let closed_ns = gate.closed_ns.load(Ordering::SeqCst);
-        if closed_ns > self.handled_ns {
-            collector.pause_at(closed_ns);
-            self.handled_ns = closed_ns;
+        let closes = gate.closes.load(Ordering::SeqCst);
+        if closes != self.handled {
+            collector.pause_at(gate.closed_ns.load(Ordering::SeqCst));
+            self.handled = closes;
             self.reading = false;
         }
         match (gate.is_open(), self.reading) {
@@ -396,6 +401,35 @@ mod tests {
         assert!(!calls(&input, &fakes).contains(&"input resume".to_string()));
         drop(stop);
         assert_eq!(calls(&input, &fakes), ["input resume"]);
+    }
+
+    #[test]
+    fn a_pause_follows_every_close_whatever_its_time() {
+        let fakes = Fakes::default();
+        let input = input();
+        input.set_wanted(true);
+        let (gate, collector) = (Arc::clone(&input.gate), Box::new(fakes.clone()));
+        input.ears.call("Starting", LIMIT, move |ears| {
+            ears.put_on(collector, &gate);
+        });
+        let at_ns = monotonic_ns();
+        for (case, at_ns) in [
+            ("first", at_ns),
+            ("same time", at_ns),
+            ("earlier", at_ns - 1_000_000),
+        ] {
+            drop(input.hold(at_ns));
+            let calls = calls(&input, &fakes);
+            assert!(
+                calls.contains(&"input pause".to_string()),
+                "{case}: {calls:?}"
+            );
+            assert_eq!(
+                fakes.script().cutoff.cut_ns(),
+                u64::MAX,
+                "{case}: still shut"
+            );
+        }
     }
 
     #[test]
