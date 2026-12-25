@@ -578,6 +578,35 @@ impl Output {
         }
     }
 
+    /// Adds a stream whose packets are copied from `from`.
+    ///
+    /// # Safety
+    /// `from` must belong to an open input.
+    pub unsafe fn copy_stream(&mut self, from: *const ff::AVStream) -> Result<()> {
+        // SAFETY: both streams are valid, and FFmpeg copies what they hold.
+        unsafe {
+            let stream = ff::avformat_new_stream(self.context, ptr::null());
+            if stream.is_null() {
+                bail!("out of memory for a stream");
+            }
+            check(
+                ff::avcodec_parameters_copy((*stream).codecpar, (*from).codecpar),
+                "describe a stream",
+            )?;
+            // The other file's name for the codec may not suit this one.
+            (*(*stream).codecpar).codec_tag = 0;
+            (*stream).time_base = (*from).time_base;
+            (*stream).avg_frame_rate = (*from).avg_frame_rate;
+            (*stream).disposition = (*from).disposition;
+            check(
+                ff::av_dict_copy(&mut (*stream).metadata, (*from).metadata, 0),
+                "name a stream",
+            )?;
+            self.time_bases.push((*from).time_base);
+        }
+        Ok(())
+    }
+
     pub fn begin(&mut self, options: &Options) -> Result<()> {
         // SAFETY: the context has its streams and I/O.
         options.with("start the movie", |dict| unsafe {

@@ -16,6 +16,7 @@ mod ffi;
 mod gpu;
 mod movie;
 mod narration;
+mod recover;
 mod screen;
 mod video;
 
@@ -42,6 +43,7 @@ use super::model::Target;
 
 pub use decode::{AudioInfo, MovieInfo, frames_at, frames_every, probe};
 pub use export::export;
+pub use recover::recover;
 pub use video::Encoder;
 
 #[derive(Clone, Debug)]
@@ -81,7 +83,9 @@ pub enum Event {
     Started { start_ns: u64 },
     /// Something is missing, but the recording goes on.
     Warning(String),
-    /// Nothing more is recorded. `stop` still returns what there is.
+    /// Nothing more is recorded, but the recorder waits for `stop`, which
+    /// returns what there is, or `cancel`. Sent at most once and never because
+    /// of a `stop`, though one sent just before it may be read after.
     Failed(String),
 }
 
@@ -261,32 +265,33 @@ impl Recorder {
             .clone()
     }
 
-    /// Pauses now, and returns the clock with the pause in it. Pausing twice
-    /// changes nothing.
-    pub fn pause(&self) -> Result<CaptureClock> {
-        let clock = self.change(|clock| clock.pause(monotonic_ns()))?;
-        self.control.pause();
+    /// Pauses at this `CLOCK_MONOTONIC` time, which should be about now, and
+    /// returns the clock with the pause in it. Pausing twice changes nothing.
+    pub fn pause(&self, at_ns: u64) -> Result<CaptureClock> {
+        let (clock, changed) = self.change(|clock| clock.pause(at_ns))?;
+        if changed {
+            self.control.pause();
+        }
         Ok(clock)
     }
 
-    /// Resumes now, and returns the clock with the whole pause in it.
-    pub fn resume(&self) -> Result<CaptureClock> {
-        let mut resumed = false;
-        let clock = self.change(|clock| {
-            resumed = clock.is_paused();
-            clock.resume(monotonic_ns());
-        })?;
-        if resumed {
+    /// Resumes at this time and returns the clock with the whole pause in it.
+    /// Without a pause it changes nothing.
+    pub fn resume(&self, at_ns: u64) -> Result<CaptureClock> {
+        let (clock, changed) = self.change(|clock| clock.resume(at_ns))?;
+        if changed {
             self.control.capture();
         }
         Ok(clock)
     }
 
-    fn change(&self, change: impl FnOnce(&mut CaptureClock)) -> Result<CaptureClock> {
+    /// Returns the clock, and whether `change` did anything.
+    fn change(&self, change: impl FnOnce(&mut CaptureClock)) -> Result<(CaptureClock, bool)> {
         let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
         let clock = clock.as_mut().context("the recording has not started")?;
+        let was_paused = clock.is_paused();
         change(clock);
-        Ok(clock.clone())
+        Ok((clock.clone(), clock.is_paused() != was_paused))
     }
 
     /// Ends the recording now and finishes its files, which can take a moment.

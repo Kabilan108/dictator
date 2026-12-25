@@ -2,6 +2,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use ffmpeg_sys_next as ff;
+use tokio_util::sync::CancellationToken;
 
 use super::ffi::Frame;
 use super::movie::{AudioFormat, Movie, SAMPLE_RATE};
@@ -193,7 +194,10 @@ fn exports_play_for_as_long_as_the_movie() {
     ] {
         let output = directory.path().join(name);
         let mut progress = Vec::new();
-        export(&movie, format, &output, |done| progress.push(done)).unwrap();
+        export(&movie, format, &output, &CancellationToken::new(), |done| {
+            progress.push(done);
+        })
+        .unwrap();
         assert!(
             progress.is_sorted() && progress.last() == Some(&1.0),
             "{progress:?}"
@@ -216,7 +220,8 @@ fn a_failed_export_leaves_nothing_behind() {
     let not_a_movie = directory.path().join("notes.mp4");
     std::fs::write(&not_a_movie, "not a movie").unwrap();
     let output = directory.path().join("out.gif");
-    assert!(export(&not_a_movie, ExportFormat::Gif, &output, |_| {}).is_err());
+    let cancel = CancellationToken::new();
+    assert!(export(&not_a_movie, ExportFormat::Gif, &output, &cancel, |_| {}).is_err());
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
 }
 
@@ -297,4 +302,79 @@ fn only_small_pictures_prefer_the_cpu() {
     );
     assert_eq!(Encoder::order(&Encoder::ALL, (256, 256)), Encoder::ALL);
     assert_eq!(Encoder::order(&[Nvenc], (64, 64)), [Nvenc]);
+}
+
+/// Ten seconds, red then blue from 6 s, as a killed process leaves them.
+fn killed_movie(path: &Path) {
+    let tracks = [AudioFormat {
+        channels: 1,
+        title: "Microphone",
+    }];
+    let file = File::create(path).unwrap();
+    let mut movie = Movie::create(file, format(), &[Encoder::X264], None, &tracks).unwrap();
+    for tenth in 0..100 {
+        let colour = if tenth < 60 { RED } else { BLUE };
+        movie.show(&solid(colour), tenth * 100 * MS).unwrap();
+        movie
+            .hear(0, &vec![0.1; SAMPLE_RATE as usize / 10])
+            .unwrap();
+    }
+    // Dropped without `finish`: the file ends wherever writing got to.
+}
+
+#[test]
+fn a_killed_recording_is_recovered_in_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("killed.mp4");
+    killed_movie(&path);
+    let whole = std::fs::read(&path).unwrap();
+    // A write can stop anywhere, also inside the last fragment.
+    for kept in [whole.len(), whole.len() - 300] {
+        std::fs::write(&path, &whole[..kept]).unwrap();
+        let info = recover(&path).unwrap();
+        assert!(info.duration_ms >= 7_500, "{info:?}");
+        assert_eq!(info.audio[0].title.as_deref(), Some("Microphone"));
+        assert_eq!(probe(&path).unwrap(), info);
+        let frames = frames_at(&path, &[7_000, 5_950, 100, 6_050], 0).unwrap();
+        for (frame, colour) in frames.iter().zip([BLUE, RED, RED, BLUE]) {
+            assert_colour(frame, colour);
+        }
+
+        let recovered = std::fs::read(&path).unwrap();
+        assert_eq!(recover(&path).unwrap(), info);
+        assert_eq!(std::fs::read(&path).unwrap(), recovered, "kept as it is");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn recovery_leaves_finished_and_hopeless_files_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let finished = colour_movie(directory.path());
+    let hopeless = directory.path().join("hopeless.mp4");
+    std::fs::write(&hopeless, &std::fs::read(&finished).unwrap()[..60]).unwrap();
+    for (path, works) in [(&finished, true), (&hopeless, false)] {
+        let before = std::fs::read(path).unwrap();
+        assert_eq!(recover(path).is_ok(), works);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_cancelled_export_ends_at_once_and_leaves_nothing_behind() {
+    let directory = tempfile::tempdir().unwrap();
+    let movie = colour_movie(directory.path());
+    for format in [ExportFormat::Gif, ExportFormat::Webm] {
+        let output = directory.path().join("out");
+        let cancel = CancellationToken::new();
+        let mut reports = 0;
+        let result = export(&movie, format, &output, &cancel, |_| {
+            reports += 1;
+            cancel.cancel();
+        });
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(reports, 1, "nothing was done after cancelling");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 }
