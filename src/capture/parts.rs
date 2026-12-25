@@ -12,6 +12,7 @@ use super::bundle::{self, Library, Narrator};
 use super::model::Frame;
 use super::protocol::{ExportFormat, Progress};
 use super::recorder::{self, Event, Options, Outputs};
+use super::service::machine::ended_early_because;
 use super::service::ports::{
     Exporter, Movie, OnDeath, Pipeline, PipelineInput, PipelineOutput, Recorder, Recording,
     RecordingSpec, Unrecovered,
@@ -150,7 +151,8 @@ fn recovered(movie: &Path, narration: Option<&Path>) -> Result<Movie, String> {
     Ok(Movie {
         duration_ms: info.duration_ms,
         narrated,
-        warning: None,
+        unfinished: info.unfinished,
+        warnings: Vec::new(),
     })
 }
 
@@ -207,14 +209,14 @@ impl Recording for ScreenRecording {
         if let Err(error) = self.recorder.pause(at_ns) {
             tracing::warn!("the recorder did not stop on time: {error:#}");
         }
-        let warnings = |extra: Option<String>| {
+        let warnings = |ended_early: Option<&String>| {
             let mut all = self
                 .warnings
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            all.extend(extra);
-            (!all.is_empty()).then(|| all.join(" "))
+            all.extend(ended_early.map(|why| ended_early_because(why)));
+            all
         };
         let done = match self.recorder.stop() {
             Ok(done) => done,
@@ -224,7 +226,7 @@ impl Recording for ScreenRecording {
                 let saved =
                     recovered(&self.movie, self.narration.as_deref()).map_err(|_| why.clone())?;
                 return Ok(Movie {
-                    warning: warnings(Some(format!("The recording was cut short: {why}"))),
+                    warnings: warnings(Some(&why)),
                     ..saved
                 });
             }
@@ -241,7 +243,8 @@ impl Recording for ScreenRecording {
         Ok(Movie {
             duration_ms: done.duration_ms,
             narrated: done.narration.is_some(),
-            warning: warnings(None),
+            unfinished: recorder::probe(&done.movie).is_ok_and(|info| info.unfinished),
+            warnings: warnings(done.ended_early.as_ref()),
         })
     }
 

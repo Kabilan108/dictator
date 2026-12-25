@@ -36,6 +36,8 @@ pub struct Script {
     pub dies_at_once: bool,
     pub stop: Act,
     pub recover: Act,
+    /// The movie plays but cannot be finished.
+    pub no_room: bool,
     /// A failed repair is worth another try.
     pub recovers_later: bool,
     pub discard: Act,
@@ -224,7 +226,8 @@ impl Recorder for Fakes {
         Ok(Movie {
             duration_ms: 3000,
             narrated: spec.narration.is_some(),
-            warning: None,
+            unfinished: self.script().no_room,
+            warnings: Vec::new(),
         })
     }
 }
@@ -270,7 +273,8 @@ impl Recording for FakeRecording {
         Ok(Movie {
             duration_ms: 3000,
             narrated: self.spec.narration.is_some(),
-            warning: None,
+            unfinished: self.fakes.script().no_room,
+            warnings: Vec::new(),
         })
     }
 
@@ -432,4 +436,12 @@ impl Desktop for Fakes {
         self.call(format!("open {}", path.display()));
         Ok(())
     }
+}
+
+/// A folder in memory where there is one. Hand-offs wait for the disk, which
+/// takes longer than any test waits when the machine is building.
+pub fn quick_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap()
 }

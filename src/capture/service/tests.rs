@@ -8,7 +8,7 @@ use std::process::{Child, Stdio};
 use serde_json::{Value, json};
 
 use super::client::Client;
-use super::fakes::{Act, Fakes, Script, stroke};
+use super::fakes::{Act, Fakes, Script, quick_dir, stroke};
 use super::*;
 use crate::capture::clock::monotonic_ns;
 use crate::capture::protocol::{
@@ -23,9 +23,7 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
-        let rig = Self {
-            dir: tempfile::tempdir().unwrap(),
-        };
+        let rig = Self { dir: quick_dir() };
         rig.configure(json!({}));
         rig
     }
@@ -132,6 +130,7 @@ fn recording(preset: Preset, fakes: &Fakes) -> (Rig, Service, Client) {
     let mut client = rig.client();
     client.send(start(preset)).unwrap();
     wait_phase(&mut client, Phase::Recording);
+    eventually("the overlay is up", || fakes.called("show"));
     (rig, service, client)
 }
 
@@ -867,6 +866,7 @@ fn locking_child() {
 
     client.send(start(Preset::Annotate)).unwrap();
     wait_phase(&mut client, Phase::Recording);
+    eventually("input is read", || fakes.called("input resume"));
     set_locked(true);
     let state = wait_phase(&mut client, Phase::Paused);
     assert_eq!(state.actions, [Action::Stop, Action::Cancel]);
@@ -1504,4 +1504,58 @@ fn a_stop_counts_from_its_arrival_when_the_engine_is_late() {
         !fakes.called("input resume"),
         "input was read after the stop had arrived"
     );
+}
+
+#[test]
+fn a_movie_without_room_is_finished_later_and_nothing_is_repeated() {
+    let rig = Rig::new();
+    let runs = rig.path("runs");
+    let script = "echo run >> \"$1\"";
+    rig.configure(json!({
+        "meeting_command": ["/bin/sh", "-c", script, "sh", runs]
+    }));
+    let full = |script: &mut Script| script.no_room = true;
+    let service = rig.serve(&scripted(full));
+    let mut client = rig.client();
+    client.send(start(Preset::Meeting)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    client.send(STOP).unwrap();
+    let state = job_ended(&mut client);
+    let warning = state.result.unwrap().warning.unwrap();
+    assert!(warning.contains("no room to finish it"), "{warning}");
+    client
+        .send(Command::Copy)
+        .expect("it is a finished recording");
+    drop(service);
+    assert_eq!(rig.journals(), 1);
+
+    for (script, left) in [(full as fn(&mut Script), 1), (|_| {}, 0)] {
+        let fakes = scripted(script);
+        let _service = rig.serve(&fakes);
+        eventually("the movie is tried", || fakes.called("recover"));
+        eventually("the journal is up to date", || rig.journals() == left);
+        assert_eq!(rig.client().state().unwrap().phase, Phase::Idle);
+        assert!(!fakes.called("pipeline"));
+    }
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+    assert!(rig.movie().unwrap().ends_with("repaired"));
+}
+
+#[test]
+fn a_renamed_movie_without_room_is_still_found() {
+    let rig = Rig::new();
+    let service = rig.serve(&scripted(|script| script.no_room = true));
+    let mut client = rig.client();
+    client.send(start(Preset::Record)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    client.send(STOP).unwrap();
+    wait_phase(&mut client, Phase::Done);
+    let title = "kept".to_string();
+    client.send(Command::Rename { title }).unwrap();
+    drop(service);
+
+    let _service = rig.serve(&Fakes::default());
+    eventually("the journal is done with", || rig.journals() == 0);
+    let movie = std::fs::read_to_string(rig.path("rec/kept.mp4")).unwrap();
+    assert_eq!(movie, "frames finished repaired");
 }

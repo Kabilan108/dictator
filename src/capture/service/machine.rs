@@ -770,10 +770,13 @@ impl Machine {
             }
         };
         if let Some(reason) = died {
-            self.warn(format!("The recording ended early: {reason}"));
+            self.warn(ended_early_because(&reason));
         }
-        if let Some(warning) = movie.warning {
+        for warning in movie.warnings {
             self.warn(warning);
+        }
+        if movie.unfinished {
+            self.warn(UNFINISHED.to_string());
         }
         let result = CaptureResult {
             recording,
@@ -1064,6 +1067,14 @@ impl Machine {
     }
 }
 
+/// The recorder reports an early end twice, as it happens and with the movie.
+/// Saying it the same way both times shows it once.
+pub fn ended_early_because(reason: &str) -> String {
+    format!("The recording ended early: {reason}")
+}
+
+pub const UNFINISHED: &str = "The movie plays, but there was no room to finish it. \
+                              That is done at a later start of the service";
 const HELD: &str = "It was paused when the session locked or went to sleep";
 const CLIPBOARD_FAILED: &str = "The clipboard was not set";
 const BUNDLE_CANCELLED: &str = "The bundle was not built because it was cancelled";

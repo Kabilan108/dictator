@@ -18,7 +18,8 @@ use super::gate::{Arrival, Door, Gate};
 use super::jobs::{self, Failure};
 use super::journal::{Content, Entry, Journals, Reached};
 use super::machine::{
-    After, Effect, Info, JobContext, JobId, JobOutput, Machine, Now, Recovered, Run, sentences,
+    After, Effect, Info, JobContext, JobId, JobOutput, Machine, Now, Recovered, Run, UNFINISHED,
+    sentences,
 };
 use super::naming;
 use super::ports::{
@@ -127,6 +128,7 @@ pub(super) struct Recovery {
     recovered: Recovered,
     /// Still needed when the meeting command has yet to run.
     entry: Option<Entry>,
+    unpolished: Option<Entry>,
     finished: Finished,
 }
 
@@ -168,6 +170,8 @@ pub(super) struct Engine {
     entry: Option<Entry>,
     /// The recording on show, while it is done.
     finished: Option<Finished>,
+    /// Its journal, when only the movie is left to finish.
+    unpolished: Option<Entry>,
     /// Journals of starts cancelled before their recorder answered.
     cancelled: Vec<(Run, Entry)>,
     /// Cancelled with the picking, starting or analysing under way.
@@ -214,6 +218,7 @@ impl Engine {
             active: None,
             entry: None,
             finished: None,
+            unpolished: None,
             cancelled: Vec::new(),
             interrupt: CancellationToken::new(),
             closing: CancellationToken::new(),
@@ -472,6 +477,7 @@ impl Engine {
                 }
                 self.entry = recovery.entry;
                 self.finished = Some(recovery.finished);
+                self.unpolished = recovery.unpolished;
                 self.machine.recovered(recovery.recovered)
             }
             Msg::Recovered(Ok(None)) => Vec::new(),
@@ -518,6 +524,7 @@ impl Engine {
         let run = self.machine.run();
         match effect {
             Effect::Pick(request) => {
+                self.unpolished = None;
                 self.interrupt = CancellationToken::new();
                 let (picker, cancel) = (Arc::clone(&self.parts.picker), self.interrupt.clone());
                 self.work(
@@ -569,11 +576,7 @@ impl Engine {
                     })?;
                 }
             }
-            Effect::Settle => {
-                if let Some(entry) = self.entry.take() {
-                    entry.remove();
-                }
-            }
+            Effect::Settle => self.settle(),
             Effect::Job {
                 id,
                 kind,
@@ -594,7 +597,7 @@ impl Engine {
                 if let Some(finished) = &mut self.finished {
                     finished.spec.movie.clone_from(&renamed);
                 }
-                if let Some(entry) = &mut self.entry {
+                if let Some(entry) = self.entry.as_mut().or(self.unpolished.as_mut()) {
                     entry.journal.spec.movie.clone_from(&renamed);
                     entry.save_or_warn();
                 }
@@ -823,6 +826,7 @@ impl Engine {
                 }
             }
             if over.is_cancelled() {
+                let _ = tx.send(Msg::Shown(run, warnings, Ok(())));
                 return;
             }
             let setup = OverlaySetup {
@@ -840,13 +844,14 @@ impl Engine {
     }
 
     fn shown(&mut self, warnings: Vec<String>, shown: Result<(), String>) -> Vec<Effect> {
+        for warning in warnings {
+            self.machine.warn(warning);
+        }
+        // Stopped before it was up.
         let Some(active) = &mut self.active else {
             return Vec::new();
         };
         active.settled = true;
-        for warning in warnings {
-            self.machine.warn(warning);
-        }
         if self.gate.with(|_| ()).is_some() {
             self.warn_unguarded();
         }
@@ -893,9 +898,6 @@ impl Engine {
             let collected = gate.take().map(|input| input.stop(&events_clock));
             let _ = reply.send((strokes, collected.unwrap_or_default()));
         });
-        entry.journal.after = after;
-        entry.journal.strokes = active.strokes;
-        entry.save_or_warn();
         let spec = entry.journal.spec.clone();
         let recorder = Arc::clone(&self.parts.recorder);
         let recording = active.recording;
@@ -934,6 +936,12 @@ impl Engine {
             },
             move |stopped| Msg::Stopped(run, stopped),
         );
+        // Last, because a busy disk must not hold up any of that.
+        if let Some(entry) = &mut self.entry {
+            entry.journal.after = after;
+            entry.journal.strokes = active.strokes;
+            entry.save_or_warn();
+        }
     }
 
     /// Puts a finished movie on record before anything else is tried.
@@ -1098,7 +1106,7 @@ impl Engine {
 
     /// On an error the journal stays where it was, for another try.
     fn record_hand_off(&mut self, context: &JobContext) -> Result<Entry, String> {
-        let mut entry = match self.entry.take() {
+        let mut entry = match self.entry.take().or_else(|| self.unpolished.take()) {
             Some(entry) => entry,
             None => {
                 let finished = self
@@ -1132,7 +1140,11 @@ impl Engine {
         finished: Result<JobOutput, Failure>,
     ) -> Vec<Effect> {
         if let Some(entry) = entry {
-            entry.remove();
+            let shown = matches!(&self.finished, Some(finished) if finished.spec.id == entry.journal.spec.id);
+            let left = entry.retire();
+            if shown {
+                self.unpolished = left;
+            }
         }
         if let Err(Failure { message, .. }) = &finished {
             warn!(recording = %recording.display(), "a capture job failed: {message}");
@@ -1251,10 +1263,10 @@ impl Engine {
             let nothing_left = match entry.journal.reached {
                 Reached::Recording => entry.journal.content() == Content::None,
                 Reached::Finished => entry.journal.after == After::Keep,
-                Reached::HandingOff | Reached::Discarded => false,
+                Reached::HandingOff | Reached::Unpolished | Reached::Discarded => false,
             };
             if nothing_left {
-                entry.remove();
+                entry.retire();
             } else {
                 entry.journal.clean = true;
                 entry.save_or_warn();
@@ -1264,7 +1276,7 @@ impl Engine {
 
     fn settle(&mut self) {
         if let Some(entry) = self.entry.take() {
-            entry.remove();
+            self.unpolished = entry.retire();
         }
     }
 }
@@ -1346,6 +1358,10 @@ fn recover(
     cancel: &CancellationToken,
 ) -> Result<Option<Recovery>, String> {
     let spec = entry.journal.spec.clone();
+    if entry.journal.reached == Reached::Unpolished {
+        polish(parts, entry);
+        return Ok(None);
+    }
     match entry.journal.content() {
         Content::Some => {}
         // A finished hand-off may well have moved it.
@@ -1407,7 +1423,8 @@ fn recover(
     let movie = entry.journal.movie.clone().unwrap_or(Movie {
         duration_ms: 0,
         narrated: false,
-        warning: None,
+        unfinished: false,
+        warnings: Vec::new(),
     });
 
     let mut warnings = vec![if entry.journal.clean {
@@ -1415,7 +1432,10 @@ fn recover(
     } else {
         "Recovered after the capture service stopped unexpectedly".to_string()
     }];
-    warnings.extend(movie.warning.clone());
+    warnings.extend(movie.warnings.clone());
+    if movie.unfinished {
+        warnings.push(UNFINISHED.to_string());
+    }
     if cut_short && entry.journal.after == After::Bundle {
         warnings.push(
             if entry.journal.collected.is_some() {
@@ -1508,13 +1528,42 @@ fn recover(
         return Ok(Some(Recovery {
             recovered,
             entry: Some(entry),
+            unpolished: None,
             finished,
         }));
     }
-    entry.remove();
+    let entry = entry.retire();
     Ok(Some(Recovery {
         recovered,
         entry: None,
+        unpolished: entry,
         finished,
     }))
+}
+
+/// Finishes a movie that had no room before. The recording was shown, bundled
+/// and handed over long ago, so nobody is told.
+fn polish(parts: &Parts, mut entry: Entry) {
+    let spec = entry.journal.spec.clone();
+    match entry.journal.content() {
+        Content::Some if entry.journal.attempts < MAX_RECOVERIES => {}
+        Content::Unreachable => return,
+        // It is gone, or finishing it crashes. It plays as it is.
+        _ => return entry.remove(),
+    }
+    entry.journal.attempts += 1;
+    entry.save_or_warn();
+    match attempt(|| parts.recorder.recover(&spec).map_err(|error| error.message)) {
+        Ok(movie) => {
+            entry.journal.movie = Some(movie);
+            if entry.retire().is_none() {
+                info!(recording = %spec.movie.display(), "finished a movie that had no room");
+            }
+        }
+        Err(error) => {
+            entry.journal.attempts = 0;
+            entry.save_or_warn();
+            warn!(recording = %spec.movie.display(), "a movie is still unfinished: {error}");
+        }
+    }
 }

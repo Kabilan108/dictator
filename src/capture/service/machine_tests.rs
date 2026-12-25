@@ -37,7 +37,8 @@ fn movie() -> Result<(Movie, PathBuf, u64), String> {
     let movie = Movie {
         duration_ms: 4000,
         narrated: true,
-        warning: None,
+        unfinished: false,
+        warnings: Vec::new(),
     };
     Ok((movie, "/rec/demo.mp4".into(), 99))
 }

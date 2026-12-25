@@ -85,9 +85,14 @@ pub struct Movie {
     pub duration_ms: u64,
     /// Whether [`RecordingSpec::narration`] was written and has sound.
     pub narrated: bool,
-    /// Something was left out, such as a microphone that went away.
+    /// It plays, but there was no room to finish it. [`Recorder::recover`]
+    /// does so later.
     #[serde(default)]
-    pub warning: Option<String>,
+    pub unfinished: bool,
+    /// What was left out, such as a microphone that went away, and why it
+    /// ended before it was asked to.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Called at most once, when a recording ends without being asked to.

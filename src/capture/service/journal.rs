@@ -31,6 +31,9 @@ pub enum Reached {
     Finished,
     /// The meeting command was started, and may have done its work.
     HandingOff,
+    /// Everything is done, but the movie is still to be finished once there is
+    /// room.
+    Unpolished,
     /// The user cancelled it. All that is left is to delete it.
     Discarded,
 }
@@ -182,6 +185,31 @@ impl Entry {
         }
     }
 
+    /// The recording is dealt with. Its journal goes, unless the movie is
+    /// still to be finished.
+    pub fn retire(mut self) -> Option<Self> {
+        let unfinished = matches!(&self.journal.movie, Some(movie) if movie.unfinished);
+        if !unfinished || self.journal.content() == Content::None {
+            self.remove();
+            return None;
+        }
+        self.journal.reached = Reached::Unpolished;
+        self.journal.attempts = 0;
+        self.journal.collected = None;
+        self.save_or_warn();
+        self.forget_narration();
+        Some(self)
+    }
+
+    fn forget_narration(&self) {
+        match fs::remove_file(self.folder.join(NARRATION)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                warn!(%error, folder = %self.folder.display(), "failed to delete a narration");
+            }
+            _ => {}
+        }
+    }
+
     /// Stops trying to recover this one. The journal stays to say where the
     /// movie is, without the keys and the voice, which nobody will use.
     pub fn abandon(mut self) {
@@ -197,12 +225,7 @@ impl Entry {
             self.remove();
             return;
         }
-        match fs::remove_file(self.folder.join(NARRATION)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                warn!(%error, folder = %self.folder.display(), "failed to delete a narration");
-            }
-            _ => {}
-        }
+        self.forget_narration();
     }
 }
 
