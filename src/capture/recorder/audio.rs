@@ -288,6 +288,9 @@ pub(super) struct Aligned {
     /// The stream the last placed chunk came from, and when it began. The first
     /// chunk of a stream is placed exactly rather than nudged.
     placed: Option<(u32, i64)>,
+    /// Sound was left out since the last that was placed. What follows is placed
+    /// exactly: the gap is no drift, however small.
+    cut: bool,
     ready: VecDeque<f32>,
     /// Samples per channel taken out so far.
     taken: u64,
@@ -310,6 +313,7 @@ impl Aligned {
             waiting: VecDeque::new(),
             waiting_samples: 0,
             placed: None,
+            cut: false,
             ready: VecDeque::new(),
             taken: 0,
         }
@@ -398,7 +402,7 @@ impl Aligned {
             })
             .map_or(began, |(_, before)| began.min(before));
         let samples = &next.chunk.samples;
-        let mut exactly = self.placed.is_none_or(|(last, _)| last != stream);
+        self.cut |= self.placed.is_none_or(|(last, _)| last != stream);
         self.placed = Some((stream, began));
 
         let block = BLOCK * self.channels;
@@ -411,21 +415,24 @@ impl Aligned {
                 .map(|at| ns_to_samples(at) as i64);
             match (position, run) {
                 (Some(position), None) => run = Some((position, from)),
-                (None, Some((position, start))) => {
-                    self.append(position, &samples[start..from], exactly);
-                    exactly = false;
+                (None, before) => {
+                    if let Some((position, start)) = before {
+                        self.append(position, &samples[start..from]);
+                    }
+                    self.cut = true;
                     run = None;
                 }
                 _ => {}
             }
         }
         if let Some((position, start)) = run {
-            self.append(position, &samples[start..], exactly);
+            self.append(position, &samples[start..]);
         }
     }
 
     /// Adds samples that belong at `position`.
-    fn append(&mut self, position: i64, samples: &[f32], exactly: bool) {
+    fn append(&mut self, position: i64, samples: &[f32]) {
+        let exactly = std::mem::take(&mut self.cut);
         let end = self.end() as i64;
         let ahead = position - end;
         let count = samples.len() / self.channels;
@@ -450,6 +457,15 @@ impl Aligned {
     pub fn pad_to(&mut self, end: u64) {
         let missing = end.saturating_sub(self.end()) as usize * self.channels;
         self.ready.extend(std::iter::repeat_n(0.0, missing));
+    }
+
+    /// Drops the samples from `end` on that were not taken out yet.
+    pub fn take_back(&mut self, end: u64) {
+        let keep = end.saturating_sub(self.taken) as usize * self.channels;
+        if keep < self.ready.len() {
+            self.ready.truncate(keep);
+            self.cut = true;
+        }
     }
 
     /// Takes the samples up to `end`, all of which must be there.

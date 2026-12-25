@@ -314,10 +314,6 @@ impl Input {
         Ok(ends.into_iter().map(|end| end.max(0) as u64).collect())
     }
 
-    pub fn is_picture(&self, packet: &Packet) -> bool {
-        packet.stream() == self.video
-    }
-
     /// Whether a packet has nothing from after `until_ns`, once a picture is
     /// shown no longer than to there.
     pub fn trim(&self, packet: &mut Packet, until_ns: u64) -> bool {
@@ -330,6 +326,17 @@ impl Input {
         // The codec spreads each stretch of sound over two packets, so one
         // tells of as much sound again after its own.
         packet.pts() + 2 * packet.duration() <= until
+    }
+
+    /// The sound tracks, in the order of the movie's own list of them.
+    pub fn sounds(&self) -> Vec<usize> {
+        (0..self.stream_count())
+            .filter(|&index| {
+                // SAFETY: the stream belongs to the open context.
+                let kind = unsafe { (*(*self.stream(index)).codecpar).codec_type };
+                kind == ff::AVMediaType::AVMEDIA_TYPE_AUDIO
+            })
+            .collect()
     }
 
     /// When a packet of this input ends, in milliseconds.

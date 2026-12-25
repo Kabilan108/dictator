@@ -8,10 +8,7 @@ use ffmpeg_sys_next as ff;
 
 use super::cuda::Cuda;
 use super::disk::Storage;
-use super::ffi::{
-    Codec, Frame, Mark, NS_TIME_BASE, Options, Output, Packet, VIDEO_TIME_BASE, check, quiet_log,
-    rescale,
-};
+use super::ffi::{Codec, Frame, Mark, Options, Output, Packet, check, quiet_log, to_pts};
 use super::gpu::GpuPicture;
 use super::video::{Encoder, VideoEncoder, VideoFormat};
 
@@ -37,6 +34,17 @@ pub(super) struct Movie {
     /// late can still take them back. The last waits for the next picture,
     /// which decides how long it is shown.
     held: VecDeque<Packet>,
+    /// Everything since the last key frame in the file, from which the last
+    /// picture can be had again.
+    group: VecDeque<Packet>,
+    /// The last picture in the file, once nothing else is left of it. A movie
+    /// has no gaps, so it is shown again until the next one.
+    rest: Option<Frame>,
+    /// When the pictures inside the encoder are to be shown, unless they were
+    /// taken back.
+    encoding: VecDeque<Option<i64>>,
+    /// The encoder's own clock, which only ever goes forward.
+    encoder_pts: i64,
     last_pts: Option<i64>,
     /// Up to when pictures are in the file.
     written_pts: i64,
@@ -76,6 +84,10 @@ impl Movie {
             video,
             video_stream,
             held: VecDeque::new(),
+            group: VecDeque::new(),
+            rest: None,
+            encoding: VecDeque::new(),
+            encoder_pts: 0,
             last_pts: None,
             written_pts: 0,
             audio,
@@ -100,23 +112,35 @@ impl Movie {
 
     /// Shows `picture` from `at_ns` of capture time until the next one.
     pub fn show(&mut self, picture: &Frame, at_ns: u64) -> Result<()> {
-        let mut pts = to_pts(at_ns);
+        self.hold_last(at_ns)?;
+        self.show_at(picture, to_pts(at_ns))
+    }
+
+    fn show_at(&mut self, picture: &Frame, mut pts: i64) -> Result<()> {
         if let Some(last) = self.last_pts {
-            // A frame can be stamped with a refresh still to come; one right
-            // after a pause can then map to the same moment or just before.
+            // One right after a pause can map to the same moment, and after a
+            // pause that came too late to take pictures back, to before them.
             pts = pts.max(last + 1);
+            self.encoder_pts += pts - last;
         }
         self.last_pts = Some(pts);
         self.pictures += 1;
-        self.video.encode(picture, pts)?;
+        self.encoding.push_back(Some(pts));
+        self.video.encode(picture, self.encoder_pts)?;
         self.drain_video()
     }
 
     fn drain_video(&mut self) -> Result<()> {
-        while let Some(packet) = self.video.receive()? {
+        while let Some(mut packet) = self.video.receive()? {
+            let Some(pts) = self.encoding.pop_front().flatten() else {
+                continue;
+            };
+            packet.set_pts(pts);
             if let Some(last) = self.held.back_mut() {
-                last.set_duration(packet.pts() - last.pts());
+                last.set_duration(pts - last.pts());
             }
+            self.rest = None;
+            self.group.push_back(packet.share()?);
             self.held.push_back(packet);
         }
         Ok(())
@@ -134,7 +158,18 @@ impl Movie {
 
     fn write_next(&mut self) -> Result<()> {
         if let Some(packet) = self.held.pop_front() {
+            if packet.is_key() {
+                while self
+                    .group
+                    .front()
+                    .is_some_and(|old| old.pts() < packet.pts())
+                {
+                    self.group.pop_front();
+                }
+            }
             self.written_pts = packet.pts() + packet.duration();
+            // Nothing can go before the end of what is in the file.
+            self.last_pts = self.last_pts.max(Some(self.written_pts - 1));
             self.output.write_now(self.video_stream, &packet)?;
         }
         Ok(())
@@ -144,24 +179,44 @@ impl Movie {
     /// Another picture can follow.
     pub fn take_back(&mut self, end_ns: u64) {
         let end = to_pts(end_ns);
+        let mut taken = 0;
+        for pts in &mut self.encoding {
+            taken += u64::from(pts.take_if(|pts| *pts >= end).is_some());
+        }
         while self.held.back().is_some_and(|last| last.pts() >= end) {
             self.held.pop_back();
-            self.pictures -= 1;
+            self.group.pop_back();
+            taken += 1;
+        }
+        if taken > 0 {
+            self.pictures -= taken;
             // What comes next cannot build on a picture that is gone.
             self.video.restart();
         }
-        self.last_pts = self.last_pts.map(|last| last.min(end - 1));
+        // The next picture follows the last one left; what is in the file
+        // stays, and nothing can go before its end.
+        let left = self.encoding.iter().rev().find_map(|pts| *pts);
+        let left = left.or(self.held.back().map(Packet::pts));
+        self.last_pts = Some(left.unwrap_or(self.written_pts - 1));
     }
 
-    /// The last picture is still to be written, and can be shown for as long as
-    /// it takes.
-    pub fn is_open_ended(&self) -> bool {
-        !self.held.is_empty()
+    /// Goes on showing the last picture there is up to `end_ns`.
+    pub fn hold_last(&mut self, end_ns: u64) -> Result<()> {
+        // While the last picture is not in the file, its end is still open.
+        let is_written = self.held.is_empty() && !self.group.is_empty();
+        if is_written && self.written_pts < to_pts(end_ns) {
+            let picture = match self.rest.take() {
+                Some(picture) => picture,
+                None => self.video.decode_last(self.group.iter())?,
+            };
+            self.show_at(&picture, self.written_pts)?;
+        }
+        Ok(())
     }
 
-    /// Up to when the file has pictures already.
-    pub fn written_ns(&self) -> u64 {
-        rescale(self.written_pts, VIDEO_TIME_BASE, NS_TIME_BASE) as u64
+    /// The file has pictures that are shown after `end_ns`.
+    pub fn is_past(&self, end_ns: u64) -> bool {
+        self.written_pts > to_pts(end_ns)
     }
 
     /// Appends interleaved samples to an audio track.
@@ -170,13 +225,20 @@ impl Movie {
     }
 
     /// Puts everything up to `end_ns` of capture time in the file, before a
-    /// pause. The next picture comes at that time or later.
-    pub fn flush(&mut self, end_ns: u64) -> Result<()> {
+    /// pause. The next picture comes at that time or later. `last` is the last
+    /// picture before the pause, if it is still at hand.
+    pub fn flush(&mut self, end_ns: u64, last: Option<&Frame>) -> Result<()> {
         self.release_held(end_ns)?;
         // Before that the file has no header, which describes every track.
         if self.pictures > 0 && self.audio.iter().all(|track| track.written) {
             self.output.end_fragment()?;
         }
+        // Now there is time to have it ready for when recording goes on.
+        self.rest = match last {
+            Some(last) => Some(last.share()?),
+            None if self.group.is_empty() => None,
+            None => Some(self.video.decode_last(self.group.iter())?),
+        };
         Ok(())
     }
 
@@ -199,31 +261,30 @@ impl Movie {
     }
 
     /// Writes what is left from before `end_ns` but leaves the file in
-    /// fragments, and tells where they are.
-    pub fn finish_in_fragments(mut self, end_ns: u64) -> Vec<Mark> {
-        let written = self
-            .write_the_rest(end_ns)
-            .and_then(|()| self.output.end_fragment());
-        if let Err(err) = written {
-            // Then the file ends with an earlier fragment.
-            tracing::warn!(err = %err, "the end of a movie was not written");
-        }
-        self.output.marks().to_vec()
+    /// fragments. Tells where they are, and what went wrong, which only costs
+    /// what it concerns.
+    pub fn finish_in_fragments(mut self, end_ns: u64) -> (Vec<Mark>, Result<()>) {
+        let written = self.write_the_rest(end_ns);
+        let ended = self.output.end_fragment();
+        (self.output.marks().to_vec(), written.and(ended))
     }
 
+    #[cfg(test)]
+    pub fn finish_encoder(&mut self) {
+        self.video.finish().unwrap();
+        self.drain_video().unwrap();
+    }
+
+    /// Does as much of it as works, and returns the first error.
     fn write_the_rest(&mut self, end_ns: u64) -> Result<()> {
-        self.video.finish()?;
-        self.drain_video()?;
-        self.release_held(end_ns)?;
+        let mut result = self.video.finish().and_then(|()| self.drain_video());
+        // An encoder that failed does not make its earlier pictures worse.
+        result = result.and(self.release_held(end_ns));
         for track in &mut self.audio {
-            track.finish(&mut self.output)?;
+            result = result.and(track.finish(&mut self.output));
         }
-        Ok(())
+        result
     }
-}
-
-fn to_pts(ns: u64) -> i64 {
-    rescale(ns as i64, NS_TIME_BASE, VIDEO_TIME_BASE)
 }
 
 struct AudioTrack {

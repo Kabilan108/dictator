@@ -2,7 +2,7 @@
 
 use std::ptr;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ffmpeg_sys_next as ff;
 use tracing::{info, warn};
 
@@ -66,6 +66,7 @@ pub(super) struct VideoEncoder {
     /// Between the captured pixels and what the encoder takes, if they differ.
     converter: Option<Converter>,
     last_key: Option<i64>,
+    pixels: ff::AVPixelFormat,
 }
 
 struct Converter {
@@ -210,6 +211,7 @@ impl VideoEncoder {
             codec,
             converter,
             last_key: None,
+            pixels: format.pixels,
         })
     }
 
@@ -240,6 +242,70 @@ impl VideoEncoder {
     /// Makes the next picture one that needs no other.
     pub fn restart(&mut self) {
         self.last_key = None;
+    }
+
+    /// The last picture of `packets`, which this encoder made and which begin
+    /// with a key frame, ready to be encoded again.
+    pub fn decode_last<'a>(&self, packets: impl Iterator<Item = &'a Packet>) -> Result<Frame> {
+        let mut last = None;
+        // SAFETY: the encoder is open, so it can describe what it makes, and
+        // the decoder is ours.
+        unsafe {
+            let decoder = ff::avcodec_find_decoder((*self.codec.as_ptr()).codec_id);
+            if decoder.is_null() {
+                bail!("this FFmpeg cannot decode H.264");
+            }
+            let mut codec = Codec::alloc(decoder)?;
+            let mut parameters = ff::avcodec_parameters_alloc();
+            let described = check(
+                ff::avcodec_parameters_from_context(parameters, self.codec.as_ptr()),
+                "describe the video",
+            )
+            .and_then(|_| {
+                (*parameters).format = ff::AVPixelFormat::AV_PIX_FMT_NONE as i32;
+                check(
+                    ff::avcodec_parameters_to_context(codec.as_ptr(), parameters),
+                    "describe the video",
+                )
+            });
+            ff::avcodec_parameters_free(&mut parameters);
+            described?;
+            codec.open(decoder, &Options::default(), "open the video decoder")?;
+            for packet in packets.map(Some).chain([None]) {
+                let packet = packet.map_or(ptr::null_mut(), Packet::as_ptr);
+                check(
+                    ff::avcodec_send_packet(codec.as_ptr(), packet),
+                    "decode a picture",
+                )?;
+                loop {
+                    let frame = Frame::new()?;
+                    if ff::avcodec_receive_frame(codec.as_ptr(), frame.as_ptr()) < 0 {
+                        break;
+                    }
+                    last = Some(frame);
+                }
+            }
+        }
+        let decoded = last.context("there is no picture to decode")?;
+        let mut picture = Frame::video(decoded.width(), decoded.height(), self.pixels)?;
+        Scaler::new(CONVERT_THREADS)?.convert(&decoded, &mut picture)?;
+        if !self.on_gpu {
+            return Ok(picture);
+        }
+        let uploaded = Frame::new()?;
+        // SAFETY: an encoder on the GPU carries the pool its pictures fit in.
+        unsafe {
+            let pool = (*self.codec.as_ptr()).hw_frames_ctx;
+            check(
+                ff::av_hwframe_get_buffer(pool, uploaded.as_ptr(), 0),
+                "get a GPU picture",
+            )?;
+            check(
+                ff::av_hwframe_transfer_data(uploaded.as_ptr(), picture.as_ptr(), 0),
+                "upload a picture",
+            )?;
+        }
+        Ok(uploaded)
     }
 
     pub fn finish(&mut self) -> Result<()> {

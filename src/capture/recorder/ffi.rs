@@ -44,6 +44,11 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+/// Capture time on the movie's video clock.
+pub(super) fn to_pts(ns: u64) -> i64 {
+    rescale(ns as i64, NS_TIME_BASE, VIDEO_TIME_BASE)
+}
+
 pub(super) fn check(code: c_int, what: &str) -> Result<c_int> {
     if code >= 0 {
         return Ok(code);
@@ -238,6 +243,32 @@ impl Packet {
     pub fn pts(&self) -> i64 {
         // SAFETY: the packet is valid.
         unsafe { (*self.0).pts }
+    }
+
+    /// Another reference to the same data.
+    pub fn share(&self) -> Result<Self> {
+        let copy = Self::new()?;
+        // SAFETY: both packets are valid and `copy` is empty.
+        check(
+            unsafe { ff::av_packet_ref(copy.0, self.0) },
+            "share a packet",
+        )?;
+        Ok(copy)
+    }
+
+    /// Moves the packet in time.
+    pub fn set_pts(&mut self, pts: i64) {
+        // SAFETY: the packet is valid. Without reordered pictures both times
+        // are the same.
+        unsafe {
+            (*self.0).pts = pts;
+            (*self.0).dts = pts;
+        }
+    }
+
+    pub fn is_key(&self) -> bool {
+        // SAFETY: the packet is valid.
+        unsafe { (*self.0).flags & ff::AV_PKT_FLAG_KEY != 0 }
     }
 
     pub fn duration(&self) -> i64 {
@@ -483,23 +514,37 @@ pub(super) struct Output {
 unsafe impl Send for Output {}
 
 /// The end of a fragment, up to which the file is whole.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Mark {
     pub length: u64,
-    /// Every stream has all it had up to this time.
-    pub all_ns: u64,
-    /// No stream has anything from after this time.
-    pub none_after_ns: u64,
-    pub pictures: u64,
+    /// Up to when there are pictures, in [`VIDEO_TIME_BASE`].
+    pub picture_end: i64,
+    /// Up to when every sound track has sound; `u64::MAX` without any.
+    pub sound_ns: u64,
+    /// No sound track tells of anything from after this time.
+    pub no_sound_after_ns: u64,
+}
+
+impl Mark {
+    /// The file has all there is from before `end_ns`.
+    pub fn covers(&self, end_ns: u64) -> bool {
+        self.picture_end >= to_pts(end_ns) && self.sound_ns >= end_ns
+    }
+
+    /// The file has nothing from `end_ns` on.
+    pub fn is_within(&self, end_ns: u64) -> bool {
+        // Sound times are rounded to a nanosecond.
+        self.picture_end <= to_pts(end_ns) && self.no_sound_after_ns <= end_ns + 1
+    }
 }
 
 /// What a file in fragments was given so far.
 #[derive(Clone, Debug, Default)]
 struct Written {
-    /// Up to when, for each stream.
-    all_ns: Vec<u64>,
-    none_after_ns: u64,
-    pictures: u64,
+    picture_end: i64,
+    /// Up to when each sound track goes, by stream.
+    sounds_ns: Vec<Option<u64>>,
+    no_sound_after_ns: u64,
 }
 
 /// A muxer's view of a [`DiskFile`]: it seeks back to fill in sizes.
@@ -673,6 +718,9 @@ impl Output {
         })?;
         // SAFETY: the I/O context is ours.
         unsafe { ff::avio_flush((*self.context).pb) };
+        self.written.sounds_ns = (0..self.time_bases.len())
+            .map(|stream| (!self.is_video(stream)).then_some(0))
+            .collect();
         // That much is no movie yet, so nothing to fall back on.
         self.sink.marked = self.sink.length;
         Ok(())
@@ -696,18 +744,17 @@ impl Output {
     pub fn write_now(&mut self, stream: usize, packet: &Packet) -> Result<()> {
         // A packet that ends a fragment is the first of the next one.
         let before = self.written.clone();
-        let to_ns = |pts| rescale(pts, self.time_bases[stream], NS_TIME_BASE).max(0) as u64;
         let end = packet.pts() + packet.duration();
-        self.written.all_ns.resize(self.time_bases.len(), 0);
-        self.written.all_ns[stream] = to_ns(end);
-        // Sound is spread over two packets, so one tells of the next stretch.
-        let tells_until = if self.is_video(stream) {
-            self.written.pictures += 1;
-            end
+        if self.is_video(stream) {
+            self.written.picture_end = rescale(end, self.time_bases[stream], VIDEO_TIME_BASE);
         } else {
-            end + packet.duration()
-        };
-        self.written.none_after_ns = self.written.none_after_ns.max(to_ns(tells_until));
+            let to_ns = |pts| rescale(pts, self.time_bases[stream], NS_TIME_BASE).max(0) as u64;
+            self.written.sounds_ns[stream] = Some(to_ns(end));
+            // The codec spreads sound over two packets, so one tells of the
+            // next stretch too.
+            let told = to_ns(end + packet.duration());
+            self.written.no_sound_after_ns = self.written.no_sound_after_ns.max(told);
+        }
         self.address(stream, packet);
         self.write_through(packet.0, &before)
     }
@@ -722,6 +769,12 @@ impl Output {
 
     /// Ends the current fragment here. Every stream must have had a packet.
     pub fn end_fragment(&mut self) -> Result<()> {
+        if self.marks.is_empty() {
+            // The first flush only writes the header. Without a fragment that
+            // is no movie, so it is no mark either.
+            self.hand_over(ptr::null_mut())?;
+            self.sink.marked = self.sink.length;
+        }
         let written = self.written.clone();
         self.write_through(ptr::null_mut(), &written)
     }
@@ -729,6 +782,29 @@ impl Output {
     /// Hands a packet to the muxer. If that puts a fragment in the file, it
     /// holds what was `written`.
     fn write_through(&mut self, packet: *mut ff::AVPacket, written: &Written) -> Result<()> {
+        self.hand_over(packet)?;
+        if self.sink.length != self.sink.marked {
+            self.sink.marked = self.sink.length;
+            if let Some(file) = &self.sink.file {
+                file.mark(self.sink.length);
+            }
+            self.marks.push(Mark {
+                length: self.sink.length,
+                picture_end: written.picture_end,
+                sound_ns: written
+                    .sounds_ns
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .min()
+                    .unwrap_or(u64::MAX),
+                no_sound_after_ns: written.no_sound_after_ns,
+            });
+        }
+        Ok(())
+    }
+
+    fn hand_over(&mut self, packet: *mut ff::AVPacket) -> Result<()> {
         if self.ended {
             bail!("the movie has ended");
         }
@@ -741,18 +817,6 @@ impl Output {
             result.min((*(*self.context).pb).error)
         };
         check(result, "write the movie")?;
-        if self.sink.length != self.sink.marked {
-            self.sink.marked = self.sink.length;
-            if let Some(file) = &self.sink.file {
-                file.mark(self.sink.length);
-            }
-            self.marks.push(Mark {
-                length: self.sink.length,
-                all_ns: written.all_ns.iter().copied().min().unwrap_or(0),
-                none_after_ns: written.none_after_ns,
-                pictures: written.pictures,
-            });
-        }
         Ok(())
     }
 
