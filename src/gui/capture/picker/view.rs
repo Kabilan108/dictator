@@ -13,6 +13,7 @@ use crate::capture::protocol::TargetKind;
 /// The veil over what is not chosen.
 const DIM: f32 = 0.42;
 const CROSSHAIR: f32 = 0.45;
+const CROSSHAIR_EDGE: f32 = 0.3;
 const RING: f32 = 2.0;
 /// The dark line outside the ring, so it reads on white too.
 const RING_EDGE: f32 = 0.55;
@@ -132,7 +133,7 @@ fn handles(p: Paint, [x, y, w, h]: [f32; 4]) -> Vec<El> {
     squares
 }
 
-fn crosshair(p: Paint, grid: &Grid, at: [i32; 2], [w, h]: [f32; 2]) -> [El; 2] {
+fn crosshair(p: Paint, grid: &Grid, at: [i32; 2], [w, h]: [f32; 2]) -> [El; 4] {
     let full = grid.full();
     // The last grid line is the output's edge; its pixel is the one before.
     let [x, y, ..] = grid.local(Px {
@@ -141,18 +142,21 @@ fn crosshair(p: Paint, grid: &Grid, at: [i32; 2], [w, h]: [f32; 2]) -> [El; 2] {
         w: 0,
         h: 0,
     });
-    let line = p.k.c.white.alpha(CROSSHAIR);
+    let line = |key: &'static str, [x, y, w, h]: [f32; 4], ink: Color| {
+        el().key(key)
+            .absolute(x, y)
+            .size(w, h)
+            .fill(ink)
+            .a11y_hidden()
+    };
+    let light = p.k.c.white.alpha(CROSSHAIR);
+    // A window under the pointer is not dimmed, and may be white.
+    let dark = p.k.c.black.alpha(CROSSHAIR_EDGE);
     [
-        el().key("cross-x")
-            .absolute(x, 0.0)
-            .size(p.hair, h)
-            .fill(line)
-            .a11y_hidden(),
-        el().key("cross-y")
-            .absolute(0.0, y)
-            .size(w, p.hair)
-            .fill(line)
-            .a11y_hidden(),
+        line("cross-x-edge", [x + p.hair, 0.0, p.hair, h], dark),
+        line("cross-y-edge", [0.0, y + p.hair, w, p.hair], dark),
+        line("cross-x", [x, 0.0, p.hair, h], light),
+        line("cross-y", [0.0, y, w, p.hair], light),
     ]
 }
 
@@ -237,32 +241,47 @@ fn label_pill(
     words.child(text(&pixels).font(figures).color(ink).w(pixels_w).nowrap())
 }
 
-/// Where a label goes: centred on the target, or outside it beside a point,
-/// on the other side of that point where the output ends.
+/// Where a label goes: centred on the target, or outside it beside a point.
+/// In a corner of the output it moves along the target's edge, and covers the
+/// target only when there is no room around it.
 fn place_label(
     [x, y, w, h]: [f32; 4],
     [lw, lh]: [f32; 2],
     [sw, sh]: [f32; 2],
     beside: Option<[f32; 2]>,
 ) -> [f32; 2] {
-    let [lx, ly] = match beside {
-        None => [x + (w - lw) / 2.0, y + (h - lh) / 2.0],
-        Some([px, py]) => {
-            let axis = |at: f32, start: f32, length: f32, label: f32, limit: f32| {
-                let (after, before) = (at + LABEL_GAP, at - LABEL_GAP - label);
-                let fits = |v: f32| v >= MARGIN && v + label <= limit - MARGIN;
-                let (first, second) = if at >= start + length / 2.0 {
-                    (after, before)
-                } else {
-                    (before, after)
-                };
-                if fits(first) { first } else { second }
-            };
-            [axis(px, x, w, lw, sw), axis(py, y, h, lh, sh)]
+    let keep = |v: f32, label: f32, limit: f32| v.min(limit - MARGIN - label).max(MARGIN).round();
+    let Some([px, py]) = beside else {
+        return [
+            keep(x + (w - lw) / 2.0, lw, sw),
+            keep(y + (h - lh) / 2.0, lh, sh),
+        ];
+    };
+    let axis = |at: f32, start: f32, length: f32, label: f32| {
+        let (after, before) = (at + LABEL_GAP, at - LABEL_GAP - label);
+        if at >= start + length / 2.0 {
+            [after, before]
+        } else {
+            [before, after]
         }
     };
-    let keep = |v: f32, label: f32, limit: f32| v.min(limit - MARGIN - label).max(MARGIN).round();
-    [keep(lx, lw, sw), keep(ly, lh, sh)]
+    let ([x1, x2], [y1, y2]) = (axis(px, x, w, lw), axis(py, y, h, lh));
+    let (above, below) = (y - LABEL_GAP - lh, y + h + LABEL_GAP);
+    let (left, right) = (x - LABEL_GAP - lw, x + w + LABEL_GAP);
+    let clear = |[lx, ly]: [f32; 2]| lx >= x + w || lx + lw <= x || ly >= y + h || ly + lh <= y;
+    [
+        [x1, y1],
+        [x2, y1],
+        [x1, y2],
+        [px - lw, above],
+        [px - lw, below],
+        [left, py - lh],
+        [right, py - lh],
+    ]
+    .into_iter()
+    .map(|[lx, ly]| [keep(lx, lw, sw), keep(ly, lh, sh)])
+    .find(|&place| clear(place))
+    .unwrap_or_else(|| [keep(x2, lw, sw), keep(y2, lh, sh)])
 }
 
 /// A key and what it does; without a key, a plain phrase.
@@ -382,6 +401,20 @@ mod tests {
                 !overlaps([x, y, LABEL[0], LABEL[1]], region),
                 "{corner:?} put it at {x},{y}"
             );
+        }
+    }
+
+    #[test]
+    fn a_label_does_not_cover_a_small_region_in_a_corner() {
+        for (x, y) in [(0.0, 0.0), (936.0, 0.0), (0.0, 536.0), (936.0, 536.0)] {
+            let region = [x, y, 64.0, 64.0];
+            for corner in [[x, y], [x + 64.0, y], [x, y + 64.0], [x + 64.0, y + 64.0]] {
+                let [lx, ly] = place_label(region, LABEL, SCREEN, Some(corner));
+                assert!(
+                    !overlaps([lx, ly, LABEL[0], LABEL[1]], region),
+                    "{region:?} from {corner:?} put it at {lx},{ly}"
+                );
+            }
         }
     }
 
