@@ -53,6 +53,7 @@ struct Library {
         CuExternalMemory,
         *const BufferDescription,
     ) -> CuResult,
+    free: unsafe extern "C" fn(CuDevicePointer) -> CuResult,
     destroy: unsafe extern "C" fn(CuExternalMemory) -> CuResult,
 }
 
@@ -133,6 +134,10 @@ impl Library {
                         *const BufferDescription,
                     ) -> CuResult,
                 >(symbol(c"cuExternalMemoryGetMappedBuffer")?),
+                free: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(CuDevicePointer) -> CuResult,
+                >(symbol(c"cuMemFree_v2")?),
                 destroy: std::mem::transmute::<
                     *mut c_void,
                     unsafe extern "C" fn(CuExternalMemory) -> CuResult,
@@ -304,15 +309,16 @@ unsafe impl Send for CudaMemory {}
 unsafe impl Sync for CudaMemory {}
 
 impl CudaMemory {
-    /// Points `frame` at this memory. The caller keeps the memory alive for as
-    /// long as the frame's buffer reference.
-    pub fn describe(&self, frame: &Frame, stride: usize) -> Result<()> {
+    pub fn address(&self) -> *mut u8 {
+        self.address as usize as *mut u8
+    }
+
+    /// Marks `frame`, which points into this memory, as being in CUDA's.
+    pub fn describe(&self, frame: &Frame) -> Result<()> {
         // SAFETY: the frame is valid; it takes its own reference.
         unsafe {
             let raw = frame.as_ptr();
             (*raw).format = ff::AVPixelFormat::AV_PIX_FMT_CUDA as c_int;
-            (*raw).data[0] = self.address as usize as *mut u8;
-            (*raw).linesize[0] = stride as c_int;
             (*raw).hw_frames_ctx = ff::av_buffer_ref(self.cuda.frames);
             if (*raw).hw_frames_ctx.is_null() {
                 return Err(anyhow!("out of memory")).context("describe a picture");
@@ -324,11 +330,18 @@ impl CudaMemory {
 
 impl Drop for CudaMemory {
     fn drop(&mut self) {
-        let external = self.external;
-        let _ = self.cuda.current(|library| {
-            // SAFETY: the import is ours and no frame uses it any more.
-            ensure_ok(unsafe { (library.destroy)(external) }, "release a picture")
+        let released = self.cuda.current(|library| {
+            // SAFETY: both are ours and no frame uses them any more. The
+            // mapping goes first; it would outlive the import.
+            unsafe {
+                let unmapped = ensure_ok((library.free)(self.address), "unmap a picture");
+                ensure_ok((library.destroy)(self.external), "release a picture")?;
+                unmapped
+            }
         });
+        if let Err(err) = released {
+            tracing::warn!(err = %err, "GPU memory was not released");
+        }
     }
 }
 

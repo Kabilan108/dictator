@@ -5,7 +5,6 @@
 
 use std::path::Path;
 
-use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -27,15 +26,6 @@ pub struct Narrator {
 impl Narrator {
     pub fn new(client: WhisperClient, provider: String) -> Self {
         Self { client, provider }
-    }
-
-    /// The provider dictation uses now, with its glossary, key and timeout.
-    pub fn active() -> Result<Self> {
-        let api = crate::utils::get_config()?.api;
-        Ok(Self {
-            provider: crate::provider::effective_provider(&api),
-            client: WhisperClient::new(&api)?,
-        })
     }
 
     /// Transcribes a WAV file. Never fails: what went wrong is in

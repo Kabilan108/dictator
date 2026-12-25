@@ -133,7 +133,7 @@ fn exporting() -> Machine {
 /// Every situation the service can be in, with what it must offer there.
 fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
     let finished = [
-        Start, Dismiss, Rename, Export, Publish, Copy, Open, OpenFolder,
+        Start, Dismiss, Rename, Export, Publish, Meeting, Copy, Open, OpenFolder,
     ];
     let without = |left_out: &[Action]| -> Vec<Action> {
         finished
@@ -151,6 +151,14 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
     meeting_job.stopped(1, movie());
     let mut failed_job = exporting();
     failed_job.job_finished(1, Err("no codec".into()), true);
+    let hand_off = |failure: Failure| {
+        let mut machine = stopping(Preset::Meeting);
+        machine.stopped(1, movie());
+        machine.job_finished(1, Err(failure), true);
+        machine
+    };
+    let refused = hand_off("inbox is full".into());
+    let cut_off = hand_off(Failure::uncertain("too slow".into()));
     let mut gone = done(Preset::Record);
     gone.check_movie(|_| false);
     let mut gone_with_bundle = done(Preset::Annotate);
@@ -241,26 +249,26 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             "handed off",
             done(Preset::Meeting),
             Phase::Done,
-            without(&[Rename]),
+            without(&[Rename, Meeting]),
         ),
         (
             "handing off",
             meeting_job,
             Phase::Done,
-            without(&[Rename, Export, Publish]),
+            without(&[Rename, Export, Publish, Meeting]),
         ),
         (
             "exporting",
             exporting(),
             Phase::Done,
-            without(&[Rename, Export, Publish]),
+            without(&[Rename, Export, Publish, Meeting]),
         ),
         ("after a failed job", failed_job, Phase::Done, without(&[])),
         (
             "no publish command",
             unpublishable,
             Phase::Done,
-            without(&[Publish]),
+            without(&[Publish, Meeting]),
         ),
         ("movie gone", gone, Phase::Done, vec![Start, Dismiss]),
         (
@@ -268,6 +276,13 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             gone_with_bundle,
             Phase::Done,
             vec![Start, Dismiss, Copy],
+        ),
+        ("a refused hand-off", refused, Phase::Done, without(&[])),
+        (
+            "a hand-off cut off",
+            cut_off,
+            Phase::Done,
+            without(&[Meeting]),
         ),
         ("failed", failed(), Phase::Error, vec![Start, Dismiss]),
         ("idle, locked", locked(machine()), Phase::Idle, vec![]),
@@ -306,6 +321,7 @@ fn commands() -> Vec<(Command, Vec<Action>)> {
             vec![Export],
         ),
         (Command::Publish, vec![Publish]),
+        (Command::Meeting, vec![Meeting]),
         (Command::Copy, vec![Copy]),
         (Command::Open, vec![Open]),
         (Command::OpenFolder, vec![OpenFolder]),
@@ -385,6 +401,7 @@ fn no_order_of_events_makes_actions_lie() {
             assert_eq!(state.actions, machine.actions());
             assert_eq!(state.result.is_some(), state.phase == Phase::Done);
             assert_eq!(state.error.is_some(), state.phase == Phase::Error);
+            assert!(!machine.clock().is_some_and(CaptureClock::is_paused) || !state.drawing);
             assert_eq!(state.progress.is_some(), state.phase == Phase::Processing);
             assert!(!state.drawing || state.phase == Phase::Recording);
             assert!(!machine.away() || state.phase != Phase::Recording);
@@ -664,6 +681,7 @@ fn a_recovered_recording_shows_only_when_nothing_else_does() {
         },
         clipboard: None,
         meeting,
+        maybe_handed_off: false,
     };
     let mut machine = machine();
     assert_eq!(machine.recovered(recovered(false)), []);
@@ -743,4 +761,52 @@ fn a_lock_before_the_first_frame_starts_the_recording_paused() {
     machine.picked(2, Ok(Some(target())));
     machine.started(2, Ok(1000 * MS));
     assert_eq!(machine.phase(), Phase::Recording);
+}
+
+#[test]
+fn a_hand_off_can_be_repeated_until_it_succeeds() {
+    let mut machine = done(Preset::Annotate);
+    for (job, result) in [
+        (1, Err("inbox is full".into())),
+        (2, Ok(JobOutput::default())),
+    ] {
+        let effects = machine.command(Command::Meeting, at(9000)).unwrap();
+        assert!(matches!(
+            &effects[..],
+            [Effect::Job { id, kind: JobKind::Meeting, context, .. }]
+                if *id == job && context.bundle.is_some()
+        ));
+        assert!(!machine.actions().contains(&Meeting), "one at a time");
+        machine.job_finished(job, result, true);
+    }
+    assert!(!machine.actions().contains(&Meeting));
+}
+
+#[test]
+fn an_unknown_hand_off_stays_unknown_after_other_jobs() {
+    let mut machine = done(Preset::Record);
+    machine.command(Command::Meeting, at(9000)).unwrap();
+    machine.job_finished(1, Err(Failure::uncertain("It was killed".into())), true);
+    let error = machine.state(0).job.unwrap().error.unwrap();
+    assert_eq!(
+        error,
+        "It was killed. It may have taken the recording already"
+    );
+
+    let format = ExportFormat::Gif;
+    machine
+        .command(Command::Export { format }, at(9100))
+        .unwrap();
+    machine.job_finished(2, Ok(JobOutput::default()), true);
+    assert!(!machine.actions().contains(&Meeting));
+    let refusal = machine.command(Command::Meeting, at(9200)).unwrap_err();
+    assert!(refusal.contains("may already"), "{refusal}");
+
+    // It says nothing about the next recording.
+    machine.command(start(Preset::Record), at(9300)).unwrap();
+    machine.picked(2, Ok(Some(target())));
+    machine.started(2, Ok(9400 * MS));
+    machine.command(STOP, at(9900)).unwrap();
+    machine.stopped(2, movie());
+    assert!(machine.actions().contains(&Meeting));
 }

@@ -25,15 +25,16 @@ mod tests;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, PoisonError};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use self::audio::{Listener, Source};
-use self::engine::{Engine, Input, Parts, SharedClock, abandoned};
+use self::engine::{Engine, Inbox, Input, Parts, SharedClock, abandoned, inbox};
 use self::movie::{AudioFormat, Movie};
 use self::narration::Narration;
 use self::screen::{Control, Screen};
@@ -67,6 +68,13 @@ pub struct Options {
     pub cursor: bool,
     /// Tried in order until one opens.
     pub encoders: Vec<Encoder>,
+    /// Record nothing until [`Recorder::begin`]. The clock still starts with
+    /// the first picture, so a caller that learns of [`Event::Started`] can
+    /// pause from that very moment before any picture is in the movie.
+    pub hold: bool,
+    /// Makes a [`Recorder::start`] in progress give up. It means nothing to a
+    /// recording that has started.
+    pub cancel: CancellationToken,
 }
 
 impl Default for Options {
@@ -77,6 +85,8 @@ impl Default for Options {
             desktop_audio: false,
             cursor: true,
             encoders: Encoder::ALL.to_vec(),
+            hold: false,
+            cancel: CancellationToken::new(),
         }
     }
 }
@@ -142,7 +152,7 @@ pub struct Recording {
 pub struct Recorder {
     clock: SharedClock,
     control: Arc<Control>,
-    inputs: Sender<Input>,
+    inputs: Inbox,
     engine: Option<JoinHandle<Result<Option<Recording>>>>,
 }
 
@@ -154,7 +164,7 @@ impl Recorder {
         options: &Options,
         outputs: Outputs,
     ) -> Result<(Self, Receiver<Event>)> {
-        let mut screen = Screen::connect(target, options.cursor)?;
+        let mut screen = Screen::connect(target, options.cursor, &options.cancel)?;
         let size = screen.size();
         let sources: Vec<Source> = [
             (options.desktop_audio, Source::Desktop),
@@ -166,13 +176,13 @@ impl Recorder {
         let layout = audio_layout(&sources);
 
         // Audio takes about as long to open as the encoder, so open both at once.
-        let (inputs, engine_inputs) = channel();
+        let (inputs, engine_inputs) = inbox();
         let listeners = sources
             .iter()
             .map(|&source| {
                 let inputs = inputs.clone();
                 Listener::start(source, move |heard| {
-                    let _ = inputs.send(Input::Heard(source, heard));
+                    inputs.send(Input::Heard(source, heard));
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -189,6 +199,7 @@ impl Recorder {
         if cuda.is_none() {
             screen.allocate_for_cpu()?;
         }
+        ensure_wanted(&options.cancel)?;
         let mut movie = Movie::create(
             file,
             VideoFormat {
@@ -207,6 +218,7 @@ impl Recorder {
             ensure!(screen.pixels() == expected, "the pixel format changed");
         }
         movie.keep(screen.gpu_pictures());
+        ensure_wanted(&options.cancel)?;
         let narration = match outputs.narration.filter(|_| options.microphone) {
             Some(path) => {
                 let narration = Narration::create(&path)?;
@@ -225,9 +237,9 @@ impl Recorder {
                 .name("capture-screen".into())
                 .spawn(move || {
                     let result = screen.run(fps, &control, |picture| {
-                        let _ = inputs.send(Input::Picture(picture));
+                        inputs.send(Input::Picture(picture));
                     });
-                    let _ = inputs.send(Input::ScreenEnded(result));
+                    inputs.send(Input::ScreenEnded(result));
                 })
                 .context("could not start the capture thread")?
         };
@@ -245,6 +257,7 @@ impl Recorder {
             screen,
             events,
             inputs: engine_inputs,
+            hold: options.hold,
         });
         let started = std::thread::Builder::new()
             .name("capture-encode".into())
@@ -275,6 +288,12 @@ impl Recorder {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Records what [`Options::hold`] kept back, without what pauses have taken
+    /// out by now. Later calls do nothing.
+    pub fn begin(&self) {
+        self.inputs.send(Input::Begin);
     }
 
     /// Pauses at this `CLOCK_MONOTONIC` time, which should be about now, and
@@ -322,7 +341,7 @@ impl Recorder {
 
     fn end(&mut self, how: Input) -> Result<Option<Recording>> {
         let engine = self.engine.take().context("the recording has ended")?;
-        let _ = self.inputs.send(how);
+        self.inputs.send(how);
         engine.join().map_err(|_| abandoned())?
     }
 }
@@ -383,6 +402,11 @@ fn audio_layout(sources: &[Source]) -> Vec<AudioTrack> {
             sources,
         })
         .collect()
+}
+
+fn ensure_wanted(cancel: &CancellationToken) -> Result<()> {
+    ensure!(!cancel.is_cancelled(), "the recording was cancelled");
+    Ok(())
 }
 
 /// A new file only the user can read. An existing one is an error, never

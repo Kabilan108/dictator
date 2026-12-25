@@ -73,6 +73,8 @@ enum Commands {
     Export { format: Format },
     /// run the publish command on the finished recording
     Publish,
+    /// hand the finished recording to the meeting command, or try again
+    Meeting,
     /// copy the finished recording's text, link or path
     Copy,
     /// open the finished recording
@@ -302,6 +304,7 @@ fn control(service: &Remote, command: Commands, out: &mut dyn Write) -> Result<(
             },
         },
         Commands::Publish => Command::Publish,
+        Commands::Meeting => Command::Meeting,
         Commands::Copy => Command::Copy,
         Commands::Open => Command::Open,
         Commands::OpenFolder => Command::OpenFolder,
@@ -335,7 +338,10 @@ fn print_json(message: &Message, out: &mut dyn Write) -> Result<()> {
 
 fn describe(state: &State) -> String {
     let phase = match state.phase {
-        Phase::Idle => return "idle\n".to_string(),
+        Phase::Idle => {
+            let notice = state.error.as_ref();
+            return notice.map_or("idle\n".into(), |notice| format!("idle  {notice}\n"));
+        }
         Phase::Selecting => "choosing what to record",
         Phase::Recording => "recording",
         Phase::Paused => "paused",

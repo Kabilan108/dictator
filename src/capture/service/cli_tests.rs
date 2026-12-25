@@ -88,6 +88,7 @@ impl Rig {
             },
             journals: self.dir.path().join("journals"),
             guard: crate::capture::service::guard::Guard::Off,
+            limits: Default::default(),
         };
         Service::start(fakes.parts(), options, || {}).unwrap()
     }

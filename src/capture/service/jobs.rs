@@ -26,13 +26,46 @@ pub const PUBLISH_LIMIT: Duration = Duration::from_secs(30 * 60);
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_ERROR_CHARS: usize = 300;
 
+/// Why a job did not succeed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// A sentence to show.
+    pub message: String,
+    /// It was cut off, so it may have done its work all the same.
+    pub uncertain: bool,
+}
+
+impl Failure {
+    pub fn uncertain(message: String) -> Self {
+        Self {
+            message,
+            uncertain: true,
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            uncertain: false,
+        }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
 pub fn meeting(
     command: &[String],
     context: &JobContext,
     limit: Duration,
-) -> Result<JobOutput, String> {
+) -> Result<JobOutput, Failure> {
     if command.is_empty() {
-        return Err("No meeting command is set in Settings".to_string());
+        return Err("No meeting command is set in Settings".into());
     }
     let stdout = run(command, context, limit)?;
     let Some(reply) = json_reply(&stdout) else {
@@ -60,9 +93,9 @@ pub fn publish(
     command: &[String],
     context: &JobContext,
     limit: Duration,
-) -> Result<JobOutput, String> {
+) -> Result<JobOutput, Failure> {
     if command.is_empty() {
-        return Err("No publish command is set in Settings".to_string());
+        return Err("No publish command is set in Settings".into());
     }
     let stdout = run(command, context, limit)?;
     let is_link = |text: &str| {
@@ -94,14 +127,16 @@ pub fn export(
     context: &JobContext,
     format: ExportFormat,
     cancel: &CancellationToken,
-) -> Result<JobOutput, String> {
+) -> Result<JobOutput, Failure> {
     let extension = match format {
         ExportFormat::Gif => "gif",
         ExportFormat::Webm => "webm",
     };
     let folder = context.recording.parent().unwrap_or(Path::new("."));
     let title = naming::title_of(&context.recording);
-    let partial = folder.join(format!(".{title}.partial.{extension}"));
+    // Its own name, so that failing never deletes another export's file.
+    let unique = uuid::Uuid::new_v4().simple();
+    let partial = folder.join(format!(".{title}.{unique}.{extension}"));
     let exported = exporter
         .export(&context.recording, &partial, format, cancel)
         .and_then(|()| {
@@ -121,13 +156,13 @@ pub fn export(
     if exported.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
-    exported.map(|output| JobOutput {
-        output: Some(output.display().to_string()),
+    Ok(JobOutput {
+        output: Some(exported?.display().to_string()),
         ..JobOutput::default()
     })
 }
 
-fn run(command: &[String], context: &JobContext, limit: Duration) -> Result<String, String> {
+fn run(command: &[String], context: &JobContext, limit: Duration) -> Result<String, Failure> {
     let values = placeholders(context);
     let arguments: Vec<String> = command.iter().map(|word| fill(word, &values)).collect();
     let (program, arguments) = arguments
@@ -142,21 +177,27 @@ fn run(command: &[String], context: &JobContext, limit: Duration) -> Result<Stri
         MAX_OUTPUT_BYTES,
     )
     .map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => format!("{program} was not found"),
-        _ => format!("{name} could not be run: {error}"),
+        std::io::ErrorKind::NotFound => format!("{program} was not found").into(),
+        std::io::ErrorKind::PermissionDenied => format!("{name} could not be run: {error}").into(),
+        // Anything else can come from after it was started.
+        _ => Failure::uncertain(format!("{name} could not be run: {error}")),
     })?;
     if output.timed_out {
-        return Err(format!(
+        return Err(Failure::uncertain(format!(
             "{name} did not finish within {} seconds",
             limit.as_secs()
-        ));
+        )));
     }
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(last_line(&stderr)
-            .or_else(|| last_line(&stdout))
-            .unwrap_or_else(|| format!("{name} failed ({})", output.status)));
+        return Err(Failure {
+            message: last_line(&stderr)
+                .or_else(|| last_line(&stdout))
+                .unwrap_or_else(|| format!("{name} failed ({})", output.status)),
+            // A signal ended it, so it did not get to say how far it came.
+            uncertain: output.status.code().is_none(),
+        });
     }
     Ok(stdout)
 }
@@ -344,7 +385,8 @@ mod tests {
     fn failures_say_what_the_command_said() {
         let dir = tempfile::tempdir().unwrap();
         let context = context(dir.path());
-        let error = |command: &[String], limit| meeting(command, &context, limit).unwrap_err();
+        let error =
+            |command: &[String], limit| meeting(command, &context, limit).unwrap_err().message;
         assert_eq!(
             error(
                 &sh("echo trace >&2; echo 'inbox is full' >&2; exit 3", &[]),
@@ -361,6 +403,19 @@ mod tests {
         let late = error(&sh("sleep 30", &[]), Duration::from_millis(100));
         assert!(late.contains("did not finish"), "{late}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn only_a_command_that_ended_by_itself_is_known_to_have_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = context(dir.path());
+        let uncertain =
+            |command: &[String], limit| meeting(command, &context, limit).unwrap_err().uncertain;
+        assert!(!uncertain(&[], LIMIT));
+        assert!(!uncertain(&["/nonexistent/tool".to_string()], LIMIT));
+        assert!(!uncertain(&sh("exit 1", &[]), LIMIT));
+        assert!(uncertain(&sh("kill -9 $$", &[]), LIMIT));
+        assert!(uncertain(&sh("sleep 30", &[]), Duration::from_millis(100)));
     }
 
     struct WritesThen(Result<(), String>);
@@ -389,12 +444,16 @@ mod tests {
         let cancel = CancellationToken::new();
         let run = |result| export(&WritesThen(result), &context, ExportFormat::Gif, &cancel);
 
-        assert_eq!(run(Err("no codec".into())).unwrap_err(), "no codec");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // A name another export may be using.
+        let other = dir.path().join(".demo.partial.gif");
+        std::fs::write(&other, "theirs").unwrap();
+        assert_eq!(run(Err("no codec".into())).unwrap_err().message, "no codec");
+        assert_eq!(std::fs::read(&other).unwrap(), b"theirs");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 
         let output = run(Ok(())).unwrap().output.unwrap();
         assert_eq!(output, dir.path().join("demo 2.gif").display().to_string());
         assert_eq!(std::fs::read(dir.path().join("demo.gif")).unwrap(), b"mine");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }

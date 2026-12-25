@@ -63,6 +63,10 @@ carries `result` (paths, size, duration, whether the clipboard was set) and any
 running or finished `job` (export, publish, meeting). A failed job never loses
 the recording.
 
+`idle` carries `error` as well when the last recording left nothing because it
+was paused from beginning to end. That is an ending, not a failure; the next
+`start` clears it.
+
 Commands are one object with an optional `id`, answered by
 `{"type":"reply","id":…,"ok":true}` or `"ok":false` with `error`:
 
@@ -75,10 +79,19 @@ Commands are one object with an optional `id`, answered by
 | `rename` | `title` |
 | `export` | `format`: `gif` or `webm` |
 | `publish`, `copy`, `open`, `open_folder` | |
+| `meeting` | |
 
 `defaults` in every state says what a `start` that leaves fields out would use, so
 a client can show its switches without knowing the rules. Audio defaults: `annotate` microphone on, desktop off; `record` both off;
 `meeting` both on. A missing `output` is the focused one.
+
+`actions` lists no aliases: `toggle_pause` is accepted whenever `pause` or
+`resume` is listed.
+
+`meeting` hands a finished recording to the meeting command, whatever it was
+recorded as, and again after a hand-off failed. It is not offered once a hand-off
+succeeded, or while nobody can say whether one did: the command ran out of time
+or was killed, or the service crashed during it.
 
 ## CLI
 

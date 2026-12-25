@@ -199,6 +199,7 @@ fn analysed() -> Annotation {
         t0: session.strokes[stroke].t0,
         t1: session.strokes[stroke].t1,
         box_norm,
+        tool: session.strokes[stroke].tool,
         shape,
         color: session.strokes[stroke].color,
         from: None,
@@ -514,7 +515,7 @@ pub fn build_in(library: &Library) -> Built {
         },
         &Tools {
             movie: &Screen,
-            narrator: Some(&provider.narrator()),
+            narrator: Ok(&provider.narrator()),
         },
         &CancellationToken::new(),
         &|_| {},

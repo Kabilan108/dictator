@@ -11,14 +11,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::input::DrawKey;
 use super::protocol::KeyDisplay;
 use crate::provider::{
     load_override, load_runtime_entry, provider_problem, resolve_active, save_runtime_entry,
 };
-use crate::utils::{Config, default_config, expand_env_substitutions};
+use crate::utils::{Config, deep_merge, default_config, expand_env_substitutions};
 
 const RUNTIME_KEY: &str = "capture";
 /// Names another `config.json`, for machines whose dictation config is not
@@ -294,10 +294,10 @@ impl Sources {
     /// transcript.
     pub fn narration(&self) -> Result<Config, String> {
         let file = read_json(&self.config).map_err(|error| format!("{error:#}"))?;
-        let mut config = default_config();
-        if let Some(api) = file.get("api") {
-            read_api(api, &mut config).map_err(|error| format!("{error:#}"))?;
-        }
+        let mut config = match file.get("api") {
+            Some(api) => read_api(api).map_err(|error| format!("{error:#}"))?,
+            None => default_config(),
+        };
         for provider in config.api.providers.values_mut() {
             provider.key = expand_env_substitutions(&provider.key).0;
         }
@@ -318,22 +318,18 @@ impl Sources {
     }
 }
 
-fn read_api(value: &Value, config: &mut Config) -> Result<()> {
-    let active = value.get("active_provider").and_then(Value::as_str);
-    if let Some(active) = active.filter(|name| !name.is_empty()) {
-        config.api.active_provider = active.to_string();
+/// The dictation defaults with the file's `api` merged over them, as the
+/// daemon merges them.
+fn read_api(api: &Value) -> Result<Config> {
+    let mut merged =
+        serde_json::to_value(default_config()).context("the defaults cannot be read")?;
+    deep_merge(&mut merged, json!({ "api": api }));
+    let mut config: Config =
+        serde_json::from_value(merged).context("the providers in config.json cannot be read")?;
+    if config.api.timeout <= 0 {
+        config.api.timeout = default_config().api.timeout;
     }
-    let timeout = value.get("timeout").and_then(Value::as_i64);
-    if let Some(timeout) = timeout.filter(|timeout| *timeout > 0) {
-        config.api.timeout = timeout;
-    }
-    if let Some(providers) = value.get("providers") {
-        let providers: std::collections::BTreeMap<String, crate::utils::Provider> =
-            serde_json::from_value(providers.clone())
-                .context("the providers in config.json cannot be read")?;
-        config.api.providers.extend(providers);
-    }
-    Ok(())
+    Ok(config)
 }
 
 /// A missing file reads as empty: capture works without one.
@@ -419,8 +415,6 @@ pub fn join_command(arguments: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     struct Files {
@@ -547,6 +541,16 @@ mod tests {
         let config = with.sources.narration().unwrap();
         assert_eq!(config.api.active_provider, "siren");
         assert_eq!(config.api.timeout, 9);
+    }
+
+    #[test]
+    fn a_provider_with_only_a_key_keeps_its_default_endpoint_and_model() {
+        let api = json!({"api": {"providers": {"openai": {"key": "k"}}}});
+        let config = files(Some(api), None).sources.narration().unwrap();
+        let provider = &config.api.providers["openai"];
+        assert_eq!(provider.key, "k");
+        assert!(provider.endpoint.starts_with("https://api.openai.com/"));
+        assert!(!provider.model.is_empty());
     }
 
     #[test]

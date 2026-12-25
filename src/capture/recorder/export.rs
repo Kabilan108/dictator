@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use ffmpeg_sys_next as ff;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::decode::{VideoReader, probe};
 use super::ffi::{Codec, Frame, Graph, Options, Output};
@@ -31,11 +32,11 @@ pub fn export(
     };
     let partial = PartialFile::beside(output)?;
     match format {
-        ExportFormat::Gif => gif(movie, &partial.0, &mut job)?,
-        ExportFormat::Webm => webm(movie, &partial.0, &mut job)?,
+        ExportFormat::Gif => gif(movie, &partial.file, &mut job)?,
+        ExportFormat::Webm => webm(movie, &partial.file, &mut job)?,
     }
     job.check()?;
-    std::fs::rename(&partial.0, output)
+    std::fs::rename(&partial.path, output)
         .with_context(|| format!("could not write {}", output.display()))?;
     progress(1.0);
     Ok(())
@@ -62,27 +63,34 @@ impl Job<'_> {
     }
 }
 
-/// A file that is deleted unless it was renamed away.
-struct PartialFile(PathBuf);
+/// A new file only the user can read, deleted unless it was renamed away.
+struct PartialFile {
+    path: PathBuf,
+    file: File,
+}
 
 impl PartialFile {
     fn beside(output: &Path) -> Result<Self> {
+        let output = std::path::absolute(output)?;
         let name = output
             .file_name()
             .context("the export needs a file name")?
             .to_string_lossy();
-        Ok(Self(output.with_file_name(format!(".{name}.partial"))))
+        let path = output.with_file_name(format!(".{name}.{}.partial", Uuid::new_v4().simple()));
+        let file = super::create_private(&path)
+            .with_context(|| format!("could not write to {}", path.display()))?;
+        Ok(Self { path, file })
     }
 }
 
 impl Drop for PartialFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
 /// Two passes: the first finds the 256 colours that suit the whole movie.
-fn gif(movie: &Path, output: &Path, job: &mut Job<'_>) -> Result<()> {
+fn gif(movie: &Path, output: &File, job: &mut Job<'_>) -> Result<()> {
     job.share = 0.4;
     let palette = filter_movie(
         movie,
@@ -112,7 +120,7 @@ fn gif(movie: &Path, output: &Path, job: &mut Job<'_>) -> Result<()> {
     )
 }
 
-fn webm(movie: &Path, output: &Path, job: &mut Job<'_>) -> Result<()> {
+fn webm(movie: &Path, output: &File, job: &mut Job<'_>) -> Result<()> {
     encode_movie(
         movie,
         |source| format!("{source}[in];[in]format=yuv420p,buffersink@out"),
@@ -163,9 +171,8 @@ struct Encoding {
 }
 
 impl Encoding {
-    fn begin(path: &Path, muxer: &str, codec: Codec) -> Result<Self> {
-        let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
-        let mut output = Output::create(file, muxer)?;
+    fn begin(file: &File, muxer: &str, codec: Codec) -> Result<Self> {
+        let mut output = Output::create(file.try_clone()?, muxer)?;
         output.add_stream(&codec, None)?;
         output.begin(&Options::default())?;
         Ok(Self { codec, output })

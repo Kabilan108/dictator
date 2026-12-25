@@ -25,6 +25,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+pub use self::engine::Limits;
 use self::engine::{Engine, Msg};
 use self::guard::Guard;
 use self::journal::Journals;
@@ -63,6 +64,7 @@ pub struct Options {
     /// Holds a folder for every recording whose result is not safe yet.
     pub journals: PathBuf,
     pub guard: Guard,
+    pub limits: Limits,
 }
 
 impl Default for Options {
@@ -72,6 +74,7 @@ impl Default for Options {
             sources: Sources::default(),
             journals: crate::utils::STATE_DIR.join("capture"),
             guard: Guard::default(),
+            limits: Limits::default(),
         }
     }
 }
@@ -127,7 +130,7 @@ impl ServiceHandle {
 /// free for the UI.
 pub struct Service {
     handle: ServiceHandle,
-    engine: Option<JoinHandle<()>>,
+    engine: Option<JoinHandle<Result<(), String>>>,
     server: Option<tokio::task::JoinHandle<()>>,
     closing: CancellationToken,
     runtime: Option<tokio::runtime::Runtime>,
@@ -168,6 +171,7 @@ impl Service {
                 let hub = Arc::clone(&hub);
                 move |state| hub.publish(state)
             }),
+            options.limits,
         );
         let closing = CancellationToken::new();
         let server = {
@@ -182,9 +186,7 @@ impl Service {
                 // The UI must leave its main loop even if this thread fails.
                 let ended = catch_unwind(AssertUnwindSafe(|| engine.run(&rx)));
                 on_exit();
-                if let Err(panic) = ended {
-                    resume_unwind(panic);
-                }
+                ended.unwrap_or_else(|panic| resume_unwind(panic))
             })
             .context("failed to start the capture engine")?;
         Ok(Self {
@@ -224,6 +226,16 @@ impl Service {
         Ok(())
     }
 
+    /// Runs the UI's main loop on this thread for as long as the service
+    /// runs. Whatever ends the loop ends the service too, so nothing goes on
+    /// recording without a way to see or stop it.
+    pub fn run_beside(self, ui: impl FnOnce() -> Result<()>) -> Result<()> {
+        let ran = ui();
+        self.handle.shut_down();
+        let waited = self.wait();
+        ran.and(waited)
+    }
+
     /// Waits for the service to end, which something else must ask for.
     pub fn wait(mut self) -> Result<()> {
         self.join()
@@ -240,6 +252,7 @@ impl Service {
         }
         match ended {
             Some(Err(_)) => Err(anyhow!("the capture engine failed")),
+            Some(Ok(Err(stuck))) => Err(anyhow!(stuck)),
             _ => Ok(()),
         }
     }

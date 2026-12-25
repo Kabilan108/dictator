@@ -105,16 +105,28 @@ pub trait Recorder: Send + Sync {
 
     /// Makes the movie of a recording that a crash cut short playable, in
     /// place.
-    fn recover(&self, spec: &RecordingSpec) -> Result<Movie, String>;
+    fn recover(&self, spec: &RecordingSpec) -> Result<Movie, Unrecovered>;
+}
+
+/// Why a movie could not be made playable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unrecovered {
+    pub message: String,
+    /// There is nothing in it that another try could save.
+    pub useless: bool,
 }
 
 pub trait Recording: Send {
     /// When the first frame was captured; capture time counts from it.
     fn start_ns(&self) -> u64;
+    /// Starts writing. Until this, pictures are only held in memory, and those
+    /// inside a pause that began by now are dropped. Called once, soon.
+    fn begin(&mut self);
     fn pause(&mut self, at_ns: u64);
     fn resume(&mut self, at_ns: u64);
     /// Finishes the movie. Also called after [`OnDeath`], to keep what there
-    /// is.
+    /// is. A recording that was paused all along is an error and leaves no
+    /// files.
     fn stop(self: Box<Self>) -> Result<Movie, String>;
     /// Stops and deletes the movie and the narration.
     fn discard(self: Box<Self>);
@@ -195,6 +207,9 @@ pub trait Overlay: Send + Sync {
 
 pub struct PipelineInput {
     pub session: Session,
+    /// The folder from [`Pipeline::allocate`]. It may be gone, or hold what an
+    /// interrupted attempt left.
+    pub bundle: PathBuf,
     /// Link or copy it into the bundle; it stays where it is.
     pub movie: PathBuf,
     /// Copy it into the bundle; the service deletes the original.
@@ -212,6 +227,16 @@ pub struct PipelineOutput {
 }
 
 pub trait Pipeline: Send + Sync {
+    /// Makes the folder for a new bundle. The service notes it before it
+    /// builds anything, so that a recovery cannot publish a second one.
+    fn allocate(&self, created_at_ms: u64) -> Result<PathBuf, String>;
+
+    /// Deletes `folder` unless the bundle in it was finished.
+    fn clear_unfinished(&self, folder: &Path);
+
+    /// The bundle in `folder`, if it was finished.
+    fn finished(&self, folder: &Path) -> Option<PipelineOutput>;
+
     /// Builds the bundle. When `cancel` fires, remove what was written and
     /// return any error.
     fn run(
