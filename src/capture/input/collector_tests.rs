@@ -127,8 +127,8 @@ impl Bench {
         }
     }
 
-    fn act(&self, change: impl FnOnce(&mut Core)) {
-        change(&mut lock(&self.core));
+    fn act<T>(&self, change: impl FnOnce(&mut Core) -> T) -> T {
+        change(&mut lock(&self.core))
     }
 
     fn live_keys(&self) -> Vec<String> {
@@ -144,8 +144,7 @@ impl Bench {
         const END_MS: u64 = 1_000_000;
         self.look(END_MS);
         self.act(|core| core.stop(END_MS * MS));
-        let empty = Core::new(Target::default(), KeyDisplay::Off, Arc::new(Signal::new()));
-        std::mem::replace(&mut *lock(&self.core), empty).finish(clock)
+        lock(&self.core).copy(END_MS * MS).collect(clock)
     }
 }
 
@@ -730,6 +729,180 @@ fn what_happened_while_only_the_clock_was_paused_stays_out() {
     }
 }
 
+/// What a pause that is told of late, or a cutoff, has to undo: the letters
+/// after it, on their way to the overlay as well as in the record.
+fn typed_across_a_cut() -> Bench {
+    let mut bench = Bench::new(KeyDisplay::All);
+    bench.act(|core| core.pointer_moved(Some((200, 100)), 5 * MS));
+    bench.tap(A, 100);
+    bench.look(140);
+    bench.feed.drain();
+    for (code, ms) in [(C, 300), (E, 320)] {
+        bench.tap(code, ms);
+    }
+    bench.click(330);
+    bench.look(400);
+    bench
+}
+
+#[test]
+fn a_pause_can_be_dated_back_and_takes_back_what_came_after_it() {
+    let bench = typed_across_a_cut();
+    bench.act(|core| core.pause(250 * MS));
+    let left = bench.feed.drain();
+    let texts: Vec<_> = left
+        .iter()
+        .map(|live| match live {
+            Live::Keys(item) => (item.text.as_str(), item.closed),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(texts, [("a", true)]);
+    let collected = bench.finish(&CaptureClock::new(0));
+    assert_eq!(key_texts(&collected), ["a"]);
+    assert_eq!(collected.events.len(), 1);
+}
+
+#[test]
+fn a_second_pause_dated_before_the_first_wins() {
+    let bench = typed_across_a_cut();
+    bench.act(|core| core.pause(400 * MS));
+    bench.act(|core| core.pause(250 * MS));
+    let collected = bench.finish(&CaptureClock::new(0));
+    assert_eq!(key_texts(&collected), ["a"]);
+    assert_eq!(collected.events.len(), 1);
+}
+
+/// The other thread needs no lock: here the core is locked all along.
+#[test]
+fn a_cutoff_works_at_once_and_holds_until_a_pause_has_caught_up() {
+    let mut bench = typed_across_a_cut();
+    let cutoff = bench.feed.cutoff().clone();
+    {
+        let _busy = lock(&bench.core);
+        cutoff.close(250 * MS);
+        assert!(bench.feed.drain().is_empty());
+    }
+    bench.tap(A, 500);
+    bench.look(600);
+    assert!(bench.feed.drain().is_empty());
+    let so_far = lock(&bench.core).copy(600 * MS);
+    assert_eq!(key_texts(&so_far.collect(&CaptureClock::new(0))), ["a"]);
+    // Commands from before the cutoff, still on their way.
+    let resumed = |bench: &Bench, ms: u64| lock(&bench.core).resume(ms * MS);
+    bench.act(|core| core.pause(200 * MS));
+    assert!(!resumed(&bench, 700));
+    bench.tap(A, 750);
+    bench.act(|core| core.pause(250 * MS));
+    assert!(resumed(&bench, 800));
+    bench.tap(C, 900);
+    let collected = bench.finish(&CaptureClock::new(0));
+    assert_eq!(key_texts(&collected), ["a", "c"]);
+}
+
+/// A window that came right before the pause is not kept from then, but it is
+/// there when recording goes on.
+#[test]
+fn a_change_lost_at_the_edge_of_a_pause_is_seen_after_it() {
+    let bench = Bench::new(KeyDisplay::Off);
+    bench.act(|core| {
+        core.windows_changed(&focused_window(1), 10 * MS);
+        core.windows_changed(&focused_window(2), 99 * MS);
+        core.pause(100 * MS);
+        core.resume(200 * MS);
+    });
+    let (windows, _) = focuses(&bench.finish(&paused(100, 200)));
+    assert_eq!(windows, [(10, 1), (102, 2)]);
+}
+
+/// Taken in the middle, it holds what the end result will, and taking it
+/// changes nothing.
+#[test]
+fn a_snapshot_holds_everything_up_to_now_and_disturbs_nothing() {
+    let record = |snapshots: bool| {
+        let mut bench = Bench::closed(KeyDisplay::All);
+        let mut taken = Vec::new();
+        let clock = paused(500, 700);
+        let mut take = |bench: &Bench, ms: u64| {
+            if snapshots {
+                taken.push(lock(&bench.core).copy(ms * MS).collect(&clock));
+            }
+        };
+        bench.act(|core| {
+            core.windows_changed(&focused_window(1), 0);
+            core.resume(0)
+        });
+        bench.act(|core| core.pointer_moved(Some((200, 100)), 10 * MS));
+        bench.act(|core| core.pointer_moved(Some((210, 100)), 20 * MS));
+        bench.click(100);
+        bench.tap(A, 200);
+        bench.look(240);
+        take(&bench, 300);
+        bench.tap(C, 310);
+        bench.look(350);
+        bench.act(|core| core.pause(500 * MS));
+        bench.act(|core| core.windows_changed(&focused_window(2), 600 * MS));
+        bench.tap(E, 610);
+        bench.look(650);
+        take(&bench, 660);
+        bench.act(|core| core.resume(700 * MS));
+        bench.click(800);
+        take(&bench, 900);
+        (taken, bench.finish(&clock))
+    };
+    let (taken, end) = record(true);
+    assert!(end == record(false).1);
+    let told = |collected: &Collected| {
+        let clicks = collected.events.iter();
+        let clicks = clicks.filter(|event| matches!(event, Event::Click { .. }));
+        (
+            clicks.count(),
+            key_texts(collected).concat(),
+            collected.windows.len(),
+        )
+    };
+    let told: Vec<_> = taken.iter().chain([&end]).map(told).collect();
+    let ac = || "ac".to_owned();
+    assert_eq!(
+        told,
+        [(1, "a".into(), 1), (1, ac(), 1), (2, ac(), 2), (2, ac(), 2)]
+    );
+    assert_eq!(taken[0].cursor.len(), 2);
+}
+
+#[test]
+fn a_recording_that_starts_paused_hears_nothing_until_resumed() {
+    let mut bench = Bench::closed(KeyDisplay::All);
+    bench.key(CTRL, Motion::Press, 10);
+    bench.key(RIGHT_CTRL, Motion::Press, 20);
+    bench.tap(C, 30);
+    bench.click(40);
+    bench.act(|core| {
+        core.pointer_moved(Some((350, 250)), 50 * MS);
+        core.windows_changed(&focused_window(1), 60 * MS);
+    });
+    bench.look(100);
+    assert!(bench.feed.drain().is_empty());
+    assert!(
+        lock(&bench.core)
+            .copy(100 * MS)
+            .collect(&CaptureClock::new(0))
+            == Collected::default()
+    );
+    bench.act(|core| core.resume(200 * MS));
+    bench.tap(C, 300);
+    bench.click(400);
+    let collected = bench.finish(&CaptureClock::new(200 * MS));
+    assert_eq!(key_texts(&collected), ["c"]);
+    let clicks = collected.events.iter();
+    let clicks: Vec<_> = clicks
+        .filter(|event| matches!(event, Event::Click { .. }))
+        .map(Event::time)
+        .collect();
+    assert_eq!(clicks, [200]);
+    assert_eq!(collected.windows.len(), 1);
+}
+
 #[test]
 fn nothing_is_published_in_a_pause() {
     let mut bench = Bench::new(KeyDisplay::Shortcuts);
@@ -1070,7 +1243,7 @@ fn snapshots_hold_only_what_the_recorded_output_shows() {
     core.windows_changed(&desktop, 0);
     core.resume(1);
     core.stop(1_000 * MS);
-    let collected = core.finish(&CaptureClock::new(0));
+    let collected = core.copy(1_000 * MS).collect(&CaptureClock::new(0));
     let seen: Vec<_> = collected.windows[0]
         .windows
         .iter()
@@ -1128,14 +1301,23 @@ fn start_with(
     events: Vec<serde_json::Value>,
     keys: KeyDisplay,
 ) -> (Collector, tempfile::TempDir) {
-    let (directory, socket) = fake_niri(events);
-    let path = directory.path().join("config.kdl");
-    std::fs::write(&path, config).unwrap();
     let options = Options {
         target: target(),
         keys,
         ..Options::default()
     };
+    start_options(options, config, fresh, events)
+}
+
+fn start_options(
+    options: Options,
+    config: &str,
+    fresh: Duration,
+    events: Vec<serde_json::Value>,
+) -> (Collector, tempfile::TempDir) {
+    let (directory, socket) = fake_niri(events);
+    let path = directory.path().join("config.kdl");
+    std::fs::write(&path, config).unwrap();
     let places = Places {
         niri: Some(socket),
         wayland: None,
@@ -1176,6 +1358,32 @@ fn soon(mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(5));
     }
     false
+}
+
+#[test]
+fn starting_paused_keeps_even_the_windows_out_until_resume() {
+    let clock = CaptureClock::new(monotonic_ns());
+    let start = || {
+        let options = Options {
+            target: target(),
+            keys: KeyDisplay::Shortcuts,
+            paused: true,
+            ..Options::default()
+        };
+        start_options(options, US, Duration::ZERO, hello())
+    };
+    let (collector, _directory) = start();
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(collector.so_far(&clock) == Collected::default());
+    assert!(collector.resume());
+    std::thread::sleep(Duration::from_millis(10));
+    // It could still be taken back.
+    assert!(collector.so_far(&clock) == Collected::default());
+    std::thread::sleep(Duration::from_nanos(WITHDRAWABLE_NS));
+    assert_eq!(collector.so_far(&clock).windows.len(), 1);
+    assert_eq!(collector.stop(&clock).windows.len(), 1);
+    let (collector, _directory) = start();
+    assert!(collector.stop(&clock) == Collected::default());
 }
 
 /// Each of these leaves it open whether niri uses the layout in the file.
@@ -1298,6 +1506,7 @@ fn live_session() {
             _ => KeyDisplay::Shortcuts,
         },
         draw_key: DrawKey::default(),
+        paused: false,
     });
     println!("warnings {:?}", collector.warnings());
     println!("ready");

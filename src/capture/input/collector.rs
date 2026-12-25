@@ -20,7 +20,8 @@ use super::devices::{self, Batch, Devices, Input};
 use super::display::{KeyItem, KeyLog};
 use super::keymap::Keymap;
 use super::keys::{Decided, DrawKey, KeyInput, Keys, Motion, Shortcuts, Typing};
-use super::live::{Live, LiveFeed, PointerPosition};
+use super::live::{Cutoff, Live, LiveFeed, MARGIN_NS, PointerPosition};
+use super::log::Log;
 use super::niri::{self, Change, Desktop, Follower};
 use super::pointer::PointerLog;
 use super::settings::{InputSettings, RepeatRate, Xkb};
@@ -32,10 +33,8 @@ use super::trust::{self, ConfigWatch, NiriProcess};
 const START_TIMEOUT: Duration = Duration::from_secs(4);
 /// Held this long, the draw key draws; the overlay goes by the same time.
 const DRAW_HOLD_NS: u64 = 250_000_000;
-/// What happened this close to the start, a pause, a resume or the stop
-/// belongs to neither side: clocks and threads are not that exact. So input
-/// also waits this long before it is published.
-const MARGIN_NS: u64 = 2_000_000;
+/// A pause may be told of this late, and take back what came after it.
+const WITHDRAWABLE_NS: u64 = 500_000_000;
 /// How long after a key libinput ignores a touchpad with `dwt`.
 const TYPING_NS: u64 = 500_000_000;
 
@@ -44,6 +43,8 @@ pub struct Options {
     pub target: Target,
     pub keys: KeyDisplay,
     pub draw_key: DrawKey,
+    /// Start as in a pause: nothing is kept or reported until `resume`.
+    pub paused: bool,
 }
 
 /// What a recording's inputs did, in capture time and fractions of the target.
@@ -112,6 +113,8 @@ struct Core {
     listening: Gate,
     drawing: bool,
     ended: bool,
+    /// Up to when a pause has dealt with the cutoff.
+    handled_ns: u64,
     /// The spans that were recorded, from resume to pause.
     spans: Vec<(u64, u64)>,
     /// Counts the times keys had to be forgotten.
@@ -124,7 +127,7 @@ struct Core {
     shown: KeyLog,
     /// The windows on the target now; only a sample for the next span.
     current: Vec<WindowEntry>,
-    windows: Vec<(u64, Vec<WindowEntry>)>,
+    windows: Log<(u64, Vec<WindowEntry>)>,
 }
 
 impl Core {
@@ -144,6 +147,7 @@ impl Core {
             listening: Gate::default(),
             drawing: false,
             ended: false,
+            handled_ns: 0,
             spans: Vec::new(),
             epoch: 0,
             feed: LiveFeed::default(),
@@ -152,8 +156,16 @@ impl Core {
             pointer: PointerLog::default(),
             shown: KeyLog::default(),
             current: Vec::new(),
-            windows: Vec::new(),
+            windows: Log::default(),
         }
+    }
+
+    fn records(&self, at_ns: u64) -> bool {
+        self.recording.admits(at_ns) && self.feed.cutoff().passes(at_ns)
+    }
+
+    fn listens(&self, at_ns: u64) -> bool {
+        self.listening.admits(at_ns) && self.feed.cutoff().passes(at_ns)
     }
 
     fn warn(&mut self, warning: String) {
@@ -193,26 +205,39 @@ impl Core {
         }
     }
 
-    /// Lets go of everything that is under way.
+    /// Lets go of everything that is under way, and takes back what came
+    /// after `at_ns` or after the cutoff, whichever is earlier.
     fn pause(&mut self, at_ns: u64) {
+        self.handled_ns = self.handled_ns.max(at_ns);
+        self.feed.cutoff().close(at_ns);
+        let at_ns = self.feed.cutoff().cut_ns();
         let Some(since) = self.recording.0.take() else {
+            // Paused already, but it should have been sooner.
+            if let Some((since, until)) = self.spans.last_mut() {
+                *until = at_ns.clamp(*since, *until);
+            }
             return;
         };
-        self.spans.push((since, at_ns));
+        self.spans.push((since, at_ns.max(since)));
         self.listening = Gate::default();
         self.epoch += 1;
         self.waiting.clear();
         self.typed_ns = None;
+        self.feed.withdraw();
         self.forget_draw_key(at_ns);
         self.pointer.forget();
-        let closed = self.shown.close();
-        self.push_item(closed);
+        let cut = self.shown.cut(at_ns.saturating_sub(MARGIN_NS));
+        self.end_item(cut);
     }
 
     /// Opens the next span, with the pointer and the windows as they are now.
-    fn resume(&mut self, at_ns: u64) {
-        if self.recording.0.is_some() || self.ended {
-            return;
+    /// False if input stays cut off because no pause has dealt with that yet.
+    fn resume(&mut self, at_ns: u64) -> bool {
+        if self.ended || !self.feed.cutoff().open(self.handled_ns) {
+            return false;
+        }
+        if self.recording.0.is_some() {
+            return true;
         }
         self.recording = Gate(Some(at_ns));
         if !self.drawing {
@@ -220,8 +245,10 @@ impl Core {
         }
         self.epoch += 1;
         self.sample_pointer(at_ns + MARGIN_NS);
-        self.feed.push(Live::Pointer(self.here));
-        self.sample_windows(at_ns + MARGIN_NS);
+        self.feed.push(at_ns, Live::Pointer(self.here));
+        // Even if it is what was last seen: that may have been taken back.
+        self.windows.push((at_ns + MARGIN_NS, self.current.clone()));
+        true
     }
 
     fn stop(&mut self, at_ns: u64) {
@@ -243,24 +270,34 @@ impl Core {
         };
         if drawing {
             self.pointer.abandon_presses();
-            let closed = self.shown.close();
-            self.push_item(closed);
+            let cut = self.shown.cut(at_ns.saturating_sub(MARGIN_NS));
+            self.end_item(cut);
         }
     }
 
+    /// Too close to the start of the span to be a change in it.
+    fn just_resumed(&self, at_ns: u64) -> bool {
+        self.feed.cutoff().passes(at_ns)
+            && self
+                .recording
+                .0
+                .is_some_and(|since| (since..since + MARGIN_NS).contains(&at_ns))
+    }
+
     fn sample_pointer(&mut self, at_ns: u64) {
-        self.pointer.forget();
         let here = self.here.map(|here| PointerPosition { at_ns, ..here });
-        self.pointer.moved(here);
+        self.pointer.begin(here);
     }
 
     fn pointer_moved(&mut self, pixels: Option<(i32, i32)>, at_ns: u64) {
         let Some(space) = self.space else { return };
         self.here = pixels.map(|(x, y)| space.position(x, y, at_ns));
-        if !self.recording.admits(at_ns) {
+        if !self.records(at_ns) {
             // Too close to the start of the span to be a move in it: it only
             // corrects where the span starts.
-            if let Some(since) = self.recording.0 {
+            if self.just_resumed(at_ns)
+                && let Some(since) = self.recording.0
+            {
                 self.sample_pointer(since + MARGIN_NS);
             }
             return;
@@ -278,7 +315,7 @@ impl Core {
 
     /// Takes in what a device did; what belongs to no span stops here.
     fn receive(&mut self, input: Input) {
-        if self.recording.admits(input.at_ns()) {
+        if self.records(input.at_ns()) {
             self.wait(input.at_ns(), Waiting::Input(input));
         }
     }
@@ -301,17 +338,21 @@ impl Core {
                 .is_some_and(|typed| (typed..typed + TYPING_NS).contains(&at_ns))
     }
 
-    fn apply(&mut self, waiting: Waiting) {
+    fn apply(&mut self, at_ns: u64, waiting: Waiting) {
+        if !self.records(at_ns) {
+            return;
+        }
         match waiting {
             Waiting::Input(input) => self.input(input),
             Waiting::Pointer(position) => {
-                self.feed.push(Live::Pointer(position));
+                self.feed.push(at_ns, Live::Pointer(position));
                 for (button, at) in self.pointer.moved(position) {
-                    self.feed.push(Live::Button {
+                    let live = Live::Button {
                         button,
                         pressed: true,
                         at,
-                    });
+                    };
+                    self.feed.push(at_ns, live);
                 }
             }
         }
@@ -324,7 +365,7 @@ impl Core {
                 pressed,
                 touchpad,
                 at_ns,
-            } if self.listening.admits(at_ns) => {
+            } if self.listens(at_ns) => {
                 let at = if !pressed {
                     self.pointer.released(button, at_ns)
                 } else if self.rests(touchpad, at_ns) {
@@ -333,11 +374,12 @@ impl Core {
                     self.pointer.pressed(button, at_ns)
                 };
                 if let Some(at) = at {
-                    self.feed.push(Live::Button {
+                    let live = Live::Button {
                         button,
                         pressed,
                         at,
-                    });
+                    };
+                    self.feed.push(at_ns, live);
                 }
             }
             Input::Wheel {
@@ -345,7 +387,7 @@ impl Core {
                 dy,
                 touchpad,
                 at_ns,
-            } if self.listening.admits(at_ns) && !self.rests(touchpad, at_ns) => {
+            } if self.listens(at_ns) && !self.rests(touchpad, at_ns) => {
                 self.pointer.scrolled(dx, dy, at_ns);
             }
             Input::Key(key) if self.draw_key.is_some_and(|draw| draw.0 == key.code) => {
@@ -384,24 +426,26 @@ impl Core {
                     since_ns: at_ns,
                     cancelled: false,
                 });
-                self.feed.push(Live::DrawKey {
+                let live = Live::DrawKey {
                     pressed: true,
                     at_ns,
-                });
+                };
+                self.feed.push(at_ns, live);
             }
             (Motion::Release, Some(hold)) if hold.device == device => {
                 self.draw_hold = None;
-                self.feed.push(Live::DrawKey {
+                let live = Live::DrawKey {
                     pressed: false,
                     at_ns,
-                });
+                };
+                self.feed.push(at_ns, live);
             }
             _ => {}
         }
     }
 
     fn other_key(&mut self, types: bool, at_ns: u64) {
-        if self.listening.admits(at_ns) {
+        if self.listens(at_ns) {
             self.cancel_draw_key(at_ns);
             if types {
                 self.typed_ns = Some(at_ns);
@@ -415,7 +459,7 @@ impl Core {
             && at_ns < hold.since_ns + DRAW_HOLD_NS
         {
             hold.cancelled = true;
-            self.feed.push(Live::DrawKeyCancelled { at_ns });
+            self.feed.push(at_ns, Live::DrawKeyCancelled { at_ns });
         }
     }
 
@@ -424,12 +468,13 @@ impl Core {
     fn forget_draw_key(&mut self, at_ns: u64) {
         if let Some(hold) = self.draw_hold.take() {
             if !hold.cancelled {
-                self.feed.push(Live::DrawKeyCancelled { at_ns });
+                self.feed.push(0, Live::DrawKeyCancelled { at_ns });
             }
-            self.feed.push(Live::DrawKey {
+            let live = Live::DrawKey {
                 pressed: false,
                 at_ns,
-            });
+            };
+            self.feed.push(0, live);
         }
     }
 
@@ -439,16 +484,20 @@ impl Core {
             times,
             at_ns,
         } = decided;
+        if !self.listens(at_ns) {
+            return;
+        }
         for _ in 0..times {
             for item in self.shown.show(shown.clone(), at_ns) {
-                self.feed.push(Live::Keys(item));
+                self.feed.push(at_ns, Live::Keys(item));
             }
         }
     }
 
-    fn push_item(&self, item: Option<KeyItem>) {
+    /// Publishes that an item is over, whatever is cut off.
+    fn end_item(&self, item: Option<KeyItem>) {
         if let Some(item) = item {
-            self.feed.push(Live::Keys(item));
+            self.feed.push(0, Live::Keys(item));
         }
     }
 
@@ -467,10 +516,12 @@ impl Core {
                 })
             })
             .collect();
-        if self.recording.admits(at_ns) {
+        if self.records(at_ns) {
             self.sample_windows(at_ns);
-        } else if let Some(since) = self.recording.0 {
-            self.sample_windows(since + MARGIN_NS);
+        } else if self.just_resumed(at_ns)
+            && let Some(since) = self.recording.0
+        {
+            self.windows.push((since + MARGIN_NS, self.current.clone()));
         }
     }
 
@@ -484,16 +535,39 @@ impl Core {
         }
     }
 
-    fn finish(self, clock: &CaptureClock) -> Collected {
+    /// Copies what was recorded up to `now_ns`. That takes a moment however
+    /// long the recording is.
+    fn copy(&self, now_ns: u64) -> Recorded {
+        let until = now_ns.min(self.feed.cutoff().cut_ns());
+        let running = self.recording.0.map(|since| (since, until));
+        Recorded {
+            spans: self.spans.iter().copied().chain(running).collect(),
+            pointer: self.pointer.clone(),
+            shown: self.shown.clone(),
+            windows: self.windows.clone(),
+        }
+    }
+}
+
+/// A copy of what was recorded, to work on without the lock.
+struct Recorded {
+    spans: Vec<(u64, u64)>,
+    pointer: PointerLog,
+    shown: KeyLog,
+    windows: Log<(u64, Vec<WindowEntry>)>,
+}
+
+impl Recorded {
+    fn collect(self, clock: &CaptureClock) -> Collected {
         let recorded = |at_ns: u64| {
             self.spans
                 .iter()
                 .any(|&(from, to)| at_ns >= from + MARGIN_NS && at_ns + MARGIN_NS <= to)
         };
         let kept = |at_ns: u64| clear_of_pauses(clock, at_ns).filter(|_| recorded(at_ns));
-        let (mut events, cursor) = self.pointer.finish(&kept);
+        let (mut events, cursor) = self.pointer.collect(&kept);
         events.extend(self.shown.events(&kept));
-        let windows = settle(self.windows, clock.start_ns() + MARGIN_NS, &kept);
+        let windows = settle(&self.windows, clock.start_ns() + MARGIN_NS, &kept);
         let mut focused = None;
         for snapshot in &windows {
             if let Some(window) = snapshot.windows.iter().find(|window| window.focused)
@@ -538,12 +612,12 @@ fn same_windows(a: &[WindowEntry], b: &[WindowEntry]) -> bool {
 /// Unlike an event, a state from before the movie's first frame still holds at
 /// it, so the last such state moves there.
 fn settle(
-    states: Vec<(u64, Vec<WindowEntry>)>,
+    states: &Log<(u64, Vec<WindowEntry>)>,
     first_ns: u64,
     kept: &dyn Fn(u64) -> Option<u64>,
 ) -> Vec<WindowSnapshot> {
-    let mut settled: Vec<WindowSnapshot> = Vec::with_capacity(states.len());
-    for (at_ns, windows) in states {
+    let mut settled: Vec<WindowSnapshot> = Vec::new();
+    for &(at_ns, ref windows) in states.iter() {
         let t = if at_ns < first_ns {
             0
         } else if let Some(at) = kept(at_ns) {
@@ -556,9 +630,12 @@ fn settle(
         }
         if settled
             .last()
-            .is_none_or(|last| !same_windows(&last.windows, &windows))
+            .is_none_or(|last| !same_windows(&last.windows, windows))
         {
-            settled.push(WindowSnapshot { t, windows });
+            settled.push(WindowSnapshot {
+                t,
+                windows: windows.clone(),
+            });
         }
     }
     settled
@@ -705,12 +782,10 @@ impl KeyReader {
                     _ => core.receive(input),
                 }
             }
-            for (_, waiting) in core.due(looked_ns) {
-                core.apply(waiting);
+            for (at_ns, waiting) in core.due(looked_ns) {
+                core.apply(at_ns, waiting);
                 match (waiting, &mut keys) {
-                    (Waiting::Input(Input::Key(key)), Some(keys))
-                        if core.listening.admits(key.at_ns) =>
-                    {
+                    (Waiting::Input(Input::Key(key)), Some(keys)) if core.listens(key.at_ns) => {
                         keys.input(key);
                     }
                     _ => {}
@@ -721,8 +796,10 @@ impl KeyReader {
             for decided in decided.into_iter().flatten() {
                 core.show(decided);
             }
-            let closed = core.shown.expire(looked_ns);
-            core.push_item(closed);
+            if core.records(looked_ns.saturating_sub(MARGIN_NS)) {
+                let closed = core.shown.expire(looked_ns);
+                core.end_item(closed);
+            }
         });
     }
 
@@ -927,7 +1004,9 @@ impl Collector {
             for warning in warnings {
                 core.warn(warning);
             }
-            core.resume(monotonic_ns());
+            if !options.paused {
+                core.resume(monotonic_ns());
+            }
         });
         collector
     }
@@ -1078,12 +1157,28 @@ impl Collector {
     /// Call before pausing the clock. Nothing that happens until `resume` is
     /// kept, however late it is read.
     pub fn pause(&self) {
-        update(&self.core, |core| core.pause(monotonic_ns()));
+        self.pause_at(monotonic_ns());
     }
 
-    /// Call after resuming the clock.
-    pub fn resume(&self) {
-        update(&self.core, |core| core.resume(monotonic_ns()));
+    /// Pauses as of `at_ns` (`CLOCK_MONOTONIC`), which may be up to half a
+    /// second ago: whatever came after it is taken back.
+    pub fn pause_at(&self, at_ns: u64) {
+        // Ahead of the lock, so that nothing more passes while waiting for it.
+        self.feed.cutoff().close(at_ns);
+        update(&self.core, |core| core.pause(at_ns));
+    }
+
+    /// Call after resuming the clock. False when nothing is recorded still:
+    /// the cutoff was closed later than the last pause, or this has stopped.
+    pub fn resume(&self) -> bool {
+        let mut resumed = false;
+        update(&self.core, |core| resumed = core.resume(monotonic_ns()));
+        resumed
+    }
+
+    /// A way to stop input at once from another thread.
+    pub fn cutoff(&self) -> Cutoff {
+        self.feed.cutoff().clone()
     }
 
     /// While drawing, buttons, wheel and keys belong to the overlay's tools:
@@ -1092,15 +1187,23 @@ impl Collector {
         update(&self.core, |core| core.set_drawing(drawing, monotonic_ns()));
     }
 
+    /// Everything so far, for saving in case of a crash; recording goes on.
+    /// The last half second is left out, as a pause can still take it back.
+    /// Input is held up only for a moment, however long the recording is.
+    pub fn so_far(&self, clock: &CaptureClock) -> Collected {
+        let settled_ns = monotonic_ns().saturating_sub(WITHDRAWABLE_NS);
+        let recorded = lock(&self.core).copy(settled_ns);
+        recorded.collect(clock)
+    }
+
     pub fn stop(self, clock: &CaptureClock) -> Collected {
         let Self { core, threads, .. } = self;
         // Before the threads end: they may still have input to hand in.
-        update(&core, |core| core.stop(monotonic_ns()));
+        let now_ns = monotonic_ns();
+        update(&core, |core| core.stop(now_ns));
         drop(threads);
-        let mut core = lock(&core);
-        let wake = Arc::clone(&core.wake);
-        let empty = Core::new(Target::default(), KeyDisplay::Off, wake);
-        std::mem::replace(&mut *core, empty).finish(clock)
+        let recorded = lock(&core).copy(now_ns);
+        recorded.collect(clock)
     }
 }
 

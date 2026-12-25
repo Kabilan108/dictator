@@ -6,6 +6,7 @@ use std::fmt;
 use crate::capture::model::Event;
 
 use super::keys::Shown;
+use super::log::Log;
 
 const MS: u64 = 1_000_000;
 /// The same chord again within this time counts up instead of starting anew.
@@ -66,6 +67,7 @@ fn labelled(text: &str, count: usize) -> String {
     }
 }
 
+#[derive(Clone)]
 enum Content {
     /// The label and when it was pressed.
     Chord(String, Vec<u64>),
@@ -73,6 +75,7 @@ enum Content {
     Text(Vec<(u64, String)>),
 }
 
+#[derive(Clone)]
 struct Entry {
     id: u64,
     content: Content,
@@ -130,9 +133,9 @@ impl Entry {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct KeyLog {
-    entries: Vec<Entry>,
+    entries: Log<Entry>,
     next_id: u64,
 }
 
@@ -207,8 +210,31 @@ impl KeyLog {
         item
     }
 
-    /// Ends the open item, as at a pause.
-    pub(super) fn close(&mut self) -> Option<KeyItem> {
+    /// Ends the open item with what is in it up to `last_ns`, as at a pause.
+    pub(super) fn cut(&mut self, last_ns: u64) -> Option<KeyItem> {
+        let entry = self.open()?;
+        let left = match &mut entry.content {
+            Content::Chord(_, times) => {
+                times.retain(|at| *at <= last_ns);
+                times.last().copied()
+            }
+            Content::Text(steps) => {
+                steps.retain(|(at, _)| *at <= last_ns);
+                steps.last().map(|(at, _)| *at)
+            }
+        };
+        entry.last_ns = left.unwrap_or(last_ns);
+        entry.closed = true;
+        let mut item = entry.item();
+        if left.is_none() {
+            item.text.clear();
+            self.entries.pop();
+        }
+        Some(item)
+    }
+
+    /// Ends the open item.
+    fn close(&mut self) -> Option<KeyItem> {
         let entry = self.open()?;
         entry.closed = true;
         Some(entry.item())

@@ -5,6 +5,7 @@
 use crate::capture::model::{Button, CursorSample, Event};
 
 use super::live::PointerPosition;
+use super::log::Log;
 
 const MS: u64 = 1_000_000;
 /// Logical pixels a press may wander and still be a click.
@@ -18,6 +19,7 @@ const SAMPLE_NS: u64 = 1_000 * MS / 15;
 /// Moves shorter than this, in logical pixels, are not worth a sample.
 const MIN_MOVE: f64 = 2.0;
 
+#[derive(Clone)]
 struct Press {
     button: Button,
     at_ns: u64,
@@ -26,6 +28,7 @@ struct Press {
     wandered: f64,
 }
 
+#[derive(Clone)]
 enum Gesture {
     Click {
         at: PointerPosition,
@@ -44,13 +47,13 @@ enum Gesture {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct PointerLog {
     /// `None` while the pointer is off the output or hidden.
     position: Option<PointerPosition>,
     presses: Vec<Press>,
-    gestures: Vec<Gesture>,
-    samples: Vec<PointerPosition>,
+    gestures: Log<Gesture>,
+    samples: Log<PointerPosition>,
     /// The newest position, not yet old enough to be a sample of its own.
     waiting: Option<PointerPosition>,
 }
@@ -154,6 +157,16 @@ impl PointerLog {
         self.presses.clear();
     }
 
+    /// Starts a span with the pointer at `position`, whatever was before.
+    pub(super) fn begin(&mut self, position: Option<PointerPosition>) {
+        self.forget();
+        self.waiting = None;
+        self.position = position;
+        if let Some(position) = position.filter(PointerPosition::on_target) {
+            self.samples.push(position);
+        }
+    }
+
     /// Forgets where the pointer was and what is pressed, as at a pause.
     pub(super) fn forget(&mut self) {
         self.position = None;
@@ -185,32 +198,35 @@ impl PointerLog {
     }
 
     fn push_sample(&mut self, position: PointerPosition) {
-        let moved = self
-            .samples
-            .last()
-            .is_none_or(|last| distance(*last, position) >= MIN_MOVE);
-        if moved && position.on_target() {
+        if self.is_worth_a_sample(&position) {
             self.samples.push(position);
         }
     }
 
+    fn is_worth_a_sample(&self, position: &PointerPosition) -> bool {
+        let last = self.samples.last();
+        let moved = last.is_none_or(|last| distance(*last, *position) >= MIN_MOVE);
+        moved && position.on_target()
+    }
+
     /// `kept` gives the capture time of what counts, in nanoseconds.
-    pub(super) fn finish(
-        mut self,
+    pub(super) fn collect(
+        &self,
         kept: &dyn Fn(u64) -> Option<u64>,
     ) -> (Vec<Event>, Vec<CursorSample>) {
-        if let (Some(rest), Some(last)) = (self.waiting.take(), self.samples.last()) {
+        let resting = self.waiting.zip(self.samples.last()).map(|(rest, last)| {
             let at_ns = rest.at_ns.max(last.at_ns + SAMPLE_NS);
-            self.push_sample(PointerPosition { at_ns, ..rest });
-        }
+            PointerPosition { at_ns, ..rest }
+        });
+        let resting = resting.filter(|rest| self.is_worth_a_sample(rest));
         let events = self
             .gestures
             .iter()
             .filter_map(|gesture| gesture.event(kept))
             .collect();
-        let mut samples: Vec<CursorSample> = Vec::with_capacity(self.samples.len());
+        let mut samples: Vec<CursorSample> = Vec::new();
         let mut last_ns = None;
-        for sample in &self.samples {
+        for sample in self.samples.iter().chain(&resting) {
             let Some(at) = kept(sample.at_ns) else {
                 continue;
             };
@@ -281,7 +297,7 @@ mod tests {
     }
 
     fn finish(log: PointerLog, clock: &CaptureClock) -> (Vec<Event>, Vec<CursorSample>) {
-        log.finish(&|at_ns| clock.at_ns(at_ns))
+        log.collect(&|at_ns| clock.at_ns(at_ns))
     }
 
     fn events(log: PointerLog) -> Vec<Event> {
