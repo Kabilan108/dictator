@@ -184,6 +184,21 @@ pub struct Job {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDefaults {
+    pub microphone: bool,
+    pub desktop_audio: bool,
+}
+
+/// What a `start` that leaves a field out would use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Defaults {
+    pub annotate: AudioDefaults,
+    pub record: AudioDefaults,
+    pub meeting: AudioDefaults,
+    pub keys: KeyDisplay,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub phase: Phase,
@@ -208,6 +223,8 @@ pub struct State {
     #[serde(default)]
     pub drawing: bool,
     pub actions: Vec<Action>,
+    #[serde(default)]
+    pub defaults: Defaults,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
