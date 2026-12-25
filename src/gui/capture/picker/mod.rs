@@ -127,7 +127,8 @@ impl Picker {
 
     /// Opens the picker and sends one [`Choice`] once it is off the screen.
     /// An open picker is cancelled and leaves the screen first. With one
-    /// output, choosing a monitor shows nothing.
+    /// output, choosing a monitor shows nothing. A pick cancelled before it
+    /// opened answers at once, so the screen is clear only after a target.
     pub fn pick(&self, request: PickRequest) -> oneshot::Receiver<Choice> {
         let (reply, choice) = oneshot::channel();
         self.host.update_if(move |host, _| {
