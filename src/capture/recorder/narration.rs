@@ -60,10 +60,12 @@ impl Narration {
             // A header that is always right makes the file readable after a
             // crash.
             .and_then(|()| self.file.write_at(0, &header(self.written)))
-            .context("write the narration")
+            .context("write the narration")?;
+        self.file.mark(HEADER as u64 + u64::from(self.written));
+        Ok(())
     }
 
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(&mut self) -> Result<()> {
         self.push(&[0.0; TAPS / 2])?;
         self.file.finish().context("write the narration")
     }

@@ -10,6 +10,7 @@ use ffmpeg_sys_next as ff;
 use super::ffi::{
     Codec, EAGAIN, Frame, MS_TIME_BASE, Options, Packet, Scaler, c_path, check, quiet_log, rescale,
 };
+use super::recover::scan;
 use crate::capture::model;
 
 /// Requests further apart than this seek instead of decoding everything
@@ -24,6 +25,10 @@ pub struct MovieInfo {
     pub height: u32,
     pub video_codec: String,
     pub audio: Vec<AudioInfo>,
+    /// Still in the fragments a cut-off recording leaves. It plays, though some
+    /// players cannot tell its length; `recover` finishes it once there is
+    /// room for a copy.
+    pub unfinished: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -66,6 +71,9 @@ pub fn probe(movie: &Path) -> Result<MovieInfo> {
             height: video.height as u32,
             video_codec: codec_name(video.codec_id),
             audio,
+            unfinished: scan(movie)
+                .with_context(|| format!("read {}", movie.display()))?
+                .unfinished,
         })
     }
 }

@@ -18,12 +18,11 @@ use memmap2::{MmapOptions, MmapRaw};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use wayland_client::backend::WaylandError;
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool,
 };
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop, event_created_child,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
 };
 use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
@@ -292,26 +291,33 @@ impl Screen {
     pub fn connect(target: &Target, cursor: bool, cancel: &CancellationToken) -> Result<Self> {
         let connection =
             Connection::connect_to_env().context("could not connect to the compositor")?;
-        let (globals, mut queue) = registry_queue_init::<State>(&connection)
-            .context("could not list the compositor's interfaces")?;
+        Self::connect_on(&connection, target, cursor, cancel)
+    }
+
+    fn connect_on(
+        connection: &Connection,
+        target: &Target,
+        cursor: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        let mut queue = connection.new_event_queue::<State>();
         let handle = queue.handle();
+        let mut state = State::default();
+        let globals = Globals::list(connection, &mut queue, &mut state, cancel)?;
         let missing = "the compositor does not support ext-image-copy-capture-v1";
-        let manager: ExtImageCopyCaptureManagerV1 =
-            globals.bind(&handle, 1..=1, ()).context(missing)?;
+        let manager: ExtImageCopyCaptureManagerV1 = globals.bind(&handle, 1).context(missing)?;
         let sources: ExtOutputImageCaptureSourceManagerV1 =
-            globals.bind(&handle, 1..=1, ()).context(missing)?;
+            globals.bind(&handle, 1).context(missing)?;
         let shm: wl_shm::WlShm = globals
-            .bind(&handle, 1..=1, ())
+            .bind(&handle, 1)
             .context("the compositor has no shared memory")?;
         let xdg_outputs: ZxdgOutputManagerV1 = globals
-            .bind(&handle, 1..=3, ())
+            .bind(&handle, 3)
             .context("the compositor does not say where outputs are")?;
 
-        let mut state = State::default();
         bind_outputs(&globals, &handle, &xdg_outputs, &mut state);
-        connection.display().sync(&handle, ());
         let what = "say which outputs there are";
-        await_answer(&mut queue, &mut state, cancel, what, |state| state.synced)?;
+        sync(connection, &mut queue, &mut state, cancel, what)?;
         let output = state
             .outputs
             .iter()
@@ -386,13 +392,13 @@ impl Screen {
         Ok(screen)
     }
 
-    fn open_gpu(&self, globals: &GlobalList) -> Result<(Arc<Gpu>, ZwpLinuxDmabufV1)> {
+    fn open_gpu(&self, globals: &Globals) -> Result<(Arc<Gpu>, ZwpLinuxDmabufV1)> {
         let offer = &self.state.offer;
         let device = offer
             .device
             .context("the compositor offers no GPU memory")?;
         let importer = globals
-            .bind(&self.queue.handle(), 3..=3, ())
+            .bind(&self.queue.handle(), 3)
             .context("the compositor takes no GPU memory")?;
         Ok((Gpu::open(device, &offer.modifiers)?, importer))
     }
@@ -809,6 +815,64 @@ fn await_answer(
     Ok(())
 }
 
+/// Waits until the compositor has handled everything asked of it so far.
+fn sync(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    cancel: &CancellationToken,
+    what: &str,
+) -> Result<()> {
+    state.synced = false;
+    connection.display().sync(&queue.handle(), ());
+    await_answer(queue, state, cancel, what, |state| state.synced)
+}
+
+/// What the compositor offers. `wayland_client` can list it too, but only
+/// while blocking.
+struct Globals {
+    registry: wl_registry::WlRegistry,
+    list: Vec<Global>,
+}
+
+struct Global {
+    name: u32,
+    interface: String,
+    version: u32,
+}
+
+impl Globals {
+    fn list(
+        connection: &Connection,
+        queue: &mut EventQueue<State>,
+        state: &mut State,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        let registry = connection.display().get_registry(&queue.handle(), ());
+        sync(connection, queue, state, cancel, "list its interfaces")?;
+        Ok(Self {
+            registry,
+            list: std::mem::take(&mut state.globals),
+        })
+    }
+
+    /// Binds the interface of `I` at up to version `most`.
+    fn bind<I>(&self, handle: &QueueHandle<State>, most: u32) -> Result<I>
+    where
+        I: Proxy + 'static,
+        State: Dispatch<I, ()>,
+    {
+        let wanted = I::interface().name;
+        let global = self
+            .list
+            .iter()
+            .find(|global| global.interface == wanted)
+            .with_context(|| format!("there is no {wanted}"))?;
+        let version = global.version.min(most);
+        Ok(self.registry.bind(global.name, version, handle, ()))
+    }
+}
+
 /// The socket has nothing to give or no room right now, which is no error.
 fn is_busy(err: &WaylandError) -> bool {
     matches!(err, WaylandError::Io(err) if err.kind() == std::io::ErrorKind::WouldBlock)
@@ -1038,6 +1102,7 @@ impl Drop for Buffer {
 
 #[derive(Default)]
 struct State {
+    globals: Vec<Global>,
     outputs: Vec<OutputInfo>,
     /// Events of sessions other than this one are leftovers.
     generation: u64,
@@ -1046,7 +1111,7 @@ struct State {
     capture: Capture,
     /// The compositor's answer to the last GPU buffer; empty if it refused.
     imported: Option<Option<wl_buffer::WlBuffer>>,
-    /// Everything asked for before the first sync is answered.
+    /// Everything asked for before the last [`sync`] is answered.
     synced: bool,
 }
 
@@ -1108,20 +1173,21 @@ impl Capture {
 }
 
 fn bind_outputs(
-    globals: &GlobalList,
+    globals: &Globals,
     handle: &QueueHandle<State>,
     xdg_outputs: &ZxdgOutputManagerV1,
     state: &mut State,
 ) {
-    let outputs: Vec<_> = globals.contents().with_list(|list| {
-        list.iter()
-            .filter(|global| global.interface == "wl_output")
-            .map(|global| (global.name, global.version.min(4)))
-            .collect()
-    });
-    for (name, version) in outputs {
+    let outputs = globals
+        .list
+        .iter()
+        .filter(|global| global.interface == "wl_output");
+    for global in outputs {
         let index = state.outputs.len();
-        let output: wl_output::WlOutput = globals.registry().bind(name, version, handle, index);
+        let output: wl_output::WlOutput =
+            globals
+                .registry
+                .bind(global.name, global.version.min(4), handle, index);
         xdg_outputs.get_xdg_output(&output, handle, index);
         state.outputs.push(OutputInfo {
             output,
@@ -1132,15 +1198,27 @@ fn bind_outputs(
     }
 }
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
+        event: wl_registry::Event,
+        _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            state.globals.push(Global {
+                name,
+                interface,
+                version,
+            });
+        }
     }
 }
 
@@ -1509,10 +1587,13 @@ mod tests {
 
     #[test]
     fn a_silent_compositor_does_not_hold_up_a_cancelled_start() {
-        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        let connection = Connection::from_socket(ours).unwrap();
-        let mut queue = connection.new_event_queue::<State>();
-        connection.display().sync(&queue.handle(), ());
+        let connect = |cancel: &CancellationToken| {
+            let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let connection = Connection::from_socket(ours).unwrap();
+            let before = Instant::now();
+            let refused = Screen::connect_on(&connection, &Target::default(), true, cancel);
+            (refused.err().unwrap().to_string(), before.elapsed())
+        };
         let cancel = CancellationToken::new();
         std::thread::spawn({
             let cancel = cancel.clone();
@@ -1521,18 +1602,12 @@ mod tests {
                 cancel.cancel();
             }
         });
-        let before = Instant::now();
-        let mut state = State::default();
-        let answer = await_answer(&mut queue, &mut state, &cancel, "answer", |state| {
-            state.synced
-        });
-        assert!(answer.unwrap_err().to_string().contains("cancelled"));
-        assert!(before.elapsed() < Duration::from_secs(2));
+        let (why, took) = connect(&cancel);
+        assert!(why.contains("cancelled"), "{why}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
 
-        let never = CancellationToken::new();
-        let answer = await_answer(&mut queue, &mut state, &never, "answer", |state| {
-            state.synced
-        });
-        assert!(answer.unwrap_err().to_string().contains("in time"));
+        let (why, took) = connect(&CancellationToken::new());
+        assert!(why.contains("list its interfaces in time"), "{why}");
+        assert!(took >= ANSWER_TIMEOUT, "{took:?}");
     }
 }

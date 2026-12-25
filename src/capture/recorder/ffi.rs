@@ -2,14 +2,13 @@
 //! rest of the module neither frees nor leaks by hand.
 
 use std::ffi::{CStr, CString, c_int};
-use std::fs::File;
 use std::path::Path;
 use std::ptr;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use ffmpeg_sys_next as ff;
 
-use super::disk::DiskFile;
+use super::disk::{DiskFile, Storage};
 
 /// The movie's video clock: fine enough for any refresh rate, and the one
 /// players expect.
@@ -30,6 +29,21 @@ pub(super) fn rescale(value: i64, from: ff::AVRational, to: ff::AVRational) -> i
     unsafe { ff::av_rescale_q(value, from, to) }
 }
 
+/// A failed FFmpeg call.
+#[derive(Debug)]
+struct Failure {
+    code: c_int,
+    text: String,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Failure {}
+
 pub(super) fn check(code: c_int, what: &str) -> Result<c_int> {
     if code >= 0 {
         return Ok(code);
@@ -40,7 +54,22 @@ pub(super) fn check(code: c_int, what: &str) -> Result<c_int> {
         ff::av_strerror(code, text.as_mut_ptr(), text.len());
         CStr::from_ptr(text.as_ptr()).to_string_lossy().into_owned()
     };
-    Err(anyhow!("{what}: {message}"))
+    let text = format!("{what}: {message}");
+    Err(Failure { code, text }.into())
+}
+
+/// Something failed because the disk has no more room for this user or file.
+pub(super) fn is_out_of_space(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let code = if let Some(failure) = cause.downcast_ref::<Failure>() {
+            Some(-failure.code)
+        } else {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+        };
+        matches!(code, Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG))
+    })
 }
 
 pub(super) fn c_path(path: &Path) -> Result<CString> {
@@ -454,6 +483,8 @@ struct Sink {
     file: Option<DiskFile>,
     at: u64,
     length: u64,
+    /// How much of the file was last marked as complete.
+    marked: u64,
 }
 
 unsafe extern "C" fn sink_write(
@@ -500,7 +531,7 @@ unsafe extern "C" fn sink_seek(opaque: *mut libc::c_void, offset: i64, whence: c
 }
 
 impl Output {
-    pub fn create(file: File, muxer: &str) -> Result<Self> {
+    pub fn create(file: impl Storage, muxer: &str) -> Result<Self> {
         const BUFFER: usize = 1 << 16;
         let muxer = CString::new(muxer)?;
         let mut output = Self {
@@ -510,6 +541,7 @@ impl Output {
                 file: Some(DiskFile::new(file)?),
                 at: 0,
                 length: 0,
+                marked: 0,
             }),
         };
         // SAFETY: the name is NUL-terminated, `context` an out pointer, and the
@@ -614,19 +646,57 @@ impl Output {
         })
     }
 
+    /// Writes a packet in order with those of the other streams, which may have
+    /// to wait for them.
     pub fn write(&mut self, stream: usize, packet: Packet) -> Result<()> {
-        // SAFETY: the header is written and `stream` came from `add_stream`;
-        // the muxer takes the packet's contents and leaves it empty.
+        self.address(stream, &packet);
+        // SAFETY: the header is written; the muxer takes the packet's contents
+        // and leaves it empty.
+        check(
+            unsafe { ff::av_interleaved_write_frame(self.context, packet.0) },
+            "write the movie",
+        )?;
+        Ok(())
+    }
+
+    /// Writes a packet to a fragmented file whatever the other streams are at.
+    /// A fragment that this completes goes to the file at once.
+    pub fn write_now(&mut self, stream: usize, packet: &Packet) -> Result<()> {
+        self.address(stream, packet);
+        self.write_through(packet.0)
+    }
+
+    /// Ends the current fragment here. Every stream must have had a packet.
+    pub fn end_fragment(&mut self) -> Result<()> {
+        self.write_through(ptr::null_mut())
+    }
+
+    fn write_through(&mut self, packet: *mut ff::AVPacket) -> Result<()> {
+        // SAFETY: the header is written, and the packet null or valid.
+        let written = unsafe {
+            let written = ff::av_write_frame(self.context, packet);
+            // Fragments are put together in memory, so the file only ever gets
+            // whole ones.
+            ff::avio_flush((*self.context).pb);
+            written.min((*(*self.context).pb).error)
+        };
+        check(written, "write the movie")?;
+        if self.sink.length != self.sink.marked {
+            self.sink.marked = self.sink.length;
+            if let Some(file) = &self.sink.file {
+                file.mark(self.sink.length);
+            }
+        }
+        Ok(())
+    }
+
+    fn address(&self, stream: usize, packet: &Packet) {
+        // SAFETY: `stream` came from `add_stream` and the packet is valid.
         unsafe {
             let to = (**(*self.context).streams.add(stream)).time_base;
             ff::av_packet_rescale_ts(packet.0, self.time_bases[stream], to);
             (*packet.0).stream_index = stream as c_int;
-            check(
-                ff::av_interleaved_write_frame(self.context, packet.0),
-                "write the movie",
-            )?;
         }
-        Ok(())
     }
 
     /// Completes the file and waits until it is on its way to the disk.
@@ -637,7 +707,11 @@ impl Output {
             ff::avio_flush((*self.context).pb);
             (trailer, (*(*self.context).pb).error)
         };
-        let saved = self.sink.file.take().map_or(Ok(()), DiskFile::finish);
+        let saved = self
+            .sink
+            .file
+            .take()
+            .map_or(Ok(()), |mut file| file.finish());
         saved.context("save the movie")?;
         check(trailer, "finish the movie")?;
         check(written, "save the movie")?;

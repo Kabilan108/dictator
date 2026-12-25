@@ -170,17 +170,24 @@ impl VideoEncoder {
             ])?,
             Encoder::Vaapi => {
                 attach_vaapi_frames(&mut codec, format)?;
-                Options::new(&[("rc_mode", "CQP"), ("qp", "22"), ("profile", "high")])?
+                Options::new(&[
+                    ("rc_mode", "CQP"),
+                    ("qp", "22"),
+                    ("profile", "high"),
+                    ("async_depth", "1"),
+                ])?
             }
             Encoder::X264 => {
                 let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
-                // SAFETY: the context is not open yet. Every thread holds back
-                // a picture, so more of them only add delay and memory.
+                // SAFETY: the context is not open yet.
                 unsafe { (*codec.as_ptr()).thread_count = cores.min(X264_THREADS) as i32 };
                 // Above 2560x1440 "superfast" cannot be relied on for 60 fps.
                 let fast = u64::from(format.width) * u64::from(format.height) <= 2560 * 1440;
                 Options::new(&[
                     ("preset", if fast { "superfast" } else { "ultrafast" }),
+                    // Threads share each picture instead of holding back one
+                    // each, which a kill would lose.
+                    ("tune", "zerolatency"),
                     ("crf", "23"),
                     ("forced-idr", "1"),
                 ])?

@@ -1,12 +1,12 @@
 //! The movie file: one H.264 picture track and any number of AAC tracks.
 
-use std::fs::File;
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use ffmpeg_sys_next as ff;
 
 use super::cuda::Cuda;
+use super::disk::Storage;
 use super::ffi::{
     Codec, Frame, NS_TIME_BASE, Options, Output, Packet, VIDEO_TIME_BASE, check, quiet_log, rescale,
 };
@@ -15,6 +15,8 @@ use super::video::{Encoder, VideoEncoder, VideoFormat};
 
 pub(super) const SAMPLE_RATE: u32 = 48_000;
 const AAC_FRAME: usize = 1024;
+/// What a kill can cost besides what is still on its way here.
+const FRAGMENT_US: &str = "200000";
 
 pub(super) struct AudioFormat<'a> {
     pub channels: usize,
@@ -22,8 +24,9 @@ pub(super) struct AudioFormat<'a> {
 }
 
 /// Writes fragments while recording and turns the file into an ordinary MP4
-/// when finished, so a crash or kill still leaves everything but the last
-/// second or two playable, and a clean stop needs no second copy of the file.
+/// when finished, so a crash or kill leaves everything but the last moments
+/// playable, and a clean stop needs no second copy of the file. Each track is
+/// written as it comes: sound takes longer to get here than pictures do.
 pub(super) struct Movie {
     output: Output,
     video: VideoEncoder,
@@ -40,7 +43,7 @@ pub(super) struct Movie {
 
 impl Movie {
     pub fn create(
-        file: File,
+        file: impl Storage,
         format: VideoFormat,
         encoders: &[Encoder],
         cuda: Option<&Cuda>,
@@ -60,7 +63,7 @@ impl Movie {
                 "movflags",
                 "+hybrid_fragmented+delay_moov+default_base_moof",
             ),
-            ("frag_duration", "1000000"),
+            ("frag_duration", FRAGMENT_US),
         ])?)?;
         Ok(Self {
             output,
@@ -107,7 +110,7 @@ impl Movie {
             if let Some(mut held) = self.held.take() {
                 let duration = packet.pts() - held.pts();
                 held.set_duration(duration);
-                self.output.write(self.video_stream, held)?;
+                self.output.write_now(self.video_stream, &held)?;
             }
             self.held = Some(packet);
         }
@@ -119,15 +122,32 @@ impl Movie {
         self.audio[track].push(samples, &mut self.output)
     }
 
+    /// Puts everything up to `end_ns` of capture time in the file, before a
+    /// pause. The next picture comes at that time or later.
+    pub fn flush(&mut self, end_ns: u64) -> Result<()> {
+        self.release_held(end_ns)?;
+        // Before that the file has no header, which describes every track.
+        if self.pictures > 0 && self.audio.iter().all(|track| track.written) {
+            self.output.end_fragment()?;
+        }
+        Ok(())
+    }
+
+    fn release_held(&mut self, end_ns: u64) -> Result<()> {
+        if let Some(mut held) = self.held.take() {
+            let end = rescale(end_ns as i64, NS_TIME_BASE, VIDEO_TIME_BASE).max(held.pts() + 1);
+            held.set_duration(end - held.pts());
+            self.last_pts = self.last_pts.max(Some(end - 1));
+            self.output.write_now(self.video_stream, &held)?;
+        }
+        Ok(())
+    }
+
     /// Ends the movie at `end_ns` of capture time.
-    pub fn finish(mut self, end_ns: u64) -> Result<()> {
+    pub fn finish(&mut self, end_ns: u64) -> Result<()> {
         self.video.finish()?;
         self.drain_video()?;
-        if let Some(mut held) = self.held.take() {
-            let end = rescale(end_ns as i64, NS_TIME_BASE, VIDEO_TIME_BASE);
-            held.set_duration((end - held.pts()).max(1));
-            self.output.write(self.video_stream, held)?;
-        }
+        self.release_held(end_ns)?;
         for track in &mut self.audio {
             track.finish(&mut self.output)?;
         }
@@ -141,6 +161,8 @@ struct AudioTrack {
     channels: usize,
     pending: Vec<f32>,
     pts: i64,
+    /// The file has some of this track.
+    written: bool,
 }
 
 impl AudioTrack {
@@ -170,6 +192,7 @@ impl AudioTrack {
             channels: format.channels,
             pending: Vec::new(),
             pts: 0,
+            written: false,
         })
     }
 
@@ -224,7 +247,8 @@ impl AudioTrack {
 
     fn drain(&mut self, output: &mut Output) -> Result<()> {
         while let Some(packet) = self.codec.receive_packet()? {
-            output.write(self.stream, packet)?;
+            output.write_now(self.stream, &packet)?;
+            self.written = true;
         }
         Ok(())
     }
