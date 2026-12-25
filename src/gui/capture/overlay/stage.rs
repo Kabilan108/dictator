@@ -2183,6 +2183,7 @@ mod tests {
         CaptureOverlay {
             handle,
             ledger: Arc::new(Mutex::new(Arc::clone(&stage.ledger))),
+            installed: std::time::Instant::now(),
         }
     }
 
