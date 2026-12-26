@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-Build and run the project (Rust, `cargo`; run everything through `nix develop -c`, which provides the toolchain, `pactl`/`parec` and the GUI libraries):
+Run local commands through `nix develop -c` for the Rust toolchain, `pactl`/`parec` and GUI libraries.
 ```bash
 make build         # release build, copied to build/dictator
 make run           # build and run daemon
@@ -12,9 +12,12 @@ make install       # cargo install --path . --locked
 make test          # cargo test (unit + integration tests)
 make check         # cargo fmt --check + cargo clippy -D warnings
 make check-gui     # same with --features gui (needed when touching src/gui/)
+make test-gui      # tests with --features gui
 make clean         # remove build artifacts
 make deps          # cargo update
 ```
+
+For heavy builds and tests, follow the `burst` skill. Run `burst run -- 'make check-gui && make test-gui'` to share build output across both checks. Burst enters the dev shell itself. Keep daemon runs, installation, cleanup and dependency updates local.
 
 ## Architecture
 
