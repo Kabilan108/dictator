@@ -1,0 +1,1 @@
+prepare = "cargo clippy --features gui --all-targets; cargo test --features gui --no-run"
