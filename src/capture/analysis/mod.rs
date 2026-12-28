@@ -66,6 +66,7 @@ pub fn analyse(
     let size = area_size(&session.target);
     let overlay = ink::Overlay::new(
         &session.strokes,
+        &session.pauses,
         &session.events,
         &session.cursor,
         &options.overlay,

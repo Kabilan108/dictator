@@ -178,6 +178,7 @@ pub fn session() -> Session {
                 ],
             },
         ],
+        pauses: Vec::new(),
     }
 }
 

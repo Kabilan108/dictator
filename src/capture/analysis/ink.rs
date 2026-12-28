@@ -1,7 +1,7 @@
 //! What the overlay baked into the video, and when: fading ink, click ripples
 //! and key labels. Keyframes are timed by it and screen comparisons skip it.
 
-use crate::capture::model::{CursorSample, Event, Stroke, Tool};
+use crate::capture::model::{CursorSample, Event, Pause, Stroke, Tool};
 
 /// Ink stays this long after the pointer lifts, then fades over `INK_FADE_MS`.
 pub const INK_HOLD_MS: u64 = 650;
@@ -37,37 +37,54 @@ impl Default for OverlayLook {
     }
 }
 
-/// The part of the area key labels can appear in, `[x0, y0, x1, y1]`: a few rows above the bottom
-/// centre, which the overlay scales with the area.
-fn keys_area([width, height]: [f32; 2]) -> [f32; 4] {
+/// How many key labels show at once.
+const MOST_LABELS: usize = 3;
+
+/// The part of the area that this many key labels can appear in, `[x0, y0, x1, y1]`: rows above
+/// the bottom centre, which the overlay scales with the area.
+fn keys_area([width, height]: [f32; 2], labels: usize) -> [f32; 4] {
     let scale = (width.min(1.6 * height) / 1_280.0).clamp(0.7, 1.5);
-    let top = 1.0 - (184.0 * scale + 40.0) / height;
+    let rows = 22.0 + 54.0 * labels.min(MOST_LABELS) as f32;
+    let top = 1.0 - (rows * scale + 40.0) / height;
     [0.2, top.max(0.0), 0.8, 1.0]
+}
+
+/// Capture time with the pauses put back in. Ink fades in this time: it is gone after a pause.
+fn with_pauses(pauses: &[Pause], t: u64) -> u64 {
+    let before = pauses.iter().take_while(|pause| pause.t <= t);
+    t + before.map(|pause| pause.lasted_ms).sum::<u64>()
 }
 
 /// A stroke and when the overlay began to fade it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Drawn<'a> {
     pub stroke: &'a Stroke,
+    pauses: &'a [Pause],
+    /// Counted with the pauses.
     fades_at: u64,
 }
 
 /// The strokes in the order given. One started before the last ones begin to fade joins their
 /// group, and a group holds until `INK_HOLD_MS` after its last stroke.
-pub(super) fn drawn(strokes: &[Stroke]) -> Vec<Drawn<'_>> {
+pub(super) fn drawn<'a>(strokes: &'a [Stroke], pauses: &'a [Pause]) -> Vec<Drawn<'a>> {
     let mut order: Vec<usize> = (0..strokes.len()).collect();
     order.sort_by_key(|&i| strokes[i].t0);
     let mut out: Vec<Drawn> = strokes
         .iter()
-        .map(|stroke| Drawn {
-            stroke,
-            fades_at: stroke.t1 + INK_HOLD_MS,
+        .map(|stroke| {
+            let mut drawn = Drawn {
+                stroke,
+                pauses,
+                fades_at: 0,
+            };
+            drawn.fades_at = with_pauses(pauses, drawn.done_at()) + INK_HOLD_MS;
+            drawn
         })
         .collect();
     let mut group: Vec<usize> = Vec::new();
     let mut fades_at = 0;
     for i in order {
-        if strokes[i].t0 >= fades_at {
+        if with_pauses(pauses, strokes[i].t0) >= fades_at {
             group.clear();
         }
         group.push(i);
@@ -80,25 +97,53 @@ pub(super) fn drawn(strokes: &[Stroke]) -> Vec<Drawn<'_>> {
 }
 
 impl Drawn<'_> {
+    /// When all of it was there. A pause ends a stroke, and the last picture with it is from
+    /// before that.
+    fn done_at(&self) -> u64 {
+        let Stroke { t0, t1, .. } = *self.stroke;
+        let cut = self
+            .pauses
+            .iter()
+            .find(|pause| t0 < pause.t && pause.t <= t1);
+        cut.map_or(t1, |pause| pause.t - 1)
+    }
+
+    /// The last moment before it begins to fade.
+    fn holds_until(&self) -> u64 {
+        let mut removed = 0;
+        for pause in self.pauses {
+            if self.fades_at < pause.t + removed {
+                break;
+            }
+            if self.fades_at < pause.t + removed + pause.lasted_ms {
+                return pause.t.saturating_sub(1);
+            }
+            removed += pause.lasted_ms;
+        }
+        self.fades_at - removed
+    }
+
     /// How opaque the finished stroke is at `t`; one still being drawn counts as not there.
     pub fn opacity(&self, t: u64) -> f32 {
-        if t < self.stroke.t1 {
+        if t < self.done_at() {
             return 0.0;
         }
-        let faded = t.saturating_sub(self.fades_at) as f32 / INK_FADE_MS as f32;
+        let faded = with_pauses(self.pauses, t).saturating_sub(self.fades_at);
+        let faded = faded as f32 / INK_FADE_MS as f32;
         (1.0 - faded).max(0.0).powi(2)
     }
 
     /// Whether any of it may be in the video at `t`.
     fn inked(&self, t: u64) -> bool {
-        during(t, self.stroke.t0, self.fades_at + INK_FADE_MS)
+        t + LAG_MS >= self.stroke.t0
+            && with_pauses(self.pauses, t) <= self.fades_at + INK_FADE_MS + LAG_MS
     }
 }
 
 /// The span in which every stroke is complete and none has begun to fade.
 pub(super) fn fully_shown(strokes: &[Drawn]) -> Option<(u64, u64)> {
-    let from = strokes.iter().map(|drawn| drawn.stroke.t1).max()?;
-    let until = strokes.iter().map(|drawn| drawn.fades_at).min()?;
+    let from = strokes.iter().map(Drawn::done_at).max()?;
+    let until = strokes.iter().map(Drawn::holds_until).min()?;
     (from <= until).then_some((from, until))
 }
 
@@ -128,7 +173,7 @@ pub(super) fn best_moment(strokes: &[Drawn], size: [f32; 2]) -> u64 {
     };
     strokes
         .iter()
-        .map(|drawn| drawn.stroke.t1 + SETTLE_MS)
+        .map(|drawn| (drawn.done_at() + SETTLE_MS).min(drawn.holds_until()))
         .max_by(|&a, &b| score(a).total_cmp(&score(b)).then(a.cmp(&b)))
         .unwrap_or(0)
 }
@@ -194,13 +239,14 @@ pub(super) struct Mask {
 impl<'a> Overlay<'a> {
     pub fn new(
         strokes: &'a [Stroke],
+        pauses: &'a [Pause],
         events: &'a [Event],
         cursor: &'a [CursorSample],
         look: &'a OverlayLook,
         size: [f32; 2],
     ) -> Self {
         Self {
-            strokes: drawn(strokes),
+            strokes: drawn(strokes, pauses),
             events,
             cursor,
             look,
@@ -246,6 +292,7 @@ impl<'a> Overlay<'a> {
                 self.cover_stroke(&mut mask, drawn.stroke, unfinished);
             }
         }
+        let mut labels = 0;
         for event in self.events {
             if !times.iter().any(|&t| self.shows(event, t)) {
                 continue;
@@ -272,9 +319,12 @@ impl<'a> Overlay<'a> {
                         at = next;
                     }
                 }
-                Event::Keys { .. } => mask.cover_box(keys_area(self.size)),
+                Event::Keys { .. } => labels += 1,
                 Event::Scroll { .. } | Event::AppChange { .. } => {}
             }
+        }
+        if labels > 0 {
+            mask.cover_box(keys_area(self.size, labels));
         }
         Some(mask)
     }
@@ -406,7 +456,7 @@ mod tests {
     #[test]
     fn ink_holds_then_fades_ever_more_slowly() {
         let strokes = [line(0, 1_000, 0.2)];
-        let opacity = |t| drawn(&strokes)[0].opacity(t);
+        let opacity = |t| drawn(&strokes, &[])[0].opacity(t);
         assert_eq!(opacity(999), 0.0);
         assert_eq!(opacity(1_000), 1.0);
         assert_eq!(opacity(1_650), 1.0);
@@ -422,19 +472,22 @@ mod tests {
             line(0, 1_000, 0.2),
             line(1_649, 2_000, 0.2),
         ];
-        let fades: Vec<_> = drawn(&strokes).iter().map(|d| d.fades_at).collect();
+        let fades: Vec<_> = drawn(&strokes, &[]).iter().map(|d| d.fades_at).collect();
         assert_eq!(fades, [3_350, 2_650, 2_650]);
-        let first = drawn(&strokes)[1];
+        let first = drawn(&strokes, &[])[1];
         assert_eq!((first.opacity(2_650), first.opacity(3_300)), (1.0, 0.0));
         assert!(first.inked(3_300) && !first.inked(3_500));
-        assert_eq!(fully_shown(&drawn(&strokes)[1..]), Some((2_000, 2_650)));
-        assert_eq!(fully_shown(&drawn(&strokes)), None);
+        assert_eq!(
+            fully_shown(&drawn(&strokes, &[])[1..]),
+            Some((2_000, 2_650))
+        );
+        assert_eq!(fully_shown(&drawn(&strokes, &[])), None);
     }
 
     #[test]
     fn a_shaft_and_a_late_head_are_shown_together_rather_than_the_shaft_alone() {
         let strokes = [line(0, 1_000, 0.3), line(1_680, 1_740, 0.04)];
-        let drawn = drawn(&strokes);
+        let drawn = drawn(&strokes, &[]);
         assert_eq!(fully_shown(&drawn), None);
         let t = best_moment(&drawn, [1000.0, 1000.0]);
         assert_eq!(t, 1_740 + SETTLE_MS);
@@ -447,7 +500,7 @@ mod tests {
     #[test]
     fn a_big_stroke_wins_over_a_small_one_drawn_after_it_is_gone() {
         let strokes = [line(0, 1_000, 0.6), line(2_190, 2_200, 0.02)];
-        let drawn = drawn(&strokes);
+        let drawn = drawn(&strokes, &[]);
         let t = best_moment(&drawn, [1000.0, 1000.0]);
         assert_eq!(t, 1_000 + SETTLE_MS);
         assert_eq!(
@@ -473,7 +526,7 @@ mod tests {
             button: Button::Left,
         }];
         let look = OverlayLook::default();
-        let overlay = Overlay::new(&strokes, &events, &[], &look, [1000.0, 1000.0]);
+        let overlay = Overlay::new(&strokes, &[], &events, &[], &look, [1000.0, 1000.0]);
         for (t, on) in [(500, false), (1_200, true), (2_700, true), (3_200, false)] {
             assert_eq!(covered(&overlay, t, 25, 50), on, "{t}");
         }
@@ -498,14 +551,14 @@ mod tests {
             [(1_500, 0.5, 0.7), (3_000, 0.1, 0.9)].map(|(t, x, y)| CursorSample { t, x, y });
         let look = OverlayLook::default();
         let size = [1000.0, 1000.0];
-        let overlay = Overlay::new(&[], &events, &cursor, &look, size);
+        let overlay = Overlay::new(&[], &[], &events, &cursor, &look, size);
         for (x, y) in [(10, 10), (30, 40), (50, 70), (70, 40), (90, 10)] {
             assert!(covered(&overlay, 1_500, x, y), "{x}, {y}");
         }
         assert!(!covered(&overlay, 1_500, 50, 10) && !covered(&overlay, 1_500, 10, 90));
         // Without samples, the ring went straight there.
         assert!(covered(
-            &Overlay::new(&[], &events, &[], &look, size),
+            &Overlay::new(&[], &[], &events, &[], &look, size),
             1_500,
             50,
             10
@@ -514,21 +567,69 @@ mod tests {
 
     #[test]
     fn key_labels_cover_more_of_a_short_area() {
-        let top = |width, height| keys_area([width, height])[1];
+        let top = |width, height| keys_area([width, height], 3)[1];
         // 184 units of labels at the overlay's scale (1.35, 1.5, 0.7) and 40 to spare.
         assert!((top(1_920.0, 1_080.0) - (1.0 - 288.4 / 1_080.0)).abs() < 1e-4);
         assert!((top(3_840.0, 2_160.0) - (1.0 - 316.0 / 2_160.0)).abs() < 1e-4);
         assert!((top(800.0, 400.0) - (1.0 - 168.8 / 400.0)).abs() < 1e-4);
         assert_eq!(top(300.0, 100.0), 0.0);
 
-        let events = [Event::Keys {
-            t: 1_000,
-            t1: 1_100,
+        let press = |t| Event::Keys {
+            t,
+            t1: t + 100,
             text: "Ctrl+K".into(),
-        }];
+        };
         let look = OverlayLook::default();
-        let overlay = Overlay::new(&[], &events, &[], &look, [1_920.0, 1_080.0]);
-        assert!(covered(&overlay, 1_000, 50, 74) && !covered(&overlay, 1_000, 50, 72));
-        assert!(!covered(&overlay, 1_000, 15, 90));
+        // One label covers a row, and only as many as show at once count.
+        for (labels, top) in [(1, 86), (2, 80), (3, 73), (5, 73)] {
+            let events: Vec<_> = (0..labels).map(|i| press(1_000 + 100 * i)).collect();
+            let overlay = Overlay::new(&[], &[], &events, &[], &look, [1_920.0, 1_080.0]);
+            assert!(covered(&overlay, 1_500, 50, top), "{labels}");
+            assert!(!covered(&overlay, 1_500, 50, top - 1), "{labels}");
+            assert!(!covered(&overlay, 1_500, 15, 90));
+        }
+    }
+
+    #[test]
+    fn ink_is_gone_after_a_pause_and_not_before() {
+        let strokes = [line(500, 1_000, 0.3), line(1_500, 2_100, 0.3)];
+        let long = [Pause {
+            t: 1_300,
+            lasted_ms: 4_000,
+        }];
+        let inked = drawn(&strokes, &long);
+        assert_eq!(
+            (inked[0].opacity(1_299), inked[0].opacity(1_300)),
+            (1.0, 0.0)
+        );
+        assert!(inked[0].inked(1_299) && !inked[0].inked(1_300));
+        assert_eq!(fully_shown(&inked[..1]), Some((1_000, 1_299)));
+        assert_eq!(fully_shown(&inked), None);
+        assert_eq!(fully_shown(&inked[1..]), Some((2_100, 2_750)));
+
+        // A short pause only takes its own length off.
+        let short = [Pause {
+            t: 1_300,
+            lasted_ms: 100,
+        }];
+        assert_eq!(
+            fully_shown(&drawn(&strokes, &short)[..1]),
+            Some((1_000, 2_750))
+        );
+        let alone = drawn(&strokes[..1], &short);
+        assert_eq!(fully_shown(&alone), Some((1_000, 1_550)));
+    }
+
+    #[test]
+    fn a_stroke_that_a_pause_ended_is_looked_at_before_the_pause() {
+        let strokes = [line(500, 1_300, 0.3)];
+        let pauses = [Pause {
+            t: 1_300,
+            lasted_ms: 4_000,
+        }];
+        let inked = drawn(&strokes, &pauses);
+        let span = fully_shown(&inked).unwrap();
+        assert_eq!(settled_in(span), 1_299);
+        assert_eq!(missing_ink(&inked, 1_299), None);
     }
 }

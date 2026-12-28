@@ -1,6 +1,8 @@
 //! Capture time: milliseconds since the first recorded frame, with paused
 //! spans removed.
 
+use super::model::Pause;
+
 /// `CLOCK_MONOTONIC` in nanoseconds, the clock every source reports.
 pub fn monotonic_ns() -> u64 {
     let mut now = libc::timespec {
@@ -68,6 +70,25 @@ impl CaptureClock {
         self.at_ns(monotonic_ns).map(|ns| ns / 1_000_000)
     }
 
+    /// The pauses that ended.
+    pub fn pauses(&self) -> Vec<Pause> {
+        let mut removed = 0;
+        let ended = self
+            .pauses
+            .iter()
+            .filter_map(|&(from, until)| Some((from, until? - from)));
+        ended
+            .map(|(from, lasted_ns)| {
+                let t = (from - self.start_ns - removed) / 1_000_000;
+                removed += lasted_ns;
+                Pause {
+                    t,
+                    lasted_ms: lasted_ns / 1_000_000,
+                }
+            })
+            .collect()
+    }
+
     /// Time recorded up to `now_ns`; stands still during a pause.
     pub fn elapsed_ms(&self, now_ns: u64) -> u64 {
         self.elapsed_ns(now_ns) / 1_000_000
@@ -107,6 +128,18 @@ mod tests {
         assert_eq!(clock.at_ms(2_000 * MS), Some(500));
         assert_eq!(clock.at_ms(2_250 * MS), Some(750));
         assert_eq!(clock.elapsed_ms(2_250 * MS), 750);
+    }
+
+    #[test]
+    fn ended_pauses_are_told_in_capture_time() {
+        let mut clock = CaptureClock::new(1_000 * MS);
+        clock.pause(1_500 * MS);
+        clock.resume(2_500 * MS);
+        clock.pause(2_800 * MS);
+        clock.resume(2_900 * MS);
+        clock.pause(3_000 * MS);
+        let pauses = [(500, 1_000), (800, 100)].map(|(t, lasted_ms)| Pause { t, lasted_ms });
+        assert_eq!(clock.pauses(), pauses);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use tracing::warn;
 
 use super::machine::After;
 use super::ports::{Collected, Movie, RecordingSpec};
-use crate::capture::model::Stroke;
+use crate::capture::model::{Pause, Stroke};
 use crate::utils::create_private_dir;
 
 const JOURNAL: &str = "journal.json";
@@ -68,6 +68,8 @@ pub struct Journal {
     pub spec: RecordingSpec,
     pub movie: Option<Movie>,
     pub strokes: Vec<Stroke>,
+    #[serde(default)]
+    pub pauses: Vec<Pause>,
     /// `None` until the collector has said what it saw.
     pub collected: Option<Collected>,
     /// Capture time when the stop arrived; nothing after it counts.
@@ -283,6 +285,7 @@ impl Journals {
                 spec,
                 movie: None,
                 strokes: Vec::new(),
+                pauses: Vec::new(),
                 collected: None,
                 end_ms: None,
                 discarded: None,

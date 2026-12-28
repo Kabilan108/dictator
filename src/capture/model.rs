@@ -334,6 +334,14 @@ pub struct Frame {
     pub rgba: Arc<Vec<u8>>,
 }
 
+/// A stretch cut out of the recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pause {
+    /// The capture time at which it went on.
+    pub t: u64,
+    pub lasted_ms: u64,
+}
+
 /// Everything known about a recording when it stops; the pipeline's input.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
@@ -345,4 +353,6 @@ pub struct Session {
     pub events: Vec<Event>,
     pub cursor: Vec<CursorSample>,
     pub windows: Vec<WindowSnapshot>,
+    /// In order of time.
+    pub pauses: Vec<Pause>,
 }

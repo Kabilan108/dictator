@@ -404,6 +404,10 @@ impl Engine {
         }
         active.checkpoint = Instant::now();
         entry.journal.strokes.clone_from(&active.strokes);
+        entry.journal.pauses = self
+            .machine
+            .clock()
+            .map_or_else(Vec::new, |clock| clock.pauses());
         active.saved_in_pause = entry.save_or_warn() && paused;
         let Some(clock) = self.machine.clock().cloned() else {
             return;
@@ -1080,6 +1084,7 @@ impl Engine {
         self.reel.unload();
         active.over.cancel();
         let end_ms = clock.elapsed_ms(at_ns);
+        let pauses = clock.pauses();
         let spec = entry.journal.spec.clone();
         let limit = copy_limit(&spec, self.limits.stop);
         let recorder = Arc::clone(&self.parts.recorder);
@@ -1135,6 +1140,7 @@ impl Engine {
             entry.journal.after = after;
             entry.journal.end_ms = Some(end_ms);
             entry.journal.strokes = active.strokes;
+            entry.journal.pauses = pauses;
             entry.save_or_warn();
         }
         Vec::new()
@@ -1758,6 +1764,7 @@ fn pipeline_input(
             events: collected.events,
             cursor: collected.cursor,
             windows: collected.windows,
+            pauses: journal.pauses.clone(),
         },
         movie: spec.movie.clone(),
         narration: spec

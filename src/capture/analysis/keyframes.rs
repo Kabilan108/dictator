@@ -1047,7 +1047,7 @@ mod tests {
     };
     use super::super::{OverlayLook, marks_of};
     use super::*;
-    use crate::capture::model::{Frame, Stroke, TargetMode, TimedText, Tool};
+    use crate::capture::model::{Frame, Pause, Session, Stroke, TargetMode, TimedText, Tool};
 
     const SIZE: [f32; 2] = [640.0, 360.0];
 
@@ -1075,17 +1075,39 @@ mod tests {
         transcript: &Transcript,
         budget: usize,
     ) -> (Vec<Keyframe>, Vec<Mark>) {
+        let session = Session {
+            duration_ms,
+            strokes: strokes.to_vec(),
+            events: events.to_vec(),
+            ..Session::default()
+        };
+        select_in(&session, frames, transcript, budget)
+    }
+
+    fn select_in(
+        session: &Session,
+        frames: &[Frame],
+        transcript: &Transcript,
+        budget: usize,
+    ) -> (Vec<Keyframe>, Vec<Mark>) {
         let mut candidates = Candidates::new(&target(TargetMode::Display, 640.0, 360.0));
         candidates.extend(frames);
         let look = OverlayLook::default();
         let recording = Recording {
             candidates: &candidates,
-            overlay: &Overlay::new(strokes, events, &[], &look, SIZE),
+            overlay: &Overlay::new(
+                &session.strokes,
+                &session.pauses,
+                &session.events,
+                &[],
+                &look,
+                SIZE,
+            ),
             transcript,
-            duration_ms,
+            duration_ms: session.duration_ms,
         };
-        let mut marks = marks_of(strokes, SIZE);
-        let selected = select_keyframes(&recording, &mut marks, events, budget);
+        let mut marks = marks_of(&session.strokes, SIZE);
+        let selected = select_keyframes(&recording, &mut marks, &session.events, budget);
         (selected.into_iter().map(|s| s.keyframe).collect(), marks)
     }
 
@@ -1578,7 +1600,7 @@ mod tests {
         assert_eq!(marks.len(), 1);
         assert_eq!(selected[0].t, 4_520);
         assert!(
-            ink::drawn(&strokes)
+            ink::drawn(&strokes, &[])
                 .iter()
                 .all(|drawn| drawn.opacity(selected[0].t) == 1.0)
         );
@@ -1697,6 +1719,32 @@ mod tests {
         assert_eq!(times(&selected), [2_000]);
     }
 
+    /// The first arrow went during a pause of the recording, so no picture shows both.
+    #[test]
+    fn marks_around_a_pause_get_a_picture_each() {
+        let frames: Vec<_> = (0..=20).map(|i| frame(i * 200, 128)).collect();
+        let arrow = |t0, t1, y| stroke(Tool::Arrow, t0, t1, &[[0.2, y], [0.6, y]]);
+        let strokes = [arrow(500, 1_000, 0.3), arrow(1_500, 2_100, 0.6)];
+        for (lasted_ms, expected) in [(0, &[2_220][..]), (4_000, &[1_120, 2_220][..])] {
+            let session = Session {
+                duration_ms: 4_000,
+                strokes: strokes.to_vec(),
+                pauses: vec![Pause {
+                    t: 1_300,
+                    lasted_ms,
+                }],
+                ..Session::default()
+            };
+            let (selected, marks) = select_in(&session, &frames, &silent(), 6);
+            assert_eq!(times(&selected), expected);
+            assert!(
+                marks
+                    .iter()
+                    .all(|mark| !mark.description.contains("in its frame"))
+            );
+        }
+    }
+
     /// Without the mask, each of these is a change big enough to cut a keyframe.
     #[test]
     fn fading_ink_ripples_and_key_labels_are_not_scene_changes() {
@@ -1712,7 +1760,7 @@ mod tests {
         for f in &mut frames {
             draw_ink(f, &strokes);
             if (6_000..7_500).contains(&f.t) {
-                fill(f, [0.22, 0.56, 0.78, 0.98], [10, 10, 10], 1.0);
+                fill(f, [0.22, 0.75, 0.78, 0.98], [10, 10, 10], 1.0);
             }
             if (9_000..9_600).contains(&f.t) {
                 fill(f, [0.465, 0.34, 0.535, 0.46], [10, 10, 10], 1.0);
@@ -1726,7 +1774,7 @@ mod tests {
         candidates.extend(&frames);
         let look = OverlayLook::default();
         let differ = |a: usize, b: usize, events: &[Event], strokes: &[Stroke]| {
-            let overlay = Overlay::new(strokes, events, &[], &look, SIZE);
+            let overlay = Overlay::new(strokes, &[], events, &[], &look, SIZE);
             let thumbnail = |i: usize| Thumbnail {
                 pixels: &candidates.screens[i].thumbnail,
                 mask: overlay.mask(&[candidates.screens[i].t], THUMB_WIDTH, THUMB_HEIGHT),

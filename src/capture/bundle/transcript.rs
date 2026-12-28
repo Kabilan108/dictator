@@ -334,7 +334,8 @@ fn fill(tokens: &[Token], heard: &[Heard], next: Option<u64>, out: &mut Vec<Time
         let span = times.unwrap_or_else(|| {
             estimated = true;
             let (from, to) = run[0].span;
-            let from = from.max(previous);
+            // The next word can start before the last one ends.
+            let from = from.max(previous).min(next.unwrap_or(u64::MAX));
             (from, to.min(next.unwrap_or(to)).max(from))
         });
         between.extend(spread_words(&text, &[span]));
@@ -707,6 +708,20 @@ mod tests {
         )]);
         let transcript = transcribe(&provider, &wav(1_000, &[(0, 1_000)])).await;
         assert_eq!(join_words(&transcript.words), "Do not delete.");
+    }
+
+    #[tokio::test]
+    async fn a_missing_word_keeps_its_place_where_the_words_around_it_overlap() {
+        let words =
+            r#"[{"start":0.0,"end":0.6,"word":"Do"},{"start":0.55,"end":0.9,"word":"delete"}]"#;
+        let alone = format!(r#"{{"text":"Do not delete","words":{words}}}"#);
+        let segment = r#"[{"start":0.0,"end":1.0,"text":"Do not delete"}]"#;
+        let both = format!(r#"{{"text":"Do not delete","words":{words},"segments":{segment}}}"#);
+        for reply in [&alone, &both] {
+            let provider = Provider::start(vec![Reply::ok(reply)]);
+            let transcript = transcribe(&provider, &wav(1_000, &[(0, 1_000)])).await;
+            assert_eq!(join_words(&transcript.words), "Do not delete", "{reply}");
+        }
     }
 
     #[tokio::test]

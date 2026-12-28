@@ -380,7 +380,7 @@ fn frame_starts(
         let mark = marks_on(keyframe, &annotation.marks)
             .first()
             .map(|mark| mark.t0);
-        let cause = shown[index].map(|action| actions[action].first);
+        let cause = shown[index].map(|action| begun(actions, shown, action, keyframe.t));
         let start = [word, mark, cause]
             .into_iter()
             .flatten()
@@ -391,6 +391,22 @@ fn frame_starts(
         });
     }
     starts
+}
+
+/// When what caused a keyframe began: a shortcut can take several presses in a
+/// row, as `Ctrl+K` `Ctrl+S` does.
+fn begun(actions: &[Action], shown: &[Option<usize>], cause: usize, t: u64) -> u64 {
+    let is_keys = |action: &Action| matches!(action.event, Event::Keys { .. });
+    let mut first = cause;
+    while first > 0
+        && is_keys(&actions[first])
+        && is_keys(&actions[first - 1])
+        && t.saturating_sub(actions[first - 1].last()) <= CAUSE_LEAD_MS
+        && !shown.contains(&Some(first - 1))
+    {
+        first -= 1;
+    }
+    actions[first].first
 }
 
 /// An event with the ones the analysis joins into it: the clicks of a double
@@ -1143,6 +1159,32 @@ mod tests {
                 "  · 0:01 clicked (x 0.50, y 0.50)",
                 "- #2 (0:05)",
                 "  · 0:04 pressed Ctrl+K",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shortcut_of_several_presses_is_told_on_one_keyframe() {
+        let keys = |t, text: &str| Event::Keys {
+            t,
+            t1: t,
+            text: text.into(),
+        };
+        let events = vec![
+            click(1_000, 0.5, Button::Left),
+            keys(2_000, "Ctrl+Z"),
+            keys(4_600, "Ctrl+K"),
+            keys(4_900, "Ctrl+S"),
+        ];
+        assert_eq!(
+            picked(events, &[1_100, 5_000], &every(200, 8_000)),
+            [
+                "- #1 (0:01)",
+                "  · 0:01 clicked (x 0.50, y 0.50)",
+                "  · 0:02 pressed Ctrl+Z",
+                "- #2 (0:05)",
+                "  · 0:04 pressed Ctrl+K",
+                "  · 0:04 pressed Ctrl+S",
             ]
         );
     }
