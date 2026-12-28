@@ -224,7 +224,7 @@ sudo pacman -S wl-clipboard wtype libpulse
 sudo dnf install wl-clipboard wtype pulseaudio-utils
 ```
 
-For a source build, you also need Python 3.11 or newer and a Rust toolchain (`cargo`, Rust 1.88 or newer). Audio capture uses `pactl` for discovery and `parec` for capture. Run PipeWire with `pipewire-pulse`, or a PulseAudio server. The GUI also needs `ffplay` from FFmpeg for playback. The Nix development shell supplies the native GUI build dependencies.
+For a source build, you also need Python 3.11 or newer and a Rust toolchain (`cargo`, Rust 1.99 or newer). Audio capture uses `pactl` for discovery and `parec` for capture. Run PipeWire with `pipewire-pulse`, or a PulseAudio server. The GUI also needs `ffplay` from FFmpeg for playback. The Nix development shell supplies the native GUI build dependencies.
 
 ### Installation
 
