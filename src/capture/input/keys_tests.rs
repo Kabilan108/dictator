@@ -310,6 +310,8 @@ struct Told {
     reachable: bool,
     down: RefCell<Vec<(u32, u16)>>,
     unknown: bool,
+    /// How long a look at a keyboard takes.
+    look_ms: u64,
 }
 
 impl Told {
@@ -320,6 +322,7 @@ impl Told {
             reachable: true,
             down: RefCell::new(down.to_vec()),
             unknown: false,
+            look_ms: 0,
         }
     }
 }
@@ -335,14 +338,20 @@ impl Witness for Told {
     }
 
     fn is_down(&self, device: u32, code: u16) -> Option<bool> {
+        self.now_ms.set(self.now_ms.get() + self.look_ms);
         (!self.unknown).then(|| self.down.borrow().contains(&(device, code)))
     }
 }
 
 impl Board {
     fn told(&mut self, told: &Told, ms: u64, answered: u64) -> Vec<String> {
+        self.told_up_to(told, ms, ms, answered)
+    }
+
+    /// As it is in use: only events up to `looked_ms` are in.
+    fn told_up_to(&mut self, told: &Told, looked_ms: u64, ms: u64, answered: u64) -> Vec<String> {
         told.now_ms.set(ms);
-        let decided = self.keys.decide(ms * MS, answered, told);
+        let decided = self.keys.decide(looked_ms * MS, answered, told);
         let texts = decided.into_iter().map(|decided| match decided.shown {
             Shown::Chord(label) => label,
             Shown::Text(_) | Shown::Erase => unreachable!(),
@@ -495,6 +504,23 @@ fn a_modifier_pressed_anew_confirms_nothing_from_before() {
     assert_eq!(board.told(&told, 160, 1), ["Ctrl+C"]);
 }
 
+/// The keyboard says it is down because of a press that is not in yet.
+#[test]
+fn a_press_still_on_its_way_confirms_nothing_from_before() {
+    for pressed_anew in [true, false] {
+        let told = Told::new(&[(1, CTRL)]);
+        let mut board = chord_with(A);
+        assert_eq!(board.told_up_to(&told, 148, 150, 1), [""; 0]);
+        assert_eq!(board.keys.next_ns(), Some(150 * MS));
+        if pressed_anew {
+            board.at(1, CTRL, Press, 149_000);
+        }
+        let shown = board.told_up_to(&told, 150, 152, 1);
+        assert_eq!(shown.len(), usize::from(!pressed_anew));
+        assert!(!remembers_typing(&board.keys));
+    }
+}
+
 #[test]
 fn a_late_look_at_the_keyboard_proves_nothing() {
     for (ms, shown) in [(130, true), (160, true), (161, false), (600, false)] {
@@ -519,6 +545,21 @@ fn board_shows(board: &mut Board, told: &Told, ms: u64) -> bool {
 fn an_answer_that_is_read_too_late_does_not_count() {
     for (ms, shown) in [(379, true), (380, false), (400, false)] {
         let told = Told::new(&[(1, CTRL)]);
+        let mut board = chord_with(C);
+        assert_eq!(board.told(&told, 130, 0), [""; 0]);
+        assert_eq!(board_shows(&mut board, &told, ms), shown, "{ms}");
+    }
+}
+
+/// The time for the answer runs from the question, however long the look at
+/// the keyboard after it took.
+#[test]
+fn a_slow_look_gives_the_answer_no_more_time() {
+    for (ms, shown) in [(379, true), (380, false)] {
+        let told = Told {
+            look_ms: 20,
+            ..Told::new(&[(1, CTRL)])
+        };
         let mut board = chord_with(C);
         assert_eq!(board.told(&told, 130, 0), [""; 0]);
         assert_eq!(board_shows(&mut board, &told, ms), shown, "{ms}");

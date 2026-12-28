@@ -168,6 +168,9 @@ enum Step {
     Asked {
         number: Option<u64>,
         at_ns: u64,
+        /// When its modifiers were looked at, until every event from before
+        /// that is in: one of them may be a new press.
+        seen_ns: Option<u64>,
     },
     Settled,
 }
@@ -208,10 +211,10 @@ impl Pending {
         self.bare.is_some()
     }
 
-    /// Looks at the modifiers and asks about the keymap. That a modifier is
-    /// down now says it was down at the press: nobody lets go and presses it
-    /// again unheard in that time.
-    fn question(&mut self, number: Option<u64>, witness: &dyn Witness) {
+    /// Looks at the modifiers, after the keymap was asked about at `at_ns`.
+    /// That a modifier is down now says it was down at the press: nobody lets
+    /// go and presses it again unheard in that time.
+    fn question(&mut self, at_ns: u64, number: Option<u64>, witness: &dyn Witness) {
         for claim in self.claims.iter_mut().filter(|claim| !claim.released) {
             let is_down = witness.is_down(claim.device, claim.code);
             let now_ns = witness.now_ns();
@@ -224,14 +227,27 @@ impl Pending {
         }
         self.step = Step::Asked {
             number,
-            at_ns: witness.now_ns(),
+            at_ns,
+            seen_ns: Some(witness.now_ns()),
         };
+    }
+
+    /// Every event up to `looked_ns` is in.
+    fn catch_up(&mut self, looked_ns: u64) {
+        if let Step::Asked { seen_ns, .. } = &mut self.step {
+            *seen_ns = seen_ns.filter(|seen_ns| *seen_ns > looked_ns);
+        }
     }
 
     /// Whether it is confirmed, once that is certain. An answer that is read
     /// too late does not count, whenever it came.
     fn verdict(&self, looked_ns: u64, answered: u64, now_ns: u64) -> Option<bool> {
-        let Step::Asked { number, at_ns } = self.step else {
+        let Step::Asked {
+            number,
+            at_ns,
+            seen_ns,
+        } = self.step
+        else {
             return None;
         };
         let unexplained = self.claims.iter().filter_map(Claim::unexplained_ns);
@@ -239,7 +255,7 @@ impl Pending {
             _ if at_ns + ANSWER_NS <= now_ns => Some(false),
             (Some(up_ns), _) if up_ns + MARGIN_NS <= looked_ns => Some(false),
             (_, None) => Some(false),
-            (None, Some(number)) if number <= answered => Some(true),
+            (None, Some(number)) if number <= answered && seen_ns.is_none() => Some(true),
             _ => None,
         }
     }
@@ -248,10 +264,10 @@ impl Pending {
     fn next_ns(&self) -> Option<u64> {
         match self.step {
             Step::Holding => Some(self.at_ns + HOLD_NS),
-            Step::Asked { at_ns, .. } => {
+            Step::Asked { at_ns, seen_ns, .. } => {
                 let unexplained = self.claims.iter().filter_map(Claim::unexplained_ns);
                 let up_ns = unexplained.min().map(|up_ns| up_ns + MARGIN_NS);
-                Some(up_ns.unwrap_or(at_ns + ANSWER_NS))
+                Some(up_ns.or(seen_ns).unwrap_or(at_ns + ANSWER_NS))
             }
             Step::Settled => None,
         }
@@ -365,7 +381,7 @@ impl Keys {
         witness: &dyn Witness,
     ) -> Vec<Decided> {
         let mut up = Vec::new();
-        let mut number = None;
+        let mut asked = None;
         let pending = self.pending();
         pending.sort_by_key(|pending| pending.at_ns);
         pending.retain_mut(|pending| {
@@ -374,10 +390,12 @@ impl Keys {
                     pending.step = Step::Settled;
                 } else {
                     // One question does for all that are due.
-                    let number = *number.get_or_insert_with(|| witness.ask());
-                    pending.question(number, witness);
+                    let (at_ns, number) =
+                        *asked.get_or_insert_with(|| (witness.now_ns(), witness.ask()));
+                    pending.question(at_ns, number, witness);
                 }
             }
+            pending.catch_up(looked_ns);
             match pending.verdict(looked_ns, answered, witness.now_ns()) {
                 None => true,
                 Some(true) => {
