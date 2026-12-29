@@ -181,7 +181,12 @@ mod tests {
     fn process_is_gone_or_zombie(pid: i32) -> bool {
         let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => stat,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                return true;
+            }
             Err(err) => panic!("failed to inspect descendant process: {err}"),
         };
         stat.rsplit_once(") ")

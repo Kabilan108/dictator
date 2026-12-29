@@ -3,6 +3,7 @@
 //! The crate exposes the daemon building blocks so the binary (and tests) can
 //! compose them:
 //!
+//! - [`capture`]: screen recording, annotation and capture bundles
 //! - [`cleanup`]: on-device transcript cleanup (Hex Cleanup Tagger v3.1)
 //! - [`daemon`]: state machine and orchestration
 //! - [`glossary`]: user vocabulary sent to providers that boost terms
@@ -17,6 +18,8 @@
 //! - [`utils`]: configuration, paths and logging
 
 pub mod audio;
+#[cfg(feature = "capture")]
+pub mod capture;
 pub mod cleanup;
 pub mod daemon;
 pub mod glossary;

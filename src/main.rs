@@ -114,6 +114,15 @@ enum Commands {
         #[arg(short = 't', long = "text")]
         text: bool,
     },
+    /// record and annotate the screen
+    ///
+    /// runs 'dictator-capture' with the same arguments; see
+    /// 'dictator capture --help'.
+    #[command(disable_help_flag = true)]
+    Capture {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// edit the vocabulary glossary
     ///
     /// terms in the glossary are sent with every transcription request to
@@ -467,7 +476,42 @@ async fn run_daemon() {
     exit_if_error(d.run().await, 1);
 }
 
+const CAPTURE_PROGRAM: &str = "dictator-capture";
+
+/// Replaces this process with the capture program, which is a separate one
+/// so that dictation needs neither FFmpeg nor Wayland. Returns why it could
+/// not.
+fn exec_capture(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Error {
+    use std::os::unix::process::CommandExt;
+
+    let beside = std::env::current_exe()
+        .ok()
+        .map(|program| program.with_file_name(CAPTURE_PROGRAM))
+        .filter(|program| program.is_file());
+    std::process::Command::new(beside.unwrap_or_else(|| CAPTURE_PROGRAM.into()))
+        .args(args)
+        .exec()
+}
+
+fn run_capture(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
+    let error = exec_capture(args);
+    if error.kind() == io::ErrorKind::NotFound {
+        eprintln!(
+            "{CAPTURE_PROGRAM} is not installed; it comes with the desktop app's package, or \
+             services.dictator.capture.enable in Home Manager"
+        );
+    } else {
+        eprintln!("failed to run {CAPTURE_PROGRAM}: {error}");
+    }
+    std::process::exit(1);
+}
+
 fn main() {
+    // Before clap, which would take options such as --log-level for its own.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|command| command == "capture") {
+        run_capture(args);
+    }
     let cli = Cli::parse();
     utils::setup_logger(&cli.log_level);
 
@@ -477,6 +521,7 @@ fn main() {
         Commands::Init => run_init(),
         Commands::Transcripts { num, text } => run_transcripts(num, text),
         Commands::Glossary { action } => run_glossary(action),
+        Commands::Capture { args } => run_capture(args),
         Commands::Completion { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "dictator", &mut std::io::stdout());
@@ -538,6 +583,7 @@ fn run_async(command: Commands, daemon_runtime: bool) {
             | Commands::Init
             | Commands::Transcripts { .. }
             | Commands::Glossary { .. }
+            | Commands::Capture { .. }
             | Commands::Completion { .. } => unreachable!("sync command routed to async runtime"),
         }
     });

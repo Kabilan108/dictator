@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ pub struct AudioPlayer {
     position: Duration,
     started_at: Option<Instant>,
     paused: bool,
+    startup_check: Duration,
     program: OsString,
 }
 
@@ -27,6 +28,7 @@ impl Default for AudioPlayer {
             position: Duration::ZERO,
             started_at: None,
             paused: false,
+            startup_check: STARTUP_CHECK_DELAY,
             program: OsString::from("ffplay"),
         }
     }
@@ -60,8 +62,7 @@ impl AudioPlayer {
 
         // Spawn can succeed even when ffplay rejects the file or cannot open an
         // audio device. Catch that before the GUI shows a false playing state.
-        thread::sleep(STARTUP_CHECK_DELAY);
-        let startup_status = match child.try_wait() {
+        let startup_status = match exit_within(&mut child, self.startup_check) {
             Ok(status) => status,
             Err(error) => {
                 let _ = child.kill();
@@ -211,6 +212,7 @@ impl AudioPlayer {
             position: Duration::ZERO,
             started_at: None,
             paused: false,
+            startup_check: STARTUP_CHECK_DELAY,
             program: program.into(),
         }
     }
@@ -235,6 +237,18 @@ fn send_signal(pid: u32, signal: &str) -> Result<()> {
         bail!("kill -{signal} failed for process {pid}");
     }
     Ok(())
+}
+
+fn exit_within(child: &mut Child, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let status = child.try_wait()?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if status.is_some() || left.is_zero() {
+            return Ok(status);
+        }
+        thread::sleep(left.min(Duration::from_millis(10)));
+    }
 }
 
 fn read_child_stderr(child: &mut Child) -> String {
@@ -402,9 +416,9 @@ mod tests {
         let script = write_script("fail.sh", "#!/bin/sh\necho broken audio >&2\nexit 9\n");
         let audio = temp_path("audio.wav");
         fs::write(&audio, b"audio").unwrap();
-        let error = AudioPlayer::with_program(&script)
-            .play(&audio, Duration::ZERO)
-            .unwrap_err();
+        let mut player = AudioPlayer::with_program(&script);
+        player.startup_check = Duration::from_secs(20);
+        let error = player.play(&audio, Duration::ZERO).unwrap_err();
         assert!(error.to_string().contains("broken audio"));
         let _ = fs::remove_file(script);
         let _ = fs::remove_file(audio);

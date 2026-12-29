@@ -180,7 +180,7 @@ pub(super) fn button(
 ) -> El {
     Button::new(label)
         .variant(variant)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .build(p.k)
         .key(key)
 }
@@ -195,7 +195,7 @@ pub(super) fn small_button(
     Button::new(label)
         .variant(variant)
         .control_size(ControlSize::Small)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .build(p.k)
         .key(key)
 }
@@ -214,7 +214,7 @@ pub(super) fn icon_button(
         .control_size(ControlSize::Small)
         .label(label)
         .help(label)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .build(p.k)
         .key(key)
 }

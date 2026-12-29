@@ -1,6 +1,6 @@
 //! The Settings pane. What can change while the daemon runs is editable
 //! here: the transcription provider, transcript cleanup, the microphone
-//! order and the glossary. The rest comes from `config.json` and is shown
+//! order, the glossary and screen capture. The rest comes from `config.json` and is shown
 //! read-only.
 //!
 //! Lists grow with the page instead of scrolling inside their card. Rune
@@ -17,6 +17,9 @@ use crate::utils::CleanupStyle;
 use super::backend::{Microphone, ProviderInfo, Request};
 use super::controls::{self, GUTTER, Paint, ROW_PX, SECTION_GAP, Tone};
 use super::{Ui, describe_check, icons, logic};
+
+#[cfg(feature = "capture")]
+pub(super) mod capture;
 
 const CHIP_H: f32 = 28.0;
 const CLEANUP_STYLES: [(CleanupStyle, &str); 3] = [
@@ -35,8 +38,10 @@ pub(super) fn pane(ui: &Ui, p: Paint, _layer: &mut Vec<El>) -> (Vec<El>, El) {
         .child(providers(ui, p))
         .child(cleanup(ui, p))
         .child(microphones(ui, p))
-        .child(glossary(ui, p))
-        .child(daemon(ui, p));
+        .child(glossary(ui, p));
+    #[cfg(feature = "capture")]
+    let page = page.child(capture::section(ui, p));
+    let page = page.child(daemon(ui, p));
     (
         Vec::new(),
         controls::scroll_fill(p, "settings-scroll", page),

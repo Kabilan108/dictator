@@ -12,14 +12,13 @@
 //! the scope's dots again; words that rolled out leave an ellipsis hanging in
 //! the margin.
 
-use rune::{
-    Color, Cx, El, LineCap, Path, ScreenEdge, Shadow, Shape, Span, TextStyle, canvas, el, row, text,
-};
+use rune::{Color, Cx, El, LineCap, Path, Shadow, Shape, Span, TextStyle, canvas, el, row, text};
 
 use super::super::controls::Paint;
 use super::Island;
 use super::model::{Mode, Model, PreviewText};
 use super::motion::{Content, Fit, Layer};
+use super::placement::Placement;
 use super::scope::{COLUMNS, Dot, ROWS};
 use super::slate::{self, Column, INK_FLOOR, Line, Slate};
 
@@ -247,7 +246,7 @@ pub(super) fn view(island: &Island, cx: &mut Cx<Island>) -> El {
         .children(docked_slate(island, p, top, (width, height)))
         .child(body);
     if placement.attached() {
-        root.child(fillets(placement.edge(), left, width, height, fill))
+        root.child(fillets(placement, left, width, height, fill))
     } else {
         root
     }
@@ -264,13 +263,13 @@ fn status(model: &Model) -> &'static str {
 }
 
 /// The concave corners either side of where the island meets its edge.
-fn fillets(edge: ScreenEdge, left: f32, width: f32, height: f32, fill: Color) -> El {
+fn fillets(placement: Placement, left: f32, width: f32, height: f32, fill: Color) -> El {
     let size = FILLET.min(height * 0.5);
     let k = 0.552_285 * size;
     let right = left + width;
-    let (top, y): (f32, fn(f32) -> f32) = match edge {
-        ScreenEdge::Top => (0.0, |y| y),
-        ScreenEdge::Bottom => (SURFACE.1 - FILLET, |y| FILLET - y),
+    let (top, y): (f32, fn(f32) -> f32) = match placement {
+        Placement::Top => (0.0, |y| y),
+        Placement::Bottom | Placement::Floating => (SURFACE.1 - FILLET, |y| FILLET - y),
     };
     let ear = |side: f32, x: f32| {
         Path::new()
@@ -891,7 +890,6 @@ fn alert_badge(p: Paint) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::osd::placement::Placement;
 
     #[test]
     fn clock_reads_minutes_and_padded_seconds() {

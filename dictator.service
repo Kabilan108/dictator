@@ -24,6 +24,8 @@ ReadOnlyPaths=%h
 ReadWritePaths=%h/.config/dictator %h/.local/share/dictator %h/.local/state/dictator
 RuntimeDirectory=dictator
 RuntimeDirectoryMode=0700
+# The screen capture service keeps its socket here too.
+RuntimeDirectoryPreserve=yes
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

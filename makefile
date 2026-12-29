@@ -38,14 +38,14 @@ FORCE:
 .PHONY: gui check-gui test-gui
 
 gui:
-	$(CARGO) build --features gui --bin dictator-gui
+	$(CARGO) build --features gui,capture --bin dictator-gui --bin dictator-osd --bin dictator-capture
 
 check-gui:
 	$(CARGO) fmt --check
-	$(CARGO) clippy --features gui --all-targets -- -D warnings
+	$(CARGO) clippy --features gui,capture --all-targets -- -D warnings
 
 test-gui:
-	$(CARGO) test --features gui
+	$(CARGO) test --features gui,capture
 
 .PHONY: check-version bump-version
 

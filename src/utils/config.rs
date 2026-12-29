@@ -326,7 +326,7 @@ fn resolve_provider_keys(config: &mut Config) -> Result<()> {
 
 /// Recursively merges `overlay` into `base`: objects are merged key by key,
 /// any other value replaces the base value.
-fn deep_merge(base: &mut Value, overlay: Value) {
+pub(crate) fn deep_merge(base: &mut Value, overlay: Value) {
     match (base, overlay) {
         (Value::Object(base_map), Value::Object(overlay_map)) => {
             for (key, value) in overlay_map {

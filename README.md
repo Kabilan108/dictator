@@ -98,6 +98,74 @@ measured transcription requests; older records without measurements do not get
 synthetic latency values. See [desktop validation](docs/gui-validation.md) for
 the local acceptance checks and remaining platform limits.
 
+## Screen capture
+
+`dictator-capture`, in the same package as the desktop app, records the screen
+and lets you draw on it while you talk. When you stop, it writes a movie and a
+folder a coding agent can read: what you said, what you clicked, drew and
+switched to, and pictures of each moment. The summary goes to the clipboard,
+ready to paste.
+
+It needs niri, `/dev/input` access for clicks and keys (the `input` group), and
+a GPU encoder for smooth recording: NVENC or VA-API, with x264 as the fallback.
+It runs as its own service, so you can dictate while it records.
+
+```bash
+dictator-capture start                       # pick a region, then talk and draw
+dictator-capture start --target window       # or: --target monitor
+dictator-capture start --preset record       # only a movie
+dictator-capture start --preset meeting      # both sound sources, then your meeting command
+dictator-capture stop
+```
+
+| Preset | Microphone | Desktop sound | Afterwards |
+|---|---|---|---|
+| `annotate` | on | off | Movie, agent folder, summary on the clipboard |
+| `record` | off | off | Movie |
+| `meeting` | on | on | Movie, handed to `meeting_command` |
+
+### Drawing
+
+Hold Right Ctrl and drag to draw. Tap it to keep the pen on. Ink fades after a
+moment.
+
+| Key, while the pen is on | |
+|---|---|
+| `P` `A` `R` `N` | Pen, arrow, rectangle, numbered pin |
+| `1` to `5` | Colour |
+| `Ctrl+Z`, `C` | Undo, clear |
+| `Escape` | Put the pen away |
+
+### Shown keys
+
+Clicks always show. `--keys` decides about the keyboard: `off`, `shortcuts`
+(such as Ctrl+C, and named keys such as Escape), or `all`, which also shows what
+you type, **passwords included**. In `shortcuts`, anything that might be ordinary
+typing is left out, so a very quick shortcut can be missing. Locking the screen
+pauses the recording.
+
+### For agents
+
+`dictator-capture mcp` serves finished captures over MCP, and `dictator-capture
+skill` prints a guide for agents. `list`, `show`, `zoom` and `frames` do the same
+on the command line. None of them needs the service.
+
+### With Home Manager
+
+```nix
+services.dictator.capture = {
+  enable = true;
+  settings = {
+    directory = "~/Videos";
+    keys = "off";
+    meeting_command = [ "my-meeting-tool" "{recording}" ];
+  };
+};
+```
+
+The option's description has key bindings for niri. The socket, the folder's
+format and every setting are in [docs/capture.md](docs/capture.md).
+
 ## Install with Nix
 
 The flake provides CLI and GUI packages for `x86_64-linux`. Enable flakes and
@@ -156,7 +224,7 @@ sudo pacman -S wl-clipboard wtype libpulse
 sudo dnf install wl-clipboard wtype pulseaudio-utils
 ```
 
-For a source build, you also need Python 3.11 or newer and a Rust toolchain (`cargo`, Rust 1.88 or newer). Audio capture uses `pactl` for discovery and `parec` for capture. Run PipeWire with `pipewire-pulse`, or a PulseAudio server. The GUI also needs `ffplay` from FFmpeg for playback. The Nix development shell supplies the native GUI build dependencies.
+For a source build, you also need Python 3.11 or newer and a Rust toolchain (`cargo`, Rust 1.99 or newer). Audio capture uses `pactl` for discovery and `parec` for capture. Run PipeWire with `pipewire-pulse`, or a PulseAudio server. The GUI also needs `ffplay` from FFmpeg for playback. The Nix development shell supplies the native GUI build dependencies.
 
 ### Installation
 

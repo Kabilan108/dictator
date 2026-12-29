@@ -42,6 +42,7 @@ jobs:
           nix build .#gui --out-link result-gui -L
           test "$(result-cli/bin/dictator version)" = "$(python3 scripts/version.py)"
           test -x result-gui/bin/dictator-gui
+          test -x result-gui/bin/dictator-capture
 
   cli-archive:
     needs: [plan, nix-build]
@@ -53,8 +54,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build CLI outside Nix
         run: |
-          rustup toolchain install 1.94.0 --profile minimal
-          cargo +1.94.0 build --locked --release --bin dictator
+          rustup toolchain install 1.99.0 --profile minimal
+          cargo +1.99.0 build --locked --release --bin dictator
           test "$(target/release/dictator version)" = "$DICTATOR_VERSION"
           mkdir -p release-assets/package
           cp target/release/dictator LICENSE release-assets/package/

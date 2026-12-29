@@ -422,7 +422,7 @@ fn recent_row(p: Paint, recording: &Recording) -> El {
                 ui.notice = format!("Copied #{id}");
             },
         ))
-        .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+        .on_press(move |ui: &mut Ui, tx: &mut Tx| {
             tx.instant();
             ui.reveal_recording(id);
         })
