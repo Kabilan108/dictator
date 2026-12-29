@@ -292,7 +292,6 @@ impl<'a> Overlay<'a> {
                 self.cover_stroke(&mut mask, drawn.stroke, unfinished);
             }
         }
-        let mut labels = 0;
         for event in self.events {
             if !times.iter().any(|&t| self.shows(event, t)) {
                 continue;
@@ -319,10 +318,15 @@ impl<'a> Overlay<'a> {
                         at = next;
                     }
                 }
-                Event::Keys { .. } => labels += 1,
-                Event::Scroll { .. } | Event::AppChange { .. } => {}
+                Event::Keys { .. } | Event::Scroll { .. } | Event::AppChange { .. } => {}
             }
         }
+        let is_label = |event: &&Event| matches!(event, Event::Keys { .. });
+        let labels_at = |&t: &u64| {
+            let labels = self.events.iter().filter(is_label);
+            labels.filter(|event| self.shows(event, t)).count()
+        };
+        let labels = times.iter().map(labels_at).max().unwrap_or(0);
         if labels > 0 {
             mask.cover_box(keys_area(self.size, labels));
         }
@@ -588,6 +592,11 @@ mod tests {
             assert!(!covered(&overlay, 1_500, 50, top - 1), "{labels}");
             assert!(!covered(&overlay, 1_500, 15, 90));
         }
+        // Two pictures with a label each still have only one row of them.
+        let events = [press(1_000), press(4_000)];
+        let overlay = Overlay::new(&[], &[], &events, &[], &look, [1_920.0, 1_080.0]);
+        let mask = overlay.mask(&[1_200, 4_200], 100, 100).unwrap();
+        assert!(mask.covered[86 * 100 + 50] && !mask.covered[85 * 100 + 50]);
     }
 
     #[test]

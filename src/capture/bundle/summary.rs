@@ -380,7 +380,7 @@ fn frame_starts(
         let mark = marks_on(keyframe, &annotation.marks)
             .first()
             .map(|mark| mark.t0);
-        let cause = shown[index].map(|action| begun(actions, shown, action, keyframe.t));
+        let cause = shown[index].map(|action| begun(actions, shown, action));
         let start = [word, mark, cause]
             .into_iter()
             .flatten()
@@ -395,13 +395,14 @@ fn frame_starts(
 
 /// When what caused a keyframe began: a shortcut can take several presses in a
 /// row, as `Ctrl+K` `Ctrl+S` does.
-fn begun(actions: &[Action], shown: &[Option<usize>], cause: usize, t: u64) -> u64 {
+fn begun(actions: &[Action], shown: &[Option<usize>], cause: usize) -> u64 {
     let is_keys = |action: &Action| matches!(action.event, Event::Keys { .. });
+    let pressed = actions[cause].first;
     let mut first = cause;
     while first > 0
         && is_keys(&actions[first])
         && is_keys(&actions[first - 1])
-        && t.saturating_sub(actions[first - 1].last()) <= CAUSE_LEAD_MS
+        && pressed.saturating_sub(actions[first - 1].last()) <= CAUSE_LEAD_MS
         && !shown.contains(&Some(first - 1))
     {
         first -= 1;
@@ -1176,17 +1177,21 @@ mod tests {
             keys(4_600, "Ctrl+K"),
             keys(4_900, "Ctrl+S"),
         ];
-        assert_eq!(
-            picked(events, &[1_100, 5_000], &every(200, 8_000)),
-            [
-                "- #1 (0:01)",
-                "  · 0:01 clicked (x 0.50, y 0.50)",
-                "  · 0:02 pressed Ctrl+Z",
-                "- #2 (0:05)",
-                "  · 0:04 pressed Ctrl+K",
-                "  · 0:04 pressed Ctrl+S",
-            ]
-        );
+        // A long recording is looked at less often, so its pictures come later.
+        for (every_ms, second) in [(200, "- #2 (0:05)"), (1_600, "- #2 (0:06)")] {
+            let told = picked(events.clone(), &[1_100, 5_000], &every(every_ms, 12_800));
+            let from = told.iter().position(|line| line == second);
+            let from = from.unwrap_or_else(|| panic!("{told:?}"));
+            assert_eq!(
+                told[from - 1..],
+                [
+                    "  · 0:02 pressed Ctrl+Z",
+                    second,
+                    "  · 0:04 pressed Ctrl+K",
+                    "  · 0:04 pressed Ctrl+S",
+                ]
+            );
+        }
     }
 
     #[test]
