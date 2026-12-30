@@ -322,6 +322,30 @@ fn a_wait_ends_with_a_time_nothing_is_missing_before() {
 }
 
 #[test]
+fn a_keyboard_that_only_types_for_programs_neither_counts_nor_warns() {
+    let virtual_keyboard = Identity {
+        is_virtual: true,
+        ..physical()
+    };
+    let ydotool = Identity {
+        injects: true,
+        ..virtual_keyboard.clone()
+    };
+    for (beside, warns) in [(ydotool, false), (virtual_keyboard, true)] {
+        let mut devices = Devices::new("seat0".into(), scope(KeyDisplay::Shortcuts), false);
+        let mut writers = Vec::new();
+        for identity in [physical(), beside] {
+            let (device, writer) = piped(identity);
+            devices.open.push(device);
+            writers.push(writer);
+        }
+        devices.judge(&mut Batch::default());
+        assert_eq!(standings(&devices), [Standing::Counts, Standing::OnlyEnds]);
+        assert_eq!(devices.warning().is_some(), warns);
+    }
+}
+
+#[test]
 fn what_is_missing_is_said_with_its_reason() {
     assert_eq!(missing(true, false, true, false), None);
     assert_eq!(missing(true, false, false, false), None);

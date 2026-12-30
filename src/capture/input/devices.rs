@@ -29,6 +29,9 @@ use super::settings::{InputSettings, Section};
 /// Lets every virtual keyboard count. For tests in a throwaway session only.
 const ALLOW_VIRTUAL: &str = "DICTATOR_CAPTURE_ALLOW_VIRTUAL_KEYBOARDS";
 
+/// What ydotool types with.
+const YDOTOOL: &str = "ydotoold virtual device";
+
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
@@ -131,6 +134,8 @@ struct Identity {
     is_virtual: bool,
     /// Has the name and the ids keyd gives its keyboard.
     keyd: bool,
+    /// Only types for programs, so no real keyboard is behind it.
+    injects: bool,
 }
 
 /// How far a device's keys can be believed.
@@ -164,6 +169,7 @@ impl Identity {
                 && attribute("name").as_deref() == Some("keyd virtual keyboard")
                 && attribute("id/vendor").as_deref() == Some("0fac")
                 && attribute("id/product").as_deref() == Some("0ade"),
+            injects: is_virtual && attribute("name").as_deref() == Some(YDOTOOL),
         }
     }
 
@@ -562,8 +568,9 @@ impl Devices {
     /// What the recording goes without, ready to show.
     pub(super) fn warning(&self) -> Option<String> {
         let standing = |standing| {
-            let mut keyboards = self.open.iter().filter(|device| device.identity.keyboard);
-            keyboards.any(|device| device.decoder.standing == standing)
+            let keyboards = self.open.iter().filter(|device| device.identity.keyboard);
+            let mut others = keyboards.filter(|device| !device.identity.injects);
+            others.any(|device| device.decoder.standing == standing)
         };
         let pointers = self.pointers.as_ref();
         let pointer = pointers.is_some_and(Pointers::any)
