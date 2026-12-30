@@ -20,9 +20,12 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
 - Targets: `region`, `window`, `monitor`. Full pixel size, never downscaled.
 - What the overlay draws (ink, click ripples, keys) is on screen, so it is in
   the movie. The pipeline must not draw ink on keyframes again.
-- Tools: pen, arrow, rectangle, numbered pin, undo, clear, and colours on the
-  number keys: 1 red, 2 yellow, 3 green, 4 blue, 5 white. Every stroke records
-  its tool and colour. Shape guessing applies to pen strokes only.
+- Tools and their keys: Q pen, W numbered pin, A arrow, R rectangle, Z (or
+  Ctrl+Z) undo, C clear, 1 red, 2 yellow, 3 green, 4 blue, 5 white. Escape puts
+  the pen away. `capture.drawing_keys` changes any of them but Escape. Every
+  stroke records its tool and colour. Shape guessing applies to pen strokes only.
+- The draw key is Left Alt unless `capture.draw_key` names another: one hand on
+  the mouse, the other on the left of the keyboard.
 - Ink holds 650 ms after the pointer lifts, then fades over 650 ms. There is no
   option to keep it. A pin's number keeps counting up through the recording.
 - Drawing: hold the draw key past 250 ms and move, or toggle the pen. The
@@ -48,6 +51,31 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
   lock screen is ever read into a capture.
 - Niri only for windows and outputs.
 
+## The bottom of the screen
+
+The toolbar while recording, the progress while processing and the card at the
+end are one thing in one place: centred above the bottom edge of the recorded
+output, where the dictation island goes. It never moves for the recorded area.
+
+- It is its own layer surface with the namespace `dictator-capture-toolbar`, so
+  that niri (26.12 and later) can hide it from recordings with
+  `layer-rule { match namespace="^dictator-capture-toolbar$"; block-out-from
+  "screen-capture" kind="hide"; }`. Ink, click rings, shown keys and the border
+  stay on `dictator-capture` and are recorded. Without the rule the toolbar is
+  in the movie when it is over the recorded area; nothing tries to detect that.
+- It sits 28 points above the edge and is never taller than 64 points. While the
+  capture phase is `selecting`, `idle` or unknown, the dictation island keeps
+  its usual place. In any other phase it moves up by 76 points, so it is always
+  clear of the toolbar. The island may be in the movie.
+- Discarding takes two presses: the bin turns into "Discard?", and turns back
+  after 3 seconds. It is at the other end from stop.
+- The card offers what `actions` allows: copy, play, open folder,
+  share link, and trying a failed hand-off to the meeting command again. It
+  leaves 10 seconds after the last change, but not while the pointer is on it,
+  a job runs, or a job has failed. Leaving sends `dismiss`.
+- Stillsuit only starts recordings and shows meeting progress. It opens nothing
+  by itself when a recording ends.
+
 ## Clock
 
 Every timestamp source reports `CLOCK_MONOTONIC` nanoseconds. "Capture time" is
@@ -71,8 +99,12 @@ and `actions` lists exactly the commands that would be accepted now.
 Phases: `idle`, `selecting`, `recording`, `paused`, `processing`, `done`,
 `error`. `processing` carries `progress` (`step`, optional `fraction`). `done`
 carries `result` (paths, size, duration, whether the clipboard was set) and any
-running or finished `job` (export, publish, meeting). A failed job never loses
+running or finished `job` (publish, meeting). A failed job never loses
 the recording.
+
+After `dismiss`, `idle` carries `last`: the finished recording's `result`, until
+the next recording ends or the service does. `copy`, `open` and `open_folder`
+still work on it and are listed in `actions`.
 
 `idle` carries `error` as well when the last recording left nothing because it
 was paused from beginning to end. That is an ending, not a failure; the next
@@ -88,7 +120,6 @@ Commands are one object with an optional `id`, answered by
 | `pause`, `resume`, `toggle_pause`, `cancel`, `dismiss` | |
 | `draw` | optional `on` (toggles without it) |
 | `rename` | `title` |
-| `export` | `format`: `gif` or `webm` |
 | `publish`, `copy`, `open`, `open_folder` | |
 | `meeting` | |
 
@@ -141,7 +172,14 @@ show; readers fall back to nearby times when it is missing.
 Hex posts one prompt to OpenCode's HTTP API: the summary text, the contact
 sheet inline as an image, and the bundle path. Dictator must match that:
 
-- Clipboard: the summary, then where the contact sheet, frames and video are.
+- Clipboard, set when the bundle is ready and again by `copy`: one offer with two
+  forms. `text/uri-list` has three files, which a chat uploads to whatever
+  machine it runs on: `summary.md`, `contact-sheet.png` and `details.zip` (every
+  keyframe, and the movie when it is at most 40 MB). `text/plain` has the
+  summary and where those files are on this machine, for a terminal. A browser
+  that takes the files does not see the text. The summary in the files names
+  only what is in them, never a path on this machine.
+- A plain movie copies the movie's file and its path the same way.
 - MCP over stdio (`dictator-capture mcp`): `list_captures`, `get_capture`
   (summary and contact sheet as image content), `zoom_capture` (a sheet around
   a time, phrase or mark, as image content), `get_capture_frames`.
@@ -153,7 +191,7 @@ sheet inline as an image, and the bundle path. Dictator must match that:
 changes under `capture` in `runtime.json`, as cleanup does.
 
 ```json
-{"capture":{"directory":"~/media/recordings","draw_key":"rightctrl","keys":"shortcuts","fps":60,
+{"capture":{"directory":"~/media/recordings","draw_key":"leftalt","drawing_keys":{"pen":"q","pin":"w"},"keys":"shortcuts","fps":60,
 "meeting_command":["meeting-minutes","enqueue","--recording","{recording}","--started-at","{started_at}","--duration-seconds","{duration_seconds}","--audio-tracks","{audio_tracks}"],
 "publish_command":["publish-helper","{recording}"]}}
 ```

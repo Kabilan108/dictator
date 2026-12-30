@@ -37,6 +37,7 @@ use rune::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::capture::clock::{CaptureClock, monotonic_ns};
+use crate::capture::drawing_keys::DrawingKeys;
 use crate::capture::model::{Button, Rect, Stroke, Target};
 use crate::capture::protocol::{KeyDisplay, State};
 
@@ -69,6 +70,7 @@ pub struct Setup {
     pub keys: KeyDisplay,
     /// Whether the pen and the draw key do anything.
     pub can_draw: bool,
+    pub drawing_keys: DrawingKeys,
 }
 
 /// What the overlay is told.

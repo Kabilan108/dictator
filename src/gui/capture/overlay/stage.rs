@@ -1087,6 +1087,7 @@ mod tests {
     use super::super::drawing::DRAW_HOLD_NS;
     use super::super::keys::KeyLabel;
     use super::*;
+    use crate::capture::drawing_keys::DrawingKeys;
     use crate::capture::model::{Rect, Target};
     use crate::capture::protocol::CaptureResult;
 
@@ -1129,6 +1130,7 @@ mod tests {
             clock: CaptureClock::new(START),
             keys: KeyDisplay::Shortcuts,
             can_draw: true,
+            drawing_keys: DrawingKeys::default(),
         }
     }
 

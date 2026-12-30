@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod bundle;
 pub mod clock;
 pub mod config;
+pub mod drawing_keys;
 pub mod input;
 pub mod model;
 pub mod parts;

@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::drawing_keys::DrawingKeys;
 use super::input::DrawKey;
 use super::protocol::KeyDisplay;
 use crate::provider::{
@@ -26,7 +27,7 @@ const RUNTIME_KEY: &str = "capture";
 pub const CONFIG_ENV: &str = "DICTATOR_CAPTURE_CONFIG";
 pub const FPS_RANGE: std::ops::RangeInclusive<u32> = 1..=240;
 const DEFAULT_FPS: u32 = 60;
-const DEFAULT_DRAW_KEY: &str = "rightctrl";
+const DEFAULT_DRAW_KEY: &str = "leftalt";
 
 /// The settings in effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub struct CaptureSettings {
     /// Where movies go, as written; see [`CaptureSettings::directory_path`].
     pub directory: String,
     pub draw_key: String,
+    pub drawing_keys: DrawingKeys,
     pub keys: KeyDisplay,
     pub fps: u32,
     /// An argument array; empty when no command is set.
@@ -46,6 +48,7 @@ impl Default for CaptureSettings {
         Self {
             directory: default_directory(),
             draw_key: DEFAULT_DRAW_KEY.to_string(),
+            drawing_keys: DrawingKeys::default(),
             keys: KeyDisplay::Shortcuts,
             fps: DEFAULT_FPS,
             meeting_command: Vec::new(),
@@ -159,6 +162,7 @@ impl Overrides {
         CaptureSettings {
             directory: self.directory.unwrap_or(under.directory),
             draw_key: self.draw_key.unwrap_or(under.draw_key),
+            drawing_keys: under.drawing_keys,
             keys: self.keys.unwrap_or(under.keys),
             fps: self.fps.unwrap_or(under.fps),
             meeting_command: self.meeting_command.unwrap_or(under.meeting_command),

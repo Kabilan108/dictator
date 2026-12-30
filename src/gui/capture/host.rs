@@ -209,6 +209,7 @@ impl Bridge {
                         clock: setup.clock,
                         keys: setup.keys,
                         can_draw: setup.can_draw,
+                        drawing_keys: setup.drawing_keys,
                     },
                     move |opened| reply.send(opened),
                 );

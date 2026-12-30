@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::naming::AudioTrack;
 use super::{ServiceHandle, Watchdog};
 use crate::capture::clock::CaptureClock;
+use crate::capture::drawing_keys::DrawingKeys;
 use crate::capture::input::{Cutoff, LiveFeed};
 use crate::capture::model::{CursorSample, Event, Rect, Session, Stroke, Target, WindowSnapshot};
 use crate::capture::protocol::{ExportFormat, KeyDisplay, Preset, Progress, State, TargetKind};
@@ -198,6 +199,7 @@ pub struct OverlaySetup {
     pub keys: KeyDisplay,
     /// Whether the pen is offered.
     pub can_draw: bool,
+    pub drawing_keys: DrawingKeys,
     /// Pointer, buttons, draw key and shown keys. Silent for a meeting.
     pub feed: LiveFeed,
 }

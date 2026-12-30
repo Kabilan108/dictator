@@ -9,6 +9,7 @@ use rune::AppSpec;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::capture::clock::{CaptureClock, monotonic_ns};
+use crate::capture::drawing_keys::DrawingKeys;
 use crate::capture::model::{Button, InkColor, Rect, Target, Tool};
 use crate::capture::protocol::{CaptureResult, KeyDisplay, Phase, Progress, State, TargetKind};
 
@@ -110,6 +111,7 @@ fn obey(overlay: &CaptureOverlay, picker: Option<&Picker>, line: &str) -> Result
                 clock: CaptureClock::new(at_ns),
                 keys: KeyDisplay::Shortcuts,
                 can_draw: true,
+                drawing_keys: DrawingKeys::default(),
             },
             move |opened| {
                 let after = (monotonic_ns() - at_ns) / MS;
@@ -233,6 +235,7 @@ impl<'a> Play<'a> {
             clock: CaptureClock::new(START_NS),
             keys,
             can_draw: true,
+            drawing_keys: DrawingKeys::default(),
         };
         let show = stage.open(&setup, Opened::new(|_| {}), Ledger::default());
         stage.presented(show);

@@ -1024,6 +1024,7 @@ impl Engine {
             output: spec.output,
             keys: spec.keys,
             can_draw: self.machine.can_draw(),
+            drawing_keys: self.machine.settings().drawing_keys.clone(),
             feed: listening.feed,
         };
         let service = super::ServiceHandle::for_run(self.door.clone(), run);
