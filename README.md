@@ -127,15 +127,18 @@ dictator-capture stop
 
 ### Drawing
 
-Hold Right Ctrl and drag to draw. Tap it to keep the pen on. Ink fades after a
+Hold Left Alt and drag to draw. Tap it to keep the pen on. Ink fades after a
 moment.
 
 | Key, while the pen is on | |
 |---|---|
-| `P` `A` `R` `N` | Pen, arrow, rectangle, numbered pin |
+| `Q` `W` `A` `R` | Pen, numbered pin, arrow, rectangle |
 | `1` to `5` | Colour |
-| `Ctrl+Z`, `C` | Undo, clear |
+| `Z` or `Ctrl+Z`, `C` | Undo, clear |
 | `Escape` | Put the pen away |
+
+The app's Settings change the draw key and each of these but Escape. So do
+`draw_key` and `drawing_keys` under `capture` in `config.json`.
 
 ### Shown keys
 

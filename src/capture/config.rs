@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::drawing_keys::DrawingKeys;
+use super::drawing_keys::{Changes, DrawingKeys};
 use super::input::DrawKey;
 use super::protocol::KeyDisplay;
 use crate::provider::{
@@ -77,6 +77,9 @@ impl CaptureSettings {
         if DrawKey::parse(&self.draw_key).is_none() {
             bail!("{} cannot be used as the draw key", self.draw_key);
         }
+        if let Err(problem) = self.drawing_keys.validate() {
+            bail!(problem);
+        }
         if self.keys == KeyDisplay::All {
             bail!("Showing typed text can only be chosen for one recording at a time");
         }
@@ -96,6 +99,8 @@ struct Overrides {
     directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draw_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Changes::is_empty")]
+    drawing_keys: Changes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keys: Option<KeyDisplay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,7 +112,13 @@ struct Overrides {
 }
 
 impl Overrides {
-    fn read(value: &Value, source: &str, problems: &mut Vec<String>) -> Self {
+    /// `under` is what the values here change.
+    fn read(
+        value: &Value,
+        source: &str,
+        under: &CaptureSettings,
+        problems: &mut Vec<String>,
+    ) -> Self {
         let empty = Map::new();
         let map = match value {
             Value::Null => &empty,
@@ -120,6 +131,15 @@ impl Overrides {
         let mut read = Self {
             directory: field(map, "directory", source, problems),
             draw_key: field(map, "draw_key", source, problems),
+            drawing_keys: field(map, "drawing_keys", source, problems)
+                .map(|changes| {
+                    under.drawing_keys.read_changes(&changes, |name, why| {
+                        problems.push(format!(
+                            "`capture.drawing_keys.{name}` in {source} is ignored: {why}"
+                        ));
+                    })
+                })
+                .unwrap_or_default(),
             keys: field(map, "keys", source, problems),
             fps: field(map, "fps", source, problems),
             meeting_command: field(map, "meeting_command", source, problems),
@@ -158,7 +178,8 @@ impl Overrides {
         read
     }
 
-    fn apply(self, under: CaptureSettings) -> CaptureSettings {
+    fn apply(self, mut under: CaptureSettings) -> CaptureSettings {
+        under.drawing_keys.apply(&self.drawing_keys);
         CaptureSettings {
             directory: self.directory.unwrap_or(under.directory),
             draw_key: self.draw_key.unwrap_or(under.draw_key),
@@ -177,6 +198,7 @@ impl Overrides {
         Self {
             directory: changed(&wanted.directory, &under.directory),
             draw_key: changed(&wanted.draw_key, &under.draw_key),
+            drawing_keys: wanted.drawing_keys.changes_from(&under.drawing_keys),
             keys: changed(&wanted.keys, &under.keys),
             fps: changed(&wanted.fps, &under.fps),
             meeting_command: changed(&wanted.meeting_command, &under.meeting_command),
@@ -257,9 +279,9 @@ impl Sources {
                 Value::Null
             }
         };
+        let usual = CaptureSettings::default();
         Loaded {
-            settings: Overrides::read(&value, &source, &mut problems)
-                .apply(CaptureSettings::default()),
+            settings: Overrides::read(&value, &source, &usual, &mut problems).apply(usual),
             problems,
         }
     }
@@ -270,8 +292,9 @@ impl Sources {
         match load_runtime_entry(&self.runtime, RUNTIME_KEY) {
             Ok(Some(value)) => {
                 let source = self.runtime.display().to_string();
-                loaded.settings =
-                    Overrides::read(&value, &source, &mut loaded.problems).apply(loaded.settings);
+                let Loaded { settings, problems } = &mut loaded;
+                *settings =
+                    Overrides::read(&value, &source, settings, problems).apply(settings.clone());
             }
             Ok(None) => {}
             Err(error) => loaded.problems.push(format!("{error:#}")),
@@ -472,6 +495,44 @@ mod tests {
             }
         );
         assert_eq!(loaded.problems.len(), 3, "{:?}", loaded.problems);
+    }
+
+    #[test]
+    fn drawing_keys_change_one_by_one_in_both_files() {
+        let files = files(
+            Some(json!({"capture": {"draw_key": "f13", "drawing_keys": {"pin": "n", "red": "!"}}})),
+            Some(json!({"version": 1, "capture": {"drawing_keys": {"arrow": "n", "pen": "p"}}})),
+        );
+        let loaded = files.sources.load();
+        let expected = DrawingKeys {
+            pin: 'n',
+            pen: 'p',
+            ..DrawingKeys::default()
+        };
+        assert_eq!(loaded.settings.drawing_keys, expected);
+        assert_eq!(loaded.settings.draw_key, "f13");
+        let [red, arrow] = &loaded.problems[..] else {
+            panic!("{:?}", loaded.problems);
+        };
+        assert!(red.contains("`capture.drawing_keys.red`") && red.contains("config.json"));
+        assert!(arrow.contains("n is the key for pin") && arrow.contains("runtime.json"));
+
+        let mut wanted = loaded.settings;
+        wanted.drawing_keys = DrawingKeys::default();
+        assert_eq!(files.sources.save(&wanted).unwrap().settings, wanted);
+        let stored = read_json(&files.sources.runtime).unwrap();
+        assert_eq!(stored["capture"], json!({"drawing_keys": {"pin": "w"}}));
+
+        wanted.drawing_keys.clear = 'w';
+        assert!(files.sources.save(&wanted).is_err());
+    }
+
+    #[test]
+    fn drawing_keys_that_are_no_list_are_ignored() {
+        let settings = json!({"capture": {"drawing_keys": "qwerty", "fps": 30}});
+        let loaded = files(Some(settings), None).sources.load();
+        assert_eq!(loaded.settings.drawing_keys, DrawingKeys::default());
+        assert_eq!((loaded.settings.fps, loaded.problems.len()), (30, 1));
     }
 
     #[test]

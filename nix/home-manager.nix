@@ -191,7 +191,8 @@ in
         example = lib.literalExpression ''
           {
             directory = "~/media/recordings";
-            draw_key = "rightctrl";
+            draw_key = "leftalt";
+            drawing_keys.pin = "n";
             keys = "shortcuts";
             fps = 60;
             meeting_command = [
@@ -208,6 +209,11 @@ in
           Written as `capture` in config.json. The desktop app's Settings
           override these in $XDG_CONFIG_HOME/dictator/runtime.json, so the
           meeting and publish commands can be changed without a rebuild.
+
+          `draw_key` is a key that types nothing, by its evdev name.
+          `drawing_keys` gives a letter or digit to `pen`, `pin`, `arrow`,
+          `rectangle`, `undo`, `clear`, `red`, `yellow`, `green`, `blue` or
+          `white`; those left out keep their usual keys.
 
           Commands are argument lists, run without a shell. `{recording}`,
           `{title}`, `{bundle}`, `{started_at}`, `{duration_seconds}` and

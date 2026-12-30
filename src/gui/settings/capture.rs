@@ -8,16 +8,14 @@ use rune_kit::{ButtonVariant, SegmentedControl, State, TextInput};
 use crate::capture::config::{CaptureSettings, Loaded, join_command, split_command};
 use crate::capture::protocol::KeyDisplay;
 
+use self::keys::{Listening, Slot};
 use super::super::Ui;
 use super::super::backend::Request;
 use super::super::controls::{self, Paint, ROW_PX, Tone};
 
-const DRAW_KEYS: [(&str, &str); 4] = [
-    ("rightctrl", "Right Ctrl"),
-    ("rightalt", "Right Alt"),
-    ("rightshift", "Right Shift"),
-    ("capslock", "Caps Lock"),
-];
+#[path = "capture_keys.rs"]
+mod keys;
+
 /// Showing typed text is missing on purpose: it can only be chosen for one
 /// recording at a time.
 const KEYS: [(KeyDisplay, &str); 2] = [
@@ -61,6 +59,7 @@ pub(in crate::gui) struct Form {
     directory: TextEdit,
     meeting: TextEdit,
     publish: TextEdit,
+    listening: Listening,
 }
 
 impl Default for Form {
@@ -72,6 +71,7 @@ impl Default for Form {
             directory: TextEdit::new(""),
             meeting: TextEdit::new(""),
             publish: TextEdit::new(""),
+            listening: Listening::default(),
         }
     }
 }
@@ -167,22 +167,8 @@ pub(super) fn section(ui: &Ui, p: Paint) -> El {
             "Recordings folder",
             "Where finished movies are kept",
         ),
-        controls::setting_row(
-            p,
-            "capture-draw-key",
-            "Draw key",
-            Some("Hold it and move the pointer to draw on the screen"),
-            choice(
-                ui,
-                p,
-                "Draw key",
-                &DRAW_KEYS.map(|(_, label)| label),
-                DRAW_KEYS
-                    .iter()
-                    .position(|(key, _)| *key == settings.draw_key),
-                |wanted, index| wanted.draw_key = DRAW_KEYS[index].0.to_string(),
-            ),
-        ),
+        keys::draw_key_row(ui, p),
+        keys::drawing_keys_row(ui, p),
         controls::setting_row(
             p,
             "capture-keys",
@@ -318,8 +304,10 @@ fn text_row(ui: &Ui, p: Paint, field: Field, title: &str, description: &str) -> 
         .child(row().gap(8.0).center_y().child(input).children(save))
 }
 
-/// Fills the section for `--snap`, with one command being edited.
+/// Fills the section for `--snap`, with one command being edited and one field
+/// waiting for a key.
 pub(in crate::gui) fn demo_edit(ui: &mut Ui) {
+    ui.capture.listening.begin(Slot::Draw);
     ui.capture
         .publish
         .replace_text("publish-helper --title \"{title}\" {recording}");
