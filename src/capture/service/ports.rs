@@ -182,6 +182,9 @@ pub trait Collecting: Send {
     /// nothing is read still.
     fn resume(&self) -> bool;
     fn set_drawing(&self, on: bool);
+    /// Whether buttons and wheel are the overlay's and not the app's. Keys are
+    /// still read.
+    fn set_pointer_taken(&self, taken: bool);
     /// Shows other keys from now on. One that is down or still waits to be
     /// shown belongs to neither side.
     fn show_keys(&self, keys: KeyDisplay);

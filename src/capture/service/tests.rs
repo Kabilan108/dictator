@@ -505,6 +505,31 @@ fn shown_keys_are_offered_while_they_can_be_read_and_a_change_reaches_the_input(
 }
 
 #[test]
+fn a_pointer_taken_by_the_overlay_reaches_the_input_of_its_own_recording() {
+    let fakes = Fakes::default();
+    let (_rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    let first = fakes.script().overlay_handle.clone().unwrap();
+    first.set_pointer_taken(true);
+    first.set_pointer_taken(false);
+    let told = |fakes: &Fakes| -> Vec<String> {
+        let calls = fakes.script().calls.clone();
+        let about = |call: &String| call.starts_with("input pointer");
+        calls.into_iter().filter(about).collect()
+    };
+    let both = ["input pointer taken true", "input pointer taken false"];
+    eventually("the input hears of both", || told(&fakes) == both);
+    assert!(!fakes.called("input drawing true"));
+
+    client.send(Command::Cancel).unwrap();
+    wait_phase(&mut client, Phase::Idle);
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    first.set_pointer_taken(true);
+    client.send(Command::Pause).unwrap();
+    assert_eq!(told(&fakes), both, "it belongs to the old recording");
+}
+
+#[test]
 fn the_socket_is_private_and_survives_nonsense() {
     let rig = Rig::new();
     drop(UnixListener::bind(rig.path("capture.sock")).unwrap());

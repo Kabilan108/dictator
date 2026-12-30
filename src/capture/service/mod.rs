@@ -123,6 +123,13 @@ impl ServiceHandle {
         self.door.send(Msg::Drawing(self.run, active, pen));
     }
 
+    /// The pointer went onto the overlay's own controls, or left them. Until it
+    /// leaves, its buttons, wheel and drags are not recorded as the app's. The
+    /// keyboard is not affected.
+    pub fn set_pointer_taken(&self, taken: bool) {
+        self.door.send(Msg::PointerTaken(self.run, taken));
+    }
+
     /// Every stroke of the recording so far, sent whenever one is finished,
     /// undone or cleared. Only read if the overlay does not live to answer
     /// `finish`, and saved in case the process does not either.

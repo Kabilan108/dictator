@@ -99,6 +99,8 @@ pub(super) enum Msg {
     /// Whether the overlay has the pointer and keyboard, and whether the pen
     /// is on.
     Drawing(Run, bool, bool),
+    /// Whether the pointer is on the overlay's controls.
+    PointerTaken(Run, bool),
     Strokes(Run, Vec<Stroke>),
     Picked(Run, Result<Option<Picked>, String>),
     Started(Run, Result<Box<dyn Recording>, String>),
@@ -500,6 +502,18 @@ impl Engine {
                 self.machine.set_drawing(pen);
                 Vec::new()
             }
+            Msg::PointerTaken(run, taken) if run == self.machine.run() => {
+                self.input.ears.call(
+                    "Telling the input of the pointer",
+                    self.limits.part,
+                    move |ears| {
+                        if let Some(collector) = ears.collector() {
+                            collector.set_pointer_taken(taken);
+                        }
+                    },
+                );
+                Vec::new()
+            }
             Msg::Strokes(run, strokes) if run == self.machine.run() => {
                 if let Some(active) = &mut self.active {
                     active.strokes = strokes;
@@ -508,7 +522,7 @@ impl Engine {
                 }
                 Vec::new()
             }
-            Msg::Drawing(..) | Msg::Strokes(..) => Vec::new(),
+            Msg::Drawing(..) | Msg::PointerTaken(..) | Msg::Strokes(..) => Vec::new(),
             Msg::Picked(run, picked) => {
                 self.workers -= 1;
                 self.machine.picked(run, picked)
@@ -1579,6 +1593,7 @@ impl Engine {
                 // journal, because dropping the entry leaves it on disk.
                 Msg::Recovered(_)
                 | Msg::Drawing(..)
+                | Msg::PointerTaken(..)
                 | Msg::Strokes(..)
                 | Msg::Died(..)
                 | Msg::Locked(..)

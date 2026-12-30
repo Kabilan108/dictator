@@ -129,6 +129,11 @@ struct Core {
     /// Closed while drawing as well: buttons, wheel and keys are the pen's.
     listening: Gate,
     drawing: bool,
+    /// The pointer is on the toolbar. The keyboard is still the app's.
+    pointer_taken: bool,
+    /// When the app got the pointer back last. A button or wheel from before
+    /// that was the toolbar's.
+    pointer_since: Option<u64>,
     ended: bool,
     /// The spans that were recorded, from resume to pause, in order.
     spans: Vec<(u64, u64)>,
@@ -169,6 +174,8 @@ impl Core {
             recording: Gate::default(),
             listening: Gate::default(),
             drawing: false,
+            pointer_taken: false,
+            pointer_since: None,
             ended: false,
             spans: Vec::new(),
             epoch: 0,
@@ -264,8 +271,7 @@ impl Core {
 
     /// Whether a key at that time falls under what is shown now.
     fn is_shown_now(&self, at_ns: u64) -> bool {
-        self.display_since
-            .is_none_or(|since| at_ns >= since + MARGIN_NS)
+        is_after(self.display_since, at_ns)
     }
 
     /// Lets go of everything that is under way, and takes back what came
@@ -327,6 +333,24 @@ impl Core {
             self.pointer.abandon_presses();
             self.cut_shown(at_ns);
         }
+    }
+
+    /// A press from before belongs to neither side, as when drawing begins.
+    fn set_pointer_taken(&mut self, taken: bool, at_ns: u64) {
+        if self.pointer_taken == taken {
+            return;
+        }
+        self.pointer_taken = taken;
+        if taken {
+            self.pointer.abandon_presses();
+        } else {
+            self.pointer_since = Some(at_ns);
+        }
+    }
+
+    /// Whether buttons and wheel at that time are the app's.
+    fn has_pointer(&self, at_ns: u64) -> bool {
+        self.listens(at_ns) && !self.pointer_taken && is_after(self.pointer_since, at_ns)
     }
 
     /// Too close to the start of the span to be a change in it.
@@ -423,7 +447,7 @@ impl Core {
                 pressed,
                 touchpad,
                 at_ns,
-            } if self.listens(at_ns) => {
+            } if self.has_pointer(at_ns) => {
                 let at = if !pressed {
                     self.pointer.released(button, at_ns)
                 } else if self.rests(touchpad, at_ns) {
@@ -445,7 +469,7 @@ impl Core {
                 dy,
                 touchpad,
                 at_ns,
-            } if self.listens(at_ns) && !self.rests(touchpad, at_ns) => {
+            } if self.has_pointer(at_ns) && !self.rests(touchpad, at_ns) => {
                 self.pointer.scrolled(dx, dy, at_ns);
             }
             Input::Key(key)
@@ -621,6 +645,11 @@ impl Core {
             windows: self.windows.clone(),
         }
     }
+}
+
+/// Whether a moment is clearly after a change, if there was one.
+fn is_after(change_ns: Option<u64>, at_ns: u64) -> bool {
+    change_ns.is_none_or(|change_ns| at_ns >= change_ns + MARGIN_NS)
 }
 
 /// What of the spans is before `end_ns`.
@@ -1261,6 +1290,14 @@ impl Collector {
     /// they are neither recorded nor reported, except the draw key.
     pub fn set_drawing(&self, drawing: bool) {
         update(&self.core, |core| core.set_drawing(drawing, monotonic_ns()));
+    }
+
+    /// While the pointer is on the overlay's own controls, its buttons, wheel
+    /// and drags are neither recorded nor reported. Keys still are.
+    pub fn set_pointer_taken(&self, taken: bool) {
+        update(&self.core, |core| {
+            core.set_pointer_taken(taken, monotonic_ns());
+        });
     }
 
     /// Shows other keys from now on, in this recording only.

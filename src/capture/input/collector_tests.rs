@@ -436,6 +436,60 @@ fn keys_can_be_shown_while_a_keyboard_counts_and_its_keymap_is_known() {
 }
 
 #[test]
+fn a_pointer_on_the_toolbar_is_not_the_apps_but_the_keyboard_is() {
+    let mut bench = Bench::new(KeyDisplay::Shortcuts);
+    let button = |pressed, ms: u64| Input::Button {
+        button: Button::Left,
+        pressed,
+        touchpad: false,
+        at_ns: ms * MS,
+    };
+    let wheel = |ms: u64| Input::Wheel {
+        dx: 0.0,
+        dy: 1.0,
+        touchpad: false,
+        at_ns: ms * MS,
+    };
+    bench.act(|core| core.pointer_moved(Some((200, 200)), 5 * MS));
+    bench.click(20);
+    // Ctrl is held across all of it.
+    bench.key(CTRL, Motion::Press, 40);
+    bench.send(button(true, 50), 50 * MS);
+    bench.act(|core| core.set_pointer_taken(true, 60 * MS));
+    bench.send(button(false, 70), 70 * MS);
+    bench.feed.drain();
+    bench.click(100);
+    bench.send(wheel(120), 120 * MS);
+    bench.tap(C, 200);
+    bench.look(300);
+    let live = bench.feed.drain();
+    assert!(!live.iter().any(|l| matches!(l, Live::Button { .. })));
+    assert!(
+        live.iter()
+            .any(|l| matches!(l, Live::Keys(i) if i.text == "Ctrl+C"))
+    );
+
+    // Pressed on the toolbar and let go beside it, and read late.
+    bench.send(button(true, 310), 310 * MS);
+    bench.act(|core| core.set_pointer_taken(false, 320 * MS));
+    bench.send(button(false, 330), 330 * MS);
+    bench.send(wheel(315), 335 * MS);
+    bench.tap(C, 400);
+    bench.click(2_500);
+    bench.send(wheel(2_600), 2_600 * MS);
+    let collected = bench.finish(&CaptureClock::new(0));
+    assert_eq!(key_texts(&collected).concat(), "Ctrl+C ×2");
+    let told = collected.events.iter().filter_map(|event| match event {
+        Event::Click { t, .. } => Some(("click", *t)),
+        Event::Scroll { t, .. } => Some(("scroll", *t)),
+        Event::Drag { t, .. } => Some(("drag", *t)),
+        _ => None,
+    });
+    let told: Vec<_> = told.collect();
+    assert_eq!(told, [("click", 20), ("click", 2_500), ("scroll", 2_600)]);
+}
+
+#[test]
 fn nothing_is_heard_after_the_stop() {
     let mut bench = Bench::new(KeyDisplay::All);
     bench.act(|core| core.pointer_moved(Some((200, 200)), 5 * MS));

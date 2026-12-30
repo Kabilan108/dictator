@@ -430,6 +430,10 @@ impl Collecting for Fakes {
         self.call(format!("input drawing {on}"));
     }
 
+    fn set_pointer_taken(&self, taken: bool) {
+        self.call(format!("input pointer taken {taken}"));
+    }
+
     fn show_keys(&self, keys: KeyDisplay) {
         self.call(format!("input shows {keys:?}"));
     }

@@ -57,6 +57,10 @@ impl Collecting for Collector {
         Collector::set_drawing(self, on);
     }
 
+    fn set_pointer_taken(&self, taken: bool) {
+        Collector::set_pointer_taken(self, taken);
+    }
+
     fn show_keys(&self, keys: KeyDisplay) {
         Collector::show_keys(self, keys);
     }
