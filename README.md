@@ -147,9 +147,9 @@ pauses the recording.
 
 ### For agents
 
-`dictator-capture mcp` serves finished captures over MCP, and `dictator-capture
-skill` prints a guide for agents. `list`, `show`, `zoom` and `frames` do the same
-on the command line. None of them needs the service.
+`dictator-capture skill` prints a guide for agents. `list`, `show`, `zoom` and
+`frames` read finished captures on the command line, and `dictator-capture mcp`
+is an optional MCP server that does the same. None of them needs the service.
 
 ### With Home Manager
 

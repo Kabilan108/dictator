@@ -405,9 +405,10 @@ mod tests {
     }
 
     #[test]
-    fn the_skill_names_only_commands_and_tools_that_exist() {
+    fn the_skill_names_only_commands_that_exist() {
         let skill = super::super::SKILL;
         assert!(skill.starts_with("---\nname: dictator-capture\n"));
+        assert!(!skill.contains("MCP") && !skill.contains("get_capture"));
         let commands: Vec<&str> = skill
             .lines()
             .filter_map(|line| line.strip_prefix("dictator capture "))

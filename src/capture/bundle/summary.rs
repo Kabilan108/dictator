@@ -189,8 +189,7 @@ pub fn agent_text(annotation: &Annotation, dir: &Path) -> String {
     let example = annotation.keyframes.last().map_or(0, |keyframe| keyframe.t);
     out.push_str(&format!(
         "Look closer with `dictator capture zoom {id} --at {at}` (a time, a phrase that was said, \
-         or --mark 2), or the dictator-capture MCP tools get_capture, zoom_capture and \
-         get_capture_frames with id {id}.\n",
+         or --mark 2).\n",
         id = annotation.id,
         at = format_clock(example)
     ));
@@ -831,6 +830,10 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part:?} is not in:\n{text}");
         }
+        assert!(
+            !text.contains("MCP") && !text.contains("get_capture"),
+            "{text}"
+        );
     }
 
     #[test]

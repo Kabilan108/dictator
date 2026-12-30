@@ -181,7 +181,8 @@ sheet inline as an image, and the bundle path. Dictator must match that:
   that takes the files does not see the text. The summary in the files names
   only what is in them, never a path on this machine.
 - A plain movie copies the movie's file and its path the same way.
-- MCP over stdio (`dictator-capture mcp`): `list_captures`, `get_capture`
+- MCP over stdio (`dictator-capture mcp`), which is optional and which no text an
+  agent gets mentions: `list_captures`, `get_capture`
   (summary and contact sheet as image content), `zoom_capture` (a sheet around
   a time, phrase or mark, as image content), `get_capture_frames`.
 - A skill that says how to read a bundle, with a CLI fallback.
