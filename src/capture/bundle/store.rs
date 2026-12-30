@@ -15,6 +15,7 @@ use tracing::{debug, warn};
 use super::canvas::decode_png;
 use super::share::shared_movie;
 use super::summary::summary_markdown;
+use super::text::names_a_path;
 use crate::capture::model::{
     Annotation, CursorSample, Event, FORMAT_VERSION, Frame, Keyframe, Mark, Stroke, WindowSnapshot,
 };
@@ -143,6 +144,8 @@ pub struct Bundle {
     pub annotation: Annotation,
     /// `annotation.json` as it is, with the fields this version doesn't know.
     pub manifest: Value,
+    /// Whether all of the manifest could be read.
+    whole: bool,
 }
 
 impl Bundle {
@@ -172,9 +175,10 @@ impl Bundle {
             dir,
             annotation,
             manifest,
+            whole,
         };
         // What a newer version wrote about things this one can't read stays.
-        if whole && let Err(error) = bundle.repair_summary(&bytes) {
+        if whole && let Err(error) = bundle.repair_summary() {
             debug!(err = %format!("{error:#}"), "the summary could not be brought up to date");
         }
         Ok(bundle)
@@ -182,7 +186,7 @@ impl Bundle {
 
     /// Rewrites `summary.md` when it says something else than the manifest: an
     /// update was cut short between the two, or an older version wrote it.
-    fn repair_summary(&self, manifest: &[u8]) -> Result<()> {
+    fn repair_summary(&self) -> Result<()> {
         let path = self.dir.join(SUMMARY);
         let movie = shared_movie(&self.dir, &self.annotation);
         let summary = summary_markdown(&self.annotation, movie);
@@ -191,10 +195,28 @@ impl Bundle {
         }
         // Another process may have updated both files since the manifest was
         // read, and its summary is the right one.
-        if read_limited(&self.dir.join(MANIFEST), MAX_MANIFEST_BYTES)? == manifest {
-            write_private(&path, summary.as_bytes())?;
+        let manifest = read_limited(&self.dir.join(MANIFEST), MAX_MANIFEST_BYTES)?;
+        ensure!(
+            serde_json::from_slice::<Value>(&manifest)? == self.manifest,
+            "the capture was changed just now"
+        );
+        write_private(&path, summary.as_bytes())
+    }
+
+    /// Makes sure that `summary.md` can leave this machine. One by a newer
+    /// version says more than this one could, and stays unless it names a path.
+    pub(super) fn share_summary(&self) -> Result<()> {
+        if !self.whole {
+            let summary = read_limited(&self.dir.join(SUMMARY), MAX_MANIFEST_BYTES);
+            let summary = summary.unwrap_or_default();
+            let is_ours = |line: &&str| !line.starts_with(['-', ' ']);
+            let summary = String::from_utf8_lossy(&summary);
+            if !summary.is_empty() && !summary.lines().filter(is_ours).any(names_a_path) {
+                return Ok(());
+            }
         }
-        Ok(())
+        self.repair_summary()
+            .context("its summary could not be brought up to date")
     }
 
     /// The path of a file the manifest names, if it is inside the bundle.

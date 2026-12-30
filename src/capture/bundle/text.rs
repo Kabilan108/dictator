@@ -137,9 +137,62 @@ pub fn quoted(text: &str) -> String {
     }
 }
 
+/// Whether `text` holds an absolute path. Links to servers and words such as
+/// "and/or" are none.
+pub fn names_a_path(text: &str) -> bool {
+    text.match_indices('/').any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + 1..]);
+        if before.ends_with("file:") {
+            return true;
+        }
+        let in_a_link = before.ends_with(":/") || before.ends_with(':') && after.starts_with('/');
+        let starts = before
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && !"-_.%)]}".contains(c));
+        let goes_on = after.chars().next().is_some_and(|c| !c.is_whitespace());
+        starts && goes_on && !in_a_link
+    })
+}
+
+/// Why there is no transcript, for a text that leaves this machine. Where a
+/// path ends in a sentence cannot be told, so nothing of one that has any is
+/// kept.
+pub fn shared_reason(reason: &str) -> &str {
+    if names_a_path(reason) {
+        "transcription could not start or finish. The details are on the machine it was recorded on"
+    } else {
+        reason
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_paths_are_taken_for_paths() {
+        for path in [
+            "/home/a b/config.json is not valid JSON",
+            "could not read ~/x",
+            "open “/etc/x”: denied",
+            "unix:/run/user/1000/bus",
+            "see file:///tmp/a",
+            "config: (/a)",
+        ] {
+            assert!(names_a_path(path), "{path}");
+            assert!(!shared_reason(path).contains('/'));
+        }
+        for other in [
+            "",
+            "the provider refused the API key (status 401/403)",
+            "error sending request for url (https://api.test/v1/audio)",
+            "and/or, 3 / 4",
+        ] {
+            assert!(!names_a_path(other), "{other}");
+            assert_eq!(shared_reason(other), other);
+        }
+    }
 
     #[test]
     fn clocks_parse_in_every_form_an_agent_writes() {
