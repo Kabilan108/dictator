@@ -196,6 +196,10 @@ impl Reel {
         *self.current() = None;
     }
 
+    fn is_of_another(&self, run: Run) -> bool {
+        self.current().as_ref().is_some_and(|(of, _)| *of != run)
+    }
+
     /// Pauses the recorder now if that is in order. The engine asks for the
     /// same pause when it gets to the request, which then changes nothing.
     fn pause(&self, asked_by: Option<Run>, at_ns: u64, limit: Duration) -> bool {
@@ -309,6 +313,14 @@ impl Door {
     /// engine resumes, so all clocks end up the same.
     fn enter(&self, does: Does, msg: impl FnOnce(Arrival) -> Msg) {
         let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        let does = match does {
+            // The engine refuses it, and this recording must not miss a thing
+            // until then.
+            Does::Pause(Some(by)) | Does::Either(Some(by)) if self.reel.is_of_another(by) => {
+                Does::Neither
+            }
+            does => does,
+        };
         let switches = match does {
             Does::Show(asked_by) => self.input.gate.switches(asked_by),
             _ => None,

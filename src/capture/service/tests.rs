@@ -2072,6 +2072,35 @@ fn an_overlay_cannot_command_the_recording_after_its_own() {
 }
 
 #[test]
+fn an_overlay_cannot_cut_off_the_input_of_the_recording_after_its_own() {
+    let fakes = Fakes::default();
+    let (_rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    let old = fakes.script().overlay_handle.take().unwrap();
+    client.send(Command::Cancel).unwrap();
+    wait_phase(&mut client, Phase::Idle);
+    eventually("the first recorder is gone", || fakes.called("discard"));
+    fakes.script().calls.clear();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    eventually("input is read", || fakes.called("input resume"));
+    fakes.script().calls.clear();
+    for command in [STOP, Command::Pause, Command::TogglePause, Command::Cancel] {
+        old.send(command);
+    }
+    client.send(Command::Draw { on: Some(true) }).unwrap();
+    assert_eq!(client.state().unwrap().phase, Phase::Recording);
+    let calls = fakes.script().calls.clone();
+    let cut = |call: &String| call.contains("pause") || call.contains("resume");
+    assert!(!calls.iter().any(cut), "{calls:?}");
+
+    // Its own overlay still does.
+    let own = fakes.script().overlay_handle.take().unwrap();
+    own.send(Command::Pause);
+    wait_phase(&mut client, Phase::Paused);
+    assert!(fakes.called("input pause"));
+}
+
+#[test]
 fn a_part_that_hangs_ends_the_service_even_when_it_is_kept_busy() {
     for hang in [
         (|script| script.overlay_shows = Act::Stall) as fn(&mut Script),
