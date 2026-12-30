@@ -133,8 +133,10 @@ pub enum Output {
     /// The pointer moves on the toolbar, so what it does until this is false
     /// again is not the app's. The keyboard still is.
     PointerTaken(bool),
-    /// A button on the toolbar, or a card that went by itself.
-    Command(Command),
+    /// A button on the toolbar, or a card that went by itself. It is for the
+    /// recording with this [`State::run`], whatever goes on by the time it is
+    /// read.
+    Command { run: u64, command: Command },
 }
 
 /// The overlay from outside. Clones are the same overlay; any thread may use

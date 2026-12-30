@@ -1083,6 +1083,7 @@ impl Machine {
     /// A recording that could not be recovered; shown if nothing else is.
     pub fn recovery_failed(&mut self, error: String) {
         if matches!(self.stage, Stage::Idle) {
+            self.run += 1;
             self.stage = Stage::Failed(error);
         }
     }
@@ -1092,6 +1093,7 @@ impl Machine {
     pub fn recovered(&mut self, recovered: Recovered) -> Vec<Effect> {
         if matches!(self.stage, Stage::Idle) {
             self.reset();
+            self.run += 1;
             self.info = recovered.info;
             self.warnings.extend(recovered.result.warning.clone());
             self.done(recovered.result);
@@ -1144,6 +1146,7 @@ impl Machine {
             keys: self.info.keys,
             drawing: self.drawing(),
             toolbar: self.toolbar(),
+            run: self.run,
             actions: self.actions(),
             defaults: self.defaults(),
             ..State::default()

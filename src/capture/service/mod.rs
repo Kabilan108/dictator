@@ -103,6 +103,12 @@ impl ServiceHandle {
         Self { door, run }
     }
 
+    /// For the recording that a state with this `run` was about, such as one
+    /// that never had an overlay.
+    pub fn for_recording(&self, run: Run) -> Self {
+        Self::for_run(self.door.clone(), run)
+    }
+
     /// A command for the recording this was made for. It is refused once that
     /// one is over, and a refusal is only logged; the state says what can be
     /// asked for.

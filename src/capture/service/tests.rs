@@ -1680,6 +1680,40 @@ fn a_stop_does_not_wait_behind_a_slow_resume() {
     assert!((before..=after).contains(&stopped));
 }
 
+/// A start that failed has a card and never had an overlay, so its buttons only
+/// know the recording from the state.
+#[test]
+fn a_late_press_on_a_card_never_reaches_the_next_recording() {
+    let fakes = scripted(|script| script.pick = Act::Fail);
+    let rig = Rig::new();
+    let service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Error);
+    eventually("the overlay heard of it", || {
+        fakes.script().phases.last() == Some(&Phase::Error)
+    });
+    let failed = fakes.script().run;
+
+    fakes.script().pick = Act::Succeed;
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    for command in [STOP, Command::Cancel, Command::Dismiss] {
+        service.handle().for_recording(failed).send(command);
+    }
+    // Answered after those, which went the same way.
+    client.send(Command::Draw { on: Some(true) }).unwrap();
+    assert_eq!(client.state().unwrap().phase, Phase::Recording);
+
+    let running = fakes.script().run;
+    assert_ne!(running, failed);
+    service
+        .handle()
+        .for_recording(running)
+        .send(Command::Cancel);
+    wait_phase(&mut client, Phase::Idle);
+}
+
 #[test]
 fn an_overlay_cannot_command_the_recording_after_its_own() {
     let fakes = Fakes::default();

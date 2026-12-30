@@ -219,6 +219,10 @@ pub struct State {
     /// Whether something of capture is at the bottom of the screen.
     #[serde(default)]
     pub toolbar: bool,
+    /// Which recording this is about, counted from the start of the service.
+    /// Only for the overlay, whose buttons belong to one.
+    #[serde(skip)]
+    pub run: u64,
     pub actions: Vec<Action>,
     #[serde(default)]
     pub defaults: Defaults,

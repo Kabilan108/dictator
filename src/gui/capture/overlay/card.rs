@@ -9,8 +9,8 @@ use super::super::super::controls::Paint;
 use super::super::super::icons::{CLOSE, COPY, PLAY};
 use super::stage::Stage;
 use super::strip::{
-    AGAIN, CHECK, Click, FOLDER, GAP, GLYPH, LINK, Look, PAD_BUTTON, PAD_TEXT, Press, Strip, clock,
-    icon_button, label_button, label_style, measure, ring, status, warning_ink,
+    AGAIN, Act, CHECK, Click, FOLDER, GAP, GLYPH, LINK, Look, PAD_BUTTON, PAD_TEXT, Press, Strip,
+    clock, icon_button, label_button, label_style, measure, ring, status, warning_ink,
 };
 
 const BADGE: f32 = 22.0;
@@ -121,9 +121,9 @@ impl Card {
         now: f64,
         since: f64,
         compact: bool,
-        live: bool,
+        live: Option<u64>,
     ) -> (Strip, f32) {
-        let act = |press: Press| live.then_some(press);
+        let act = |act: Act| live.map(|run| Press { run, act });
         let badge = if self.failed {
             alert(p)
         } else {
@@ -447,7 +447,7 @@ mod tests {
             ..State::default()
         };
         let p = Paint::new(true, 1.0);
-        let (strip, height) = Card::new(&state).strip(p, 0.0, 1.0, false, true);
+        let (strip, height) = Card::new(&state).strip(p, 0.0, 1.0, false, Some(1));
         assert!(height <= TALLEST, "{height}");
         assert!(strip.width < 420.0, "{}", strip.width);
     }

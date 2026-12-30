@@ -28,6 +28,8 @@ pub enum Act {
 
 #[derive(Default)]
 pub struct Script {
+    /// The recording the overlay last heard of.
+    pub run: u64,
     pub pick: Act,
     pub pick_takes: Duration,
     pub pick_nothing: bool,
@@ -480,6 +482,7 @@ impl Overlay for Fakes {
     fn state(&self, state: &State) {
         let mut script = self.script();
         script.phases.push(state.phase);
+        script.run = state.run;
         if script.ending_copied.is_none()
             && let Some(result) = &state.result
         {

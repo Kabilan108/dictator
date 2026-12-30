@@ -5,7 +5,6 @@
 //! on what the user does, and may block while the UI finishes a stroke.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
@@ -18,9 +17,8 @@ use super::picker::{self, Choice, Picker};
 use crate::capture::input::{self, Desktop, DesktopWindow, Live, LiveFeed};
 use crate::capture::model::{Rect, Stroke};
 use crate::capture::parts::{Bundles, ScreenRecorder};
-use crate::capture::protocol::{Command, Phase, State, TargetKind};
+use crate::capture::protocol::TargetKind;
 use crate::capture::recorder;
-use crate::capture::service::client::Client;
 use crate::capture::service::desktop::SessionDesktop;
 use crate::capture::service::input::SessionInput;
 use crate::capture::service::ports::{Parts, PickRequest, Picked};
@@ -62,7 +60,6 @@ pub fn serve(options: Options) -> Result<()> {
         pipeline: Arc::new(Bundles::default()),
         desktop: Arc::new(SessionDesktop),
     };
-    let socket = options.socket.clone();
     let service = Service::start(parts, options, move |ended| {
         if let Err(stuck) = ended {
             eprintln!("{stuck}");
@@ -78,13 +75,14 @@ pub fn serve(options: Options) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .context("failed to start the bridge to the overlay")?;
+    let any = service.handle();
     let bridge = std::thread::Builder::new()
         .name("capture-ui".into())
         .spawn(move || {
             // The app must end even if the bridge does not end well, or the
             // service could never be restarted.
             let _quit = QuitOnDrop(handle);
-            runtime.block_on(Bridge::new(inbox, overlay, picker, socket).run(outputs));
+            runtime.block_on(Bridge::new(inbox, overlay, picker, any).run(outputs));
         })
         .context("failed to start the bridge to the overlay")?;
 
@@ -144,14 +142,17 @@ struct Bridge {
     wake: Arc<Notify>,
     picking: Option<Picking>,
     shown: Option<Shown>,
-    /// For the toolbar's buttons, from when the overlay opens until its card is
-    /// gone.
-    service: Option<ServiceHandle>,
-    socket: PathBuf,
+    /// For the toolbar's buttons, which say what recording they are for.
+    service: ServiceHandle,
 }
 
 impl Bridge {
-    fn new(inbox: UiInbox, overlay: CaptureOverlay, picker: Picker, socket: PathBuf) -> Self {
+    fn new(
+        inbox: UiInbox,
+        overlay: CaptureOverlay,
+        picker: Picker,
+        service: ServiceHandle,
+    ) -> Self {
         let wake = Arc::new(Notify::new());
         inbox.set_waker(waker(&wake));
         Self {
@@ -161,8 +162,7 @@ impl Bridge {
             wake,
             picking: None,
             shown: None,
-            service: None,
-            socket,
+            service,
         }
     }
 
@@ -205,7 +205,6 @@ impl Bridge {
                 reply,
             } => {
                 setup.feed.set_waker(waker(&self.wake));
-                self.service = Some(service.clone());
                 self.shown = Some(Shown {
                     service,
                     feed: setup.feed,
@@ -224,12 +223,7 @@ impl Bridge {
                 );
             }
             UiRequest::Clear { reply } => self.overlay.clear(move || reply.send(())),
-            UiRequest::State(state) => {
-                if ends_the_card(&state) {
-                    self.service = None;
-                }
-                self.overlay.send(overlay::Input::State(state));
-            }
+            UiRequest::State(state) => self.overlay.send(overlay::Input::State(state)),
             UiRequest::Draw(on) => self.overlay.send(overlay::Input::Draw(Some(on))),
             UiRequest::Pause { at_ns } => self.overlay.send(overlay::Input::Pause { at_ns }),
             UiRequest::Resume { at_ns } => self.overlay.send(overlay::Input::Resume { at_ns }),
@@ -286,8 +280,8 @@ impl Bridge {
     }
 
     fn output(&mut self, output: Output) {
-        if let Output::Command(command) = output {
-            self.command(command);
+        if let Output::Command { run, command } = output {
+            self.service.for_recording(run).send(command);
             return;
         }
         let Some(shown) = &mut self.shown else {
@@ -304,30 +298,7 @@ impl Bridge {
             }
             Output::Drawing { active, pen } => shown.service.set_drawing(active, pen),
             Output::PointerTaken(taken) => shown.service.set_pointer_taken(taken),
-            Output::Command(_) => {}
-        }
-    }
-
-    /// The toolbar also shows how a recording ended that never had an overlay,
-    /// such as one that could not start. Nothing gave this a handle for such a
-    /// one, so it asks the way every other client does.
-    fn command(&self, command: Command) {
-        if let Some(service) = &self.service {
-            service.send(command);
-            return;
-        }
-        let socket = self.socket.clone();
-        let asking = std::thread::Builder::new().name("capture-command".into());
-        let asked = asking.spawn(move || {
-            let sent = Client::connect(&socket)
-                .map_err(anyhow::Error::from)
-                .and_then(|mut client| client.send(command));
-            if let Err(error) = sent {
-                tracing::warn!("a capture command was refused: {error:#}");
-            }
-        });
-        if let Err(error) = asked {
-            tracing::warn!("a capture command could not be sent: {error}");
+            Output::Command { .. } => {}
         }
     }
 
@@ -348,11 +319,6 @@ impl Shown {
         self.service
             .strokes(self.strokes.values().cloned().collect());
     }
-}
-
-/// Whether the last recording has nothing on screen any more.
-fn ends_the_card(state: &State) -> bool {
-    matches!(state.phase, Phase::Idle | Phase::Selecting)
 }
 
 fn waker(wake: &Arc<Notify>) -> Arc<dyn Fn() + Send + Sync> {

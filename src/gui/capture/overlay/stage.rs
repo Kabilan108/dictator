@@ -192,12 +192,16 @@ impl Shared {
 
     pub(super) fn press(&self, press: Press, tx: &Tx) {
         self.act(|stage, now_ns| {
+            let mine = |toolbar: &Toolbar| toolbar.run() == press.run && !toolbar.leaving();
+            if !stage.toolbar.as_ref().is_some_and(mine) {
+                return;
+            }
             let click = Click {
                 now_ns,
                 count: tx.press_clicks(),
                 double: tx.double_click_interval(),
             };
-            press(stage, click);
+            (press.act)(stage, click);
             stage.sync(now_ns);
             stage.stir_ink = true;
         });
@@ -383,7 +387,7 @@ impl Stage {
         let up = self
             .toolbar
             .as_ref()
-            .is_some_and(|toolbar| !toolbar.leaving());
+            .is_some_and(|toolbar| !toolbar.leaving() && toolbar.run() == state.run);
         if !state.toolbar {
             self.leave();
             return;
@@ -397,7 +401,7 @@ impl Stage {
         if !state.output.is_empty() {
             self.shown_on.clone_from(&state.output);
         }
-        self.toolbar = Some(Toolbar::new());
+        self.toolbar = Some(Toolbar::new(state.run));
         self.surface.push(Surface::ShowToolbar);
     }
 
@@ -556,8 +560,12 @@ impl Stage {
         self.leave();
     }
 
+    /// Asks for `command` for the recording whose toolbar this is.
     pub(super) fn command(&mut self, command: Command) {
-        self.out.push(Output::Command(command));
+        if let Some(toolbar) = &self.toolbar {
+            let run = toolbar.run();
+            self.out.push(Output::Command { run, command });
+        }
     }
 
     /// Ends drawing for good and gives back every stroke that still counts. An
@@ -1555,7 +1563,7 @@ mod tests {
         let out = std::mem::take(&mut stage.out);
         out.into_iter()
             .filter_map(|output| match output {
-                Output::Command(command) => Some(command),
+                Output::Command { command, .. } => Some(command),
                 _ => None,
             })
             .collect()
@@ -1621,6 +1629,44 @@ mod tests {
             std::thread::sleep(Duration::from_millis(if wait > 0.0 { 550 } else { 0 }));
             runtime.pointer_up(at[0], at[1]);
         }
+        assert!(commands(&mut shared.borrow_mut()).is_empty());
+    }
+
+    /// The press arrives when the next recording runs, and the picture under
+    /// the pointer is still the last one's.
+    #[test]
+    fn a_press_on_the_last_toolbar_is_not_one_on_the_next() {
+        let shared = Shared::new(recording(REGION));
+        let mut runtime = toolbar_surface(&shared);
+        let stop = runtime.find_by_role("button", "Stop recording");
+        let [x, y, width, height] = stop.unwrap().rect;
+        let mut click = || {
+            runtime.pointer_move(x + width / 2.0, y + height / 2.0);
+            runtime.pointer_down(x + width / 2.0, y + height / 2.0);
+            runtime.pointer_up(x + width / 2.0, y + height / 2.0);
+            runtime.frame(0.016);
+        };
+        click();
+        let stop = Command::Stop { meeting: false };
+        let asked = std::mem::take(&mut shared.borrow_mut().out);
+        assert!(asked.contains(&Output::Command {
+            run: 0,
+            command: stop
+        }));
+        {
+            let mut stage = shared.borrow_mut();
+            stage.clear(START + 2_000 * MS);
+            let show = stage.open(&setup(REGION), unheard(), Ledger::default());
+            let next = State {
+                run: 1,
+                ..in_phase(Phase::Recording)
+            };
+            say(&mut stage, next, 2_000);
+            stage.presented(show);
+            assert_eq!(stage.toolbar.as_ref().map(Toolbar::run), Some(1));
+            stage.out.clear();
+        }
+        click();
         assert!(commands(&mut shared.borrow_mut()).is_empty());
     }
 
@@ -2430,7 +2476,9 @@ mod tests {
         let mut setup = setup(REGION);
         setup.clock.pause(START + 500 * MS);
         let mut stage = Stage::new(Some(true));
-        stage.open(&setup, unheard(), Ledger::default());
+        let show = stage.open(&setup, unheard(), Ledger::default());
+        stage.presented(show);
+        state(&mut stage, Phase::Paused, 1_000);
         rest(&mut stage, 1_000, 2_000);
         let reading = stage.reading(START + 2_000 * MS);
         assert!(reading.paused);

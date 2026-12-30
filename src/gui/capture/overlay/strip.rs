@@ -17,8 +17,16 @@ const LABEL_PAD: f32 = 12.0;
 const LABEL_GAP: f32 = 7.0;
 const LABEL_GLYPH: f32 = 15.0;
 
-/// What a press does.
-pub(super) type Press = fn(&mut Stage, Click);
+/// What a button does.
+pub(super) type Act = fn(&mut Stage, Click);
+
+/// A button's work and the recording whose toolbar it is on. A press can arrive
+/// when another recording's toolbar has taken that one's place.
+#[derive(Clone, Copy)]
+pub(super) struct Press {
+    pub(super) run: u64,
+    pub(super) act: Act,
+}
 
 /// One press of a button.
 #[derive(Clone, Copy, Debug)]

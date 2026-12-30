@@ -19,9 +19,9 @@ use super::marks::ink_color;
 use super::spring::{MAX_STEP, OPACITY, Track};
 use super::stage::{Shared, Stage};
 use super::strip::{
-    ARROW, BUTTON, Click, GAP, GLYPH, KEYBOARD, KEYBOARD_OFF, Look, NUMBER, PAD_BUTTON, PAD_TEXT,
-    PEN, POINTER, Press, RECTANGLE, STOP, Strip, clock, icon_button, label_button, label_style,
-    ring, rule, warning_ink,
+    ARROW, Act, BUTTON, Click, GAP, GLYPH, KEYBOARD, KEYBOARD_OFF, Look, NUMBER, PAD_BUTTON,
+    PAD_TEXT, PEN, POINTER, Press, RECTANGLE, STOP, Strip, clock, icon_button, label_button,
+    label_style, ring, rule, warning_ink,
 };
 
 /// The layer-shell namespace that niri's layer rule names.
@@ -144,6 +144,8 @@ impl Layer {
 }
 
 pub(super) struct Toolbar {
+    /// The recording it belongs to for as long as it is there.
+    run: u64,
     layers: Vec<Layer>,
     width: Track,
     height: Track,
@@ -160,10 +162,11 @@ pub(super) struct Toolbar {
 }
 
 impl Toolbar {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(run: u64) -> Self {
         let mut show = Track::new(0.0, OPACITY);
         show.target = 1.0;
         Self {
+            run,
             layers: Vec::new(),
             width: Track::new(SEED, 1.0),
             height: Track::new(SEED, 1.0),
@@ -174,6 +177,10 @@ impl Toolbar {
             over: false,
             stirred: f64::NEG_INFINITY,
         }
+    }
+
+    pub(super) fn run(&self) -> u64 {
+        self.run
     }
 
     /// Seconds of `CLOCK_MONOTONIC` at the last step.
@@ -336,7 +343,7 @@ impl Toolbar {
     fn fit(&self, face: &Face, reading: &Reading) -> [f32; 2] {
         // Measuring reads only the type scale, which both appearances share.
         let p = Paint::new(true, 1.0);
-        let (strip, height) = self.content(p, face, reading, 0.0, 0.0, false);
+        let (strip, height) = self.content(p, face, reading, 0.0, 0.0, None);
         [strip.width.ceil(), height.max(HEIGHT).ceil()]
     }
 
@@ -347,7 +354,7 @@ impl Toolbar {
         reading: &Reading,
         now: f64,
         since: f64,
-        live: bool,
+        live: Option<u64>,
     ) -> (Strip, f32) {
         let build = |compact: bool| match face {
             Face::Recording => (recording(p, reading, self.asks(), compact, live), HEIGHT),
@@ -369,7 +376,7 @@ impl Toolbar {
         }
         let [x, y, width, height] = self.rect(size);
         let radius = (height / 2.0).min(RADIUS);
-        let live = !self.leaving();
+        let live = (!self.leaving()).then_some(self.run);
         let failed = matches!(self.face(), Some(Face::Ended(card)) if card.failed());
         let mut body = el()
             .key("toolbar")
@@ -387,7 +394,7 @@ impl Toolbar {
         if shown < 1.0 {
             body = body.opacity(shown);
         }
-        if live {
+        if live.is_some() {
             body = body
                 .hit()
                 .on_hover_change(|shared: &mut Shared, over: bool, tx: &mut Tx| {
@@ -400,7 +407,7 @@ impl Toolbar {
                 });
         }
         Some(body.children(self.layers.iter().map(|layer| {
-            let live = live && !layer.leaving();
+            let live = live.filter(|_| !layer.leaving());
             let (strip, tall) = self.content(p, &layer.face, reading, now, now - layer.since, live);
             let (wide, tall) = (strip.width, tall.max(HEIGHT));
             let content = strip
@@ -474,8 +481,8 @@ fn time_style(p: Paint) -> TextStyle {
     p.numeric(label_style(p))
 }
 
-fn recording(p: Paint, reading: &Reading, asks: bool, compact: bool, live: bool) -> Strip {
-    let act = |press: Press| live.then_some(press);
+fn recording(p: Paint, reading: &Reading, asks: bool, compact: bool, live: Option<u64>) -> Strip {
+    let act = |act: Act| live.map(|run| Press { run, act });
     let bin = if asks {
         let look = Look {
             key: "bin",
@@ -531,7 +538,7 @@ fn recording(p: Paint, reading: &Reading, asks: bool, compact: bool, live: bool)
             if !reading.can_draw {
                 return strip;
             }
-            let live = live && !reading.paused;
+            let live = live.filter(|_| !reading.paused);
             let faded = if reading.paused { 0.4 } else { 1.0 };
             add(tools(p, add(strip, rule(p)), reading, live, faded), rule(p))
         })
@@ -555,7 +562,7 @@ fn recording(p: Paint, reading: &Reading, asks: bool, compact: bool, live: bool)
 /// Turns shown shortcuts on and off. Typed text can be a password, so while
 /// that is shown the button says so in words, and is there even if it can do
 /// nothing.
-fn shown_keys(p: Paint, reading: &Reading, compact: bool, live: bool) -> Option<(f32, El)> {
+fn shown_keys(p: Paint, reading: &Reading, compact: bool, live: Option<u64>) -> Option<(f32, El)> {
     let typing = reading.shows == KeyDisplay::All;
     if !reading.can_change_shows && !typing {
         return None;
@@ -577,23 +584,27 @@ fn shown_keys(p: Paint, reading: &Reading, compact: bool, live: bool) -> Option<
         ink,
         fill,
     };
-    let press = (live && reading.can_change_shows).then_some(Stage::shown_keys_pressed as Press);
+    let press = live.filter(|_| reading.can_change_shows).map(|run| Press {
+        run,
+        act: Stage::shown_keys_pressed,
+    });
     Some(label_button(p, look, compact || !typing, press))
 }
 
 /// The pointer, the tools and the colours, each with its key under it.
-fn tools(p: Paint, strip: Strip, reading: &Reading, live: bool, faded: f32) -> Strip {
+fn tools(p: Paint, strip: Strip, reading: &Reading, live: Option<u64>, faded: f32) -> Strip {
     let ink = readable(p, reading.color);
+    let press = |act: Act| live.map(|run| Press { run, act });
     let pointer = tool(
         p,
         &POINTER,
         ("Stop drawing", "Esc"),
         (!reading.drawing).then_some(p.strong()),
-        live.then_some(Stage::pointer_pressed as Press),
+        press(Stage::pointer_pressed),
     );
     let mut strip = strip.add(TOOL_W, pointer.opacity(faded));
     for (kind, label, glyph) in TOOLS {
-        let press: Press = match kind {
+        let act: Act = match kind {
             Tool::Pen => |stage, click| stage.tool_pressed(Tool::Pen, click),
             Tool::Pin => |stage, click| stage.tool_pressed(Tool::Pin, click),
             Tool::Arrow => |stage, click| stage.tool_pressed(Tool::Arrow, click),
@@ -606,13 +617,13 @@ fn tools(p: Paint, strip: Strip, reading: &Reading, live: bool, faded: f32) -> S
             glyph,
             (label, &shown(key)),
             on.then_some(ink),
-            live.then_some(press),
+            press(act),
         );
         strip = strip.add(TOOL_W, button.opacity(faded));
     }
     strip = strip.gap(GAP);
     for (color, label) in COLORS {
-        let press: Press = match color {
+        let act: Act = match color {
             InkColor::Red => |stage, _| stage.set_color(InkColor::Red),
             InkColor::Yellow => |stage, _| stage.set_color(InkColor::Yellow),
             InkColor::Green => |stage, _| stage.set_color(InkColor::Green),
@@ -621,7 +632,7 @@ fn tools(p: Paint, strip: Strip, reading: &Reading, live: bool, faded: f32) -> S
         };
         let key = reading.keys.key(DrawingAction::Color(color));
         let on = color == reading.color;
-        let button = swatch(p, color, (label, &shown(key)), on, live.then_some(press));
+        let button = swatch(p, color, (label, &shown(key)), on, press(act));
         strip = strip.add(SWATCH_W, button.opacity(faded));
     }
     strip
@@ -723,7 +734,7 @@ fn swatch(p: Paint, color: InkColor, label: (&str, &str), on: bool, press: Optio
 }
 
 /// The way out is where the bin was, and says what is left after it.
-fn processing(p: Paint, reading: &Reading, now: f64, live: bool) -> Strip {
+fn processing(p: Paint, reading: &Reading, now: f64, live: Option<u64>) -> Strip {
     let strip = if reading.can_give_up {
         let look = Look {
             key: "give-up",
@@ -736,7 +747,10 @@ fn processing(p: Paint, reading: &Reading, now: f64, live: bool) -> Strip {
             p,
             look,
             false,
-            live.then_some(Stage::give_up_pressed as Press),
+            live.map(|run| Press {
+                run,
+                act: Stage::give_up_pressed,
+            }),
         );
         let (rule_w, line) = rule(p);
         Strip::default()
@@ -777,7 +791,7 @@ mod tests {
     }
 
     fn width(face: &Face, reading: &Reading) -> f32 {
-        let mut toolbar = Toolbar::new();
+        let mut toolbar = Toolbar::new(1);
         run(&mut toolbar, face, reading, 0.0, 2.0);
         let [x, y, width, height] = toolbar.rect([1280.0, 720.0]);
         assert!(height <= TALLEST && (y + height - (720.0 - EDGE_GAP)).abs() < 0.01);
@@ -826,7 +840,7 @@ mod tests {
 
     #[test]
     fn unknown_progress_turns_and_known_progress_rests() {
-        let mut toolbar = Toolbar::new();
+        let mut toolbar = Toolbar::new(1);
         let mut work = reading();
         assert!(run(&mut toolbar, &Face::Processing, &work, 0.0, 2.0));
         work.fraction = Some(0.4);
@@ -837,7 +851,7 @@ mod tests {
     /// something had started.
     #[test]
     fn it_leaves_with_what_it_showed() {
-        let mut toolbar = Toolbar::new();
+        let mut toolbar = Toolbar::new(1);
         run(&mut toolbar, &Face::Recording, &reading(), 0.0, 1.0);
         toolbar.leave();
         toolbar.step(Face::Processing, &reading(), 1.0);
