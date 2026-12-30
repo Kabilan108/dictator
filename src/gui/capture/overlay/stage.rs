@@ -41,6 +41,17 @@ const NS: f64 = 1e9;
 /// hands it out in the frame after an update, between that frame's polls.
 const SETTLE_POLLS: u8 = 3;
 
+/// The last time the pointer went down on one of the toolbar's buttons.
+struct Down {
+    name: Rc<str>,
+    /// In seconds of `CLOCK_MONOTONIC`.
+    at: f64,
+    /// The time before was a moment ago.
+    double: bool,
+    /// What the button showed, until it was done.
+    press: Option<Press>,
+}
+
 /// Who waits for the strokes of a finished recording.
 pub(super) type Reply = std::sync::mpsc::Sender<Vec<Stroke>>;
 
@@ -157,9 +168,12 @@ pub struct Stage {
     pub(super) shown_on: String,
     /// This recording's card is closed, so later news does not bring it back.
     closed: bool,
+    /// Polls since the card's time was up.
+    overdue: u8,
     /// The news as of which the card's time was up. The service knows if there
     /// is newer, and only its answer takes the card away.
     expired: Option<u64>,
+    down: Option<Down>,
     toolbar_drew: Told,
     toolbar_moved: bool,
     toolbar_due: Option<f64>,
@@ -196,18 +210,43 @@ impl Shared {
         f(&mut self.0.borrow_mut(), monotonic_ns())
     }
 
-    pub(super) fn press(&self, press: Press, tx: &Tx) {
+    /// The pointer went down on the button called `name`, which does `press`.
+    /// Whether that is the rest of a double click is told by when it went down
+    /// both times: Rune's own count starts again when the pointer slips.
+    pub(super) fn press_down(&self, name: &Rc<str>, press: Press, tx: &Tx) {
         self.act(|stage, now_ns| {
-            let mine = |toolbar: &Toolbar| toolbar.run() == press.run && !toolbar.leaving();
-            if !stage.toolbar.as_ref().is_some_and(mine) {
+            let waited = tx.input_time().map_or(0.0, |at| at.elapsed().as_secs_f64());
+            let at = seconds(now_ns) - waited;
+            let again =
+                |last: &Down| last.name == *name && at <= last.at + tx.double_click_interval();
+            stage.down = Some(Down {
+                name: Rc::clone(name),
+                at,
+                double: stage.down.as_ref().is_some_and(again),
+                press: Some(press),
+            });
+        });
+        if press.at_once {
+            self.press_up();
+        }
+    }
+
+    /// The press does what the button showed when the pointer went down, once,
+    /// or nothing.
+    pub(super) fn press_up(&self) {
+        self.act(|stage, now_ns| {
+            let Some(down) = &mut stage.down else {
                 return;
-            }
-            let click = Click {
-                now_ns,
-                count: tx.press_clicks(),
-                double: tx.double_click_interval(),
             };
-            (press.act)(stage, click);
+            let double = down.double;
+            let mine = |press: &Press| {
+                let toolbar = stage.toolbar.as_ref();
+                toolbar.is_some_and(|toolbar| toolbar.run() == press.run && !toolbar.leaving())
+            };
+            let Some(press) = down.press.take().filter(mine) else {
+                return;
+            };
+            (press.act)(stage, Click { now_ns, double });
             stage.sync(now_ns);
             stage.stir_ink = true;
         });
@@ -771,7 +810,7 @@ impl Stage {
         self.sync(now_ns);
     }
 
-    /// It moved or went down there.
+    /// It moved, went down or came up there.
     pub(super) fn pointer_on_toolbar(&mut self, now_ns: u64) {
         if let Some(toolbar) = &mut self.toolbar {
             toolbar.stir(seconds(now_ns));
@@ -779,10 +818,17 @@ impl Stage {
         self.sync(now_ns);
     }
 
-    /// Discards the recording, or later gives up on its annotation.
+    /// Asks whether to discard the recording, or later to give up on its
+    /// annotation.
     pub(super) fn bin_pressed(&mut self, click: Click) {
-        let toolbar = self.toolbar.as_mut();
-        if toolbar.is_some_and(|toolbar| toolbar.press_bin(click)) {
+        if let Some(toolbar) = &mut self.toolbar {
+            toolbar.ask(seconds(click.now_ns));
+        }
+    }
+
+    pub(super) fn bin_confirmed(&mut self, click: Click) {
+        let answers = |toolbar: &mut Toolbar| toolbar.answer(seconds(click.now_ns));
+        if !click.double && self.toolbar.as_mut().is_some_and(answers) {
             self.command(Command::Cancel);
         }
     }
@@ -791,30 +837,38 @@ impl Stage {
         self.close();
     }
 
-    pub(super) fn pen_pressed(&mut self, click: Click) {
-        if self.drawing.active(click.now_ns) {
-            self.stop_drawing(click.now_ns);
-        } else if self.armed() {
+    pub(super) fn draw_pressed(&mut self, _: Click) {
+        if self.armed() {
             self.drawing.set_pen(true);
         }
     }
 
-    pub(super) fn pause_pressed(&mut self, _: Click) {
-        let paused = self.session.as_ref().is_some_and(Session::paused);
-        self.command(if paused {
-            Command::Resume
-        } else {
-            Command::Pause
-        });
+    pub(super) fn stop_drawing_pressed(&mut self, click: Click) {
+        self.stop_drawing(click.now_ns);
     }
 
-    /// Typed text is only ever chosen at the start, so this never turns it on.
-    pub(super) fn shown_keys_pressed(&mut self, _: Click) {
-        let keys = match self.shows() {
-            KeyDisplay::Off => KeyDisplay::Shortcuts,
-            KeyDisplay::Shortcuts | KeyDisplay::All => KeyDisplay::Off,
-        };
-        self.command(Command::ShowKeys { keys });
+    pub(super) fn pause_pressed(&mut self, _: Click) {
+        self.command(Command::Pause);
+    }
+
+    pub(super) fn resume_pressed(&mut self, _: Click) {
+        self.command(Command::Resume);
+    }
+
+    /// Typed text is only ever chosen at the start, so nothing here shows it.
+    /// A double click that hides keys does not bring them back.
+    pub(super) fn show_shortcuts_pressed(&mut self, click: Click) {
+        if !click.double {
+            self.command(Command::ShowKeys {
+                keys: KeyDisplay::Shortcuts,
+            });
+        }
+    }
+
+    pub(super) fn hide_keys_pressed(&mut self, _: Click) {
+        self.command(Command::ShowKeys {
+            keys: KeyDisplay::Off,
+        });
     }
 
     /// Which keys are shown now. Until the service has said, those the
@@ -1011,12 +1065,15 @@ impl Stage {
         self.sync(now_ns);
         let reading = self.reading(now_ns);
         let leaves_at = |toolbar: &Toolbar| toolbar.leaves_at(&reading);
-        if self
-            .toolbar
-            .as_ref()
-            .and_then(leaves_at)
-            .is_some_and(|at| now >= at)
-        {
+        let leaves_at = self.toolbar.as_ref().and_then(leaves_at);
+        // A press that already arrived goes first: once the service lets go of
+        // the recording there is nothing left to press for.
+        self.overdue = if leaves_at.is_some_and(|at| now >= at) {
+            self.overdue + 1
+        } else {
+            0
+        };
+        if self.overdue >= SETTLE_POLLS {
             self.expired = Some(self.news);
             self.command(Command::Expire);
         }
@@ -1818,47 +1875,219 @@ mod tests {
     }
 
     #[test]
-    fn discarding_takes_two_presses_that_are_not_a_double_click() {
+    fn an_answer_that_comes_too_late_discards_nothing() {
         let mut stage = recording(REGION);
-        let mut press = |ms: u64, count: u32| {
-            let single = Click::single(START + ms * MS);
-            stage.bin_pressed(Click { count, ..single });
-            commands(&mut stage)
-        };
-        assert!(press(1_000, 1).is_empty());
-        assert!(press(1_400, 2).is_empty(), "a double click");
-        assert!(press(1_850, 1).is_empty(), "one with a slip of the pointer");
-        assert!(press(2_360, 2).is_empty(), "one that was let go of late");
-        assert_eq!(press(2_900, 1), [Command::Cancel]);
-        // No step came between to say that the time is up.
-        assert!(press(4_000, 1).is_empty());
-        assert!(press(7_001, 1).is_empty(), "too late to be an answer");
-        assert_eq!(press(8_000, 1), [Command::Cancel]);
+        for (asked, answered, discards) in [(1_000, 3_900, true), (5_000, 8_001, false)] {
+            stage.bin_pressed(Click::single(START + asked * MS));
+            assert!(commands(&mut stage).is_empty());
+            // No step came between to say that the time is up.
+            stage.bin_confirmed(Click::single(START + answered * MS));
+            assert_eq!(commands(&mut stage) == [Command::Cancel], discards);
+        }
     }
 
-    /// Through Rune, which counts the presses. The interval is over by the
-    /// clock here, as when the second press is let go of late.
+    /// The pointer on one button of the toolbar's own surface.
+    struct Finger {
+        runtime: Runtime<Shared>,
+        at: [f32; 2],
+    }
+
+    impl Finger {
+        fn on(shared: &Shared, label: &str) -> Self {
+            let runtime = toolbar_surface(shared);
+            let button = runtime.find_by_role("button", label).unwrap();
+            let [x, y, width, height] = button.rect;
+            let at = [x + width / 2.0, y + height / 2.0];
+            Self { runtime, at }
+        }
+
+        fn slip(&mut self, by: f32) {
+            self.at[0] += by;
+        }
+
+        fn down(&mut self) {
+            self.runtime.pointer_move(self.at[0], self.at[1]);
+            self.runtime.pointer_down(self.at[0], self.at[1]);
+        }
+
+        fn up(&mut self) {
+            self.runtime.pointer_up(self.at[0], self.at[1]);
+            self.look_again();
+        }
+
+        /// What arrived is handed out, and the toolbar shows the news.
+        fn look_again(&mut self) {
+            self.runtime.update(|_, _| {});
+            self.runtime.frame(0.016);
+        }
+
+        fn commands(&self) -> Vec<Command> {
+            commands(&mut self.runtime.state.borrow_mut())
+        }
+    }
+
+    /// Rune counts the presses anew when the pointer slips, and the second one
+    /// can be let go of late.
     #[test]
     fn a_double_click_on_the_bin_never_discards() {
-        let shared = Shared::new(recording(REGION));
-        let mut runtime = toolbar_surface(&shared);
-        let bin = runtime.find_by_role("button", "Discard recording");
-        let [x, y, width, height] = bin.unwrap().rect;
-        let at = [x + width / 2.0, y + height / 2.0];
-        for wait in [0.0, 0.4] {
-            runtime.frame(wait);
-            runtime.pointer_move(at[0], at[1]);
-            runtime.pointer_down(at[0], at[1]);
-            std::thread::sleep(Duration::from_millis(if wait > 0.0 { 550 } else { 0 }));
-            runtime.pointer_up(at[0], at[1]);
-            runtime.frame(0.016);
+        for slip in [0.0, 5.0] {
+            let shared = Shared::new(recording(REGION));
+            let mut finger = Finger::on(&shared, "Discard recording");
+            finger.down();
+            finger.up();
+            std::thread::sleep(Duration::from_millis(160));
+            finger.slip(slip);
+            finger.down();
+            finger.look_again();
+            std::thread::sleep(Duration::from_millis(370));
+            finger.up();
+            assert!(finger.commands().is_empty(), "{slip}");
+            std::thread::sleep(Duration::from_millis(150));
+            finger.down();
+            finger.up();
+            assert_eq!(finger.commands(), [Command::Cancel], "{slip}");
         }
-        let mut stage = shared.borrow_mut();
-        assert!(commands(&mut stage).is_empty());
-        // Both presses arrived: another one is an answer.
-        let single = Click::single(monotonic_ns() + 600 * MS);
-        stage.bin_pressed(single);
-        assert_eq!(commands(&mut stage), [Command::Cancel]);
+    }
+
+    /// What the button shows can change while the pointer is down, or after it
+    /// went down and before anyone was told.
+    #[test]
+    fn a_press_does_what_its_button_showed_when_the_pointer_went_down() {
+        type Meanwhile = fn(&mut Stage, u64);
+        let hold: Meanwhile = |stage, now| {
+            let at_ns = now - 400 * MS;
+            stage.input(
+                Input::DrawKey {
+                    pressed: true,
+                    at_ns,
+                },
+                at_ns,
+            );
+        };
+        let let_go: Meanwhile = |stage, at_ns| {
+            stage.input(
+                Input::DrawKey {
+                    pressed: false,
+                    at_ns,
+                },
+                at_ns,
+            );
+        };
+        let pause: Meanwhile = |stage, at_ns| {
+            stage.input(Input::Pause { at_ns }, at_ns);
+            stage.input(Input::State(Box::new(in_phase(Phase::Paused))), at_ns);
+        };
+        let nothing: Meanwhile = |_, _| {};
+        let cases: [(&str, Meanwhile, Meanwhile, &[Command]); 2] = [
+            ("Stop drawing (Esc)", hold, let_go, &[]),
+            ("Pause", nothing, pause, &[Command::Pause]),
+        ];
+        for (label, before, meanwhile, asked) in cases {
+            for told in [true, false] {
+                let shared = Shared::new(recording(REGION));
+                shared.act(before);
+                shared.act(Stage::step_toolbar);
+                let mut finger = Finger::on(&shared, label);
+                finger.down();
+                if told {
+                    finger.look_again();
+                }
+                shared.act(meanwhile);
+                finger.look_again();
+                finger.up();
+                assert_eq!(finger.commands(), asked, "{label}, {told}");
+                let stage = shared.borrow_mut();
+                assert!(!stage.drawing.active(monotonic_ns()), "{label}, {told}");
+            }
+        }
+    }
+
+    /// Keys typed before the pointer is up again would still be in the movie.
+    #[test]
+    fn hiding_keys_does_not_wait_for_the_release() {
+        let off = [Command::ShowKeys {
+            keys: KeyDisplay::Off,
+        }];
+        let shown = |keys| State {
+            keys,
+            actions: vec![Action::ShowKeys],
+            ..in_phase(Phase::Recording)
+        };
+        let shortcuts = (KeyDisplay::Shortcuts, "Hide shortcuts");
+        for (keys, label) in [shortcuts, (KeyDisplay::All, "Stop showing typing")] {
+            for outside in [false, true] {
+                let mut stage = recording(REGION);
+                say(&mut stage, shown(keys), 1_000);
+                let shared = Shared::new(stage);
+                let mut finger = Finger::on(&shared, label);
+                finger.down();
+                finger.look_again();
+                assert_eq!(finger.commands(), off, "{label}");
+                if outside {
+                    finger.slip(-300.0);
+                }
+                finger.up();
+                assert!(finger.commands().is_empty(), "{label}, {outside}");
+                if outside {
+                    continue;
+                }
+                // The second press of a double click, before and after the
+                // service said that the keys are hidden.
+                finger.down();
+                finger.up();
+                assert_eq!(finger.commands(), off, "{label}");
+                say(&mut shared.borrow_mut(), shown(KeyDisplay::Off), 1_100);
+                finger.look_again();
+                finger.down();
+                finger.up();
+                assert!(finger.commands().is_empty(), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn showing_shortcuts_waits_for_the_release() {
+        let mut stage = recording(REGION);
+        let hidden = State {
+            keys: KeyDisplay::Off,
+            actions: vec![Action::ShowKeys],
+            ..in_phase(Phase::Recording)
+        };
+        say(&mut stage, hidden, 1_000);
+        let shared = Shared::new(stage);
+        let mut finger = Finger::on(&shared, "Show shortcuts");
+        finger.down();
+        finger.look_again();
+        assert!(finger.commands().is_empty());
+        finger.up();
+        let keys = KeyDisplay::Shortcuts;
+        assert_eq!(finger.commands(), [Command::ShowKeys { keys }]);
+    }
+
+    /// The timer runs before the frame hands out the click.
+    #[test]
+    fn a_click_that_came_in_time_goes_before_the_end_of_the_cards_time() {
+        let mut stage = recording(REGION);
+        let shown = monotonic_ns() - 9_900 * MS;
+        stage.finish(shown);
+        let done = State {
+            result: Some(CaptureResult::default()),
+            actions: vec![Action::Publish, Action::Dismiss],
+            ..in_phase(Phase::Done)
+        };
+        stage.input(Input::State(Box::new(done)), shown);
+        stage.step_toolbar(shown);
+        stage.toolbar_seen(stage.raised.asks(), shown);
+        let shared = Shared::new(stage);
+        let mut finger = Finger::on(&shared, "Share link");
+        finger.runtime.poll = Some(|shared, _, _| shared.act(Stage::step_toolbar).changed);
+        finger.down();
+        std::thread::sleep(Duration::from_millis(150));
+        finger.up();
+        for _ in 0..5 {
+            finger.look_again();
+        }
+        assert_eq!(finger.commands(), [Command::Publish]);
     }
 
     /// The press arrives when the next recording runs, and the picture under
@@ -2164,7 +2393,9 @@ mod tests {
             stage.step_toolbar(START + ms * MS);
         }
         assert!(commands(&mut stage).is_empty());
-        stage.step_toolbar(START + 40_100 * MS);
+        for ms in 40_100..40_110 {
+            stage.step_toolbar(START + ms * MS);
+        }
         assert_eq!(commands(&mut stage), [Command::Expire]);
     }
 
@@ -2323,7 +2554,7 @@ mod tests {
             if held {
                 key(&mut stage, true, 1_000);
             } else {
-                stage.pen_pressed(Click::single(START + 1_000 * MS));
+                stage.draw_pressed(Click::single(START + 1_000 * MS));
             }
             rest(&mut stage, 1_000, 1_256);
             assert!(matches!(&stage.out[..], [first] if on(first)), "{held}");
@@ -2888,7 +3119,7 @@ mod tests {
         stage.input(Input::Draw(Some(true)), START + 2_000 * MS);
         assert!(!stage.drawing.active(START + 2_000 * MS));
         assert!(!button(&mut stage, true, (3000.0, 400.0), 2_000));
-        stage.pause_pressed(Click::single(START + 2_000 * MS));
+        stage.resume_pressed(Click::single(START + 2_000 * MS));
         assert_eq!(commands(&mut stage), [Command::Resume]);
 
         let at_ns = START + 3_000 * MS;

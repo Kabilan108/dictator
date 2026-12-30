@@ -174,7 +174,7 @@ impl Card {
         compact: bool,
         live: Option<u64>,
     ) -> Content {
-        let act = |act: Act| live.map(|run| Press { run, act });
+        let act = |act: Act| live.map(|run| Press::new(run, act));
         if self.failed {
             return self.failure(p, act(Stage::close_pressed));
         }
@@ -220,7 +220,7 @@ impl Card {
         let button = |strip: Strip, offer: Offer, look: Look, room: &[&str], act: Act| {
             let press = live
                 .filter(|_| offer == Offer::Now)
-                .map(|run| Press { run, act });
+                .map(|run| Press::new(run, act));
             let (width, button) = label_button(p, look, room, compact, press);
             match offer {
                 Offer::Never => strip,
@@ -313,7 +313,7 @@ impl Card {
                 .role("button")
                 .label("Try again")
                 .child(text("Try again").font(style).color(p.strong()).max_lines(1));
-            pressable(button, again)
+            pressable(button, "meeting", again)
         });
         let line = row()
             .key("line")

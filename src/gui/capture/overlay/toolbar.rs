@@ -16,14 +16,13 @@ use crate::capture::protocol::KeyDisplay;
 
 use super::super::super::controls::Paint;
 use super::super::super::icons::{PAUSE, PLAY, TRASH};
-use super::board::seconds;
 use super::card::{CHECK_DRAWN, Card};
 use super::marks::ink_color;
 use super::spring::{MAX_STEP, OPACITY, Track};
 use super::stage::{Shared, Stage};
 use super::strip::{
-    ARROW, Act, BUTTON, BUTTON_GAP, CHECK, Click, GAP, GLYPH, KEYBOARD, KEYBOARD_OFF, Look, NUMBER,
-    PAD, PAD_END, PEN, Press, RECTANGLE, SKIP, STOP, Strip, UNAVAILABLE, clock, icon_button,
+    ARROW, Act, BUTTON, BUTTON_GAP, CHECK, GAP, GLYPH, KEYBOARD, KEYBOARD_OFF, Look, NUMBER, PAD,
+    PAD_END, PEN, Press, RECTANGLE, SKIP, STOP, Strip, UNAVAILABLE, clock, icon_button,
     label_style, pressable, ring, widest,
 };
 
@@ -190,8 +189,6 @@ pub(super) struct Toolbar {
     now: Option<f64>,
     /// When "Discard?" or "Skip?" was asked, while it is.
     asked: Option<f64>,
-    /// When that button was last pressed.
-    binned: f64,
     /// The recording's bar is this wide. Its progress is no narrower, so the
     /// first button stays where it was.
     bar: f32,
@@ -215,7 +212,6 @@ impl Toolbar {
             show,
             now: None,
             asked: None,
-            binned: f64::NEG_INFINITY,
             bar: 0.0,
             skips: false,
             over: false,
@@ -268,22 +264,13 @@ impl Toolbar {
         self.over && now < self.stirred + PARKED
     }
 
-    /// A press on the bin, or on what gives up the annotation in its place. The
-    /// second one is an answer if it comes in time and is not the rest of a
-    /// double click. Rune does not count one as such when the pointer slipped in
-    /// between, so the time alone is enough as well.
-    pub(super) fn press_bin(&mut self, click: Click) -> bool {
-        let now = seconds(click.now_ns);
-        let repeats = click.count > 1 || now <= self.binned + click.double;
-        self.binned = now;
-        if self.asked.is_none_or(|at| now >= at + ASKS) {
-            self.asked = Some(now);
-            return false;
-        }
-        if !repeats {
-            self.asked = None;
-        }
-        !repeats
+    pub(super) fn ask(&mut self, now: f64) {
+        self.asked = Some(now);
+    }
+
+    /// Whether the question was still there to be answered.
+    pub(super) fn answer(&mut self, now: f64) -> bool {
+        self.asked.take().is_some_and(|at| now < at + ASKS)
     }
 
     fn asks(&self) -> bool {
@@ -569,13 +556,10 @@ impl Toolbar {
                 ink: p.muted(),
                 fill: None,
             };
-            let act = live.filter(|_| reading.can_give_up).map(|run| Press {
-                run,
-                act: Stage::bin_pressed,
-            });
+            let live = live.filter(|_| reading.can_give_up);
             Strip::default()
                 .gap(PAD_END)
-                .part(asking(p, look, self.asks(), "Press again to skip", act))
+                .part(asking(p, look, self.asks(), "Press again to skip", live))
                 .gap(GAP)
         } else {
             Strip::default().gap(PAD)
@@ -667,9 +651,10 @@ fn readable(p: Paint, color: InkColor) -> Color {
 
 /// A button that asks before it does something for good: the first press turns
 /// it into a red check in the same place.
-fn asking(p: Paint, look: Look, asks: bool, again: &str, press: Option<Press>) -> (f32, El) {
+fn asking(p: Paint, look: Look, asks: bool, again: &str, live: Option<u64>) -> (f32, El) {
+    let press = |act: Act| live.map(|run| Press::new(run, act));
     if !asks {
-        return icon_button(p, look, press);
+        return icon_button(p, look, press(Stage::bin_pressed));
     }
     let look = Look {
         glyph: &CHECK,
@@ -680,13 +665,12 @@ fn asking(p: Paint, look: Look, asks: bool, again: &str, press: Option<Press>) -
     };
     // The press that asked would hide the label for as long as the pointer
     // stays, which is when it is needed.
-    let open = press.is_some();
-    let (width, button) = icon_button(p, look, press);
-    (width, button.help_open(open))
+    let (width, button) = icon_button(p, look, press(Stage::bin_confirmed));
+    (width, button.help_open(live.is_some()))
 }
 
 fn recording(p: Paint, reading: &Reading, asks: bool, live: Option<u64>) -> Strip {
-    let act = |act: Act| live.map(|run| Press { run, act });
+    let act = |act: Act| live.map(|run| Press::new(run, act));
     let plain = |key, glyph, label| Look {
         key,
         glyph,
@@ -698,10 +682,10 @@ fn recording(p: Paint, reading: &Reading, asks: bool, live: Option<u64>) -> Stri
         ink: p.muted(),
         ..plain("bin", &TRASH, "Discard recording")
     };
-    let pause = if reading.paused {
-        plain("pause", &PLAY, "Resume")
+    let (pause, turn): (_, Act) = if reading.paused {
+        (plain("pause", &PLAY, "Resume"), Stage::resume_pressed)
     } else {
-        plain("pause", &PAUSE, "Pause")
+        (plain("pause", &PAUSE, "Pause"), Stage::pause_pressed)
     };
     let stop = Look {
         ink: p.danger(),
@@ -734,13 +718,7 @@ fn recording(p: Paint, reading: &Reading, asks: bool, live: Option<u64>) -> Stri
     };
     Strip::default()
         .gap(PAD_END)
-        .part(asking(
-            p,
-            bin,
-            asks,
-            "Press again to discard",
-            act(Stage::bin_pressed),
-        ))
+        .part(asking(p, bin, asks, "Press again to discard", live))
         .gap(GAP)
         .add(time_w, time.key("time"))
         .gap(GAP)
@@ -749,12 +727,12 @@ fn recording(p: Paint, reading: &Reading, asks: bool, live: Option<u64>) -> Stri
                 return strip;
             }
             strip
-                .part(pen(p, reading, act(Stage::pen_pressed)))
+                .part(pen(p, reading, live))
                 .gap(BUTTON_GAP)
-                .part(shown_keys(p, reading, act(Stage::shown_keys_pressed)))
+                .part(shown_keys(p, reading, live))
                 .gap(BUTTON_GAP)
         })
-        .part(icon_button(p, pause, act(Stage::pause_pressed)))
+        .part(icon_button(p, pause, act(turn)))
         .gap(BUTTON_GAP)
         .part(icon_button(p, stop, act(Stage::stop_pressed)))
         .gap(PAD_END)
@@ -762,12 +740,12 @@ fn recording(p: Paint, reading: &Reading, asks: bool, live: Option<u64>) -> Stri
 
 /// Lit in the ink's colour while drawing, which the tools beside the bar then
 /// belong to.
-fn pen(p: Paint, reading: &Reading, press: Option<Press>) -> (f32, El) {
+fn pen(p: Paint, reading: &Reading, live: Option<u64>) -> (f32, El) {
     let ink = readable(p, reading.color);
-    let label = if reading.drawing {
-        "Stop drawing (Esc)".to_owned()
+    let (label, act): (_, Act) = if reading.drawing {
+        ("Stop drawing (Esc)".to_owned(), Stage::stop_drawing_pressed)
     } else {
-        format!("Draw ({})", reading.draw_key)
+        (format!("Draw ({})", reading.draw_key), Stage::draw_pressed)
     };
     let look = Look {
         key: "pen",
@@ -776,7 +754,8 @@ fn pen(p: Paint, reading: &Reading, press: Option<Press>) -> (f32, El) {
         ink: if reading.drawing { ink } else { p.text() },
         fill: reading.drawing.then(|| ink.alpha(0.2)),
     };
-    let (width, button) = icon_button(p, look, press.filter(|_| !reading.paused));
+    let live = live.filter(|_| !reading.paused);
+    let (width, button) = icon_button(p, look, live.map(|run| Press::new(run, act)));
     let there = if reading.paused { UNAVAILABLE } else { 1.0 };
     (width, button.opacity(there))
 }
@@ -784,7 +763,7 @@ fn pen(p: Paint, reading: &Reading, press: Option<Press>) -> (f32, El) {
 /// Turns shown shortcuts on and off. Typed text can be a password, so while
 /// that is shown the button has the warning's colour. It keeps its place while
 /// the keyboard cannot be read.
-fn shown_keys(p: Paint, reading: &Reading, press: Option<Press>) -> (f32, El) {
+fn shown_keys(p: Paint, reading: &Reading, live: Option<u64>) -> (f32, El) {
     let typing = reading.shows == KeyDisplay::All;
     let (glyph, label, ink, fill): (&'static Icon, _, _, _) = match reading.shows {
         _ if !reading.can_change_shows && !typing => {
@@ -806,7 +785,16 @@ fn shown_keys(p: Paint, reading: &Reading, press: Option<Press>) -> (f32, El) {
         ink,
         fill,
     };
-    let (width, button) = icon_button(p, look, press.filter(|_| reading.can_change_shows));
+    let press = |run: u64| match reading.shows {
+        KeyDisplay::Off => Press::new(run, Stage::show_shortcuts_pressed),
+        // Whoever types on meanwhile wants none of it in the movie.
+        KeyDisplay::Shortcuts | KeyDisplay::All => Press {
+            at_once: true,
+            ..Press::new(run, Stage::hide_keys_pressed)
+        },
+    };
+    let live = live.filter(|_| reading.can_change_shows);
+    let (width, button) = icon_button(p, look, live.map(press));
     let there = if reading.can_change_shows || typing {
         1.0
     } else {
@@ -828,7 +816,7 @@ fn tools_width(colors: bool) -> f32 {
 /// The tools and, where there is room, the colours.
 fn tools(p: Paint, reading: &Reading, colors: bool, live: Option<u64>) -> Strip {
     let ink = readable(p, reading.color);
-    let press = |act: Act| live.map(|run| Press { run, act });
+    let press = |act: Act| live.map(|run| Press::new(run, act));
     let named = |label: &str, action: DrawingAction| {
         format!(
             "{label} ({})",
@@ -903,7 +891,7 @@ fn swatch(p: Paint, color: InkColor, label: &str, on: bool, press: Option<Press>
         .help(label.to_owned())
         .help_above()
         .child(mark);
-    pressable(swatch, press)
+    pressable(swatch, label, press)
 }
 
 #[cfg(test)]

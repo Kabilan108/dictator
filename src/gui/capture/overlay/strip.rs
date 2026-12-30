@@ -1,6 +1,8 @@
 //! What the toolbar and its card are put together from: a row that knows how
 //! wide it is, buttons and icons.
 
+use std::rc::Rc;
+
 use rune::{Color, El, Icon, Shape, TextStyle, Tx, canvas, el, icon, row, text};
 
 use super::super::super::controls::Paint;
@@ -29,6 +31,18 @@ pub(super) type Act = fn(&mut Stage, Click);
 pub(super) struct Press {
     pub(super) run: u64,
     pub(super) act: Act,
+    /// It cannot wait for the pointer to come up.
+    pub(super) at_once: bool,
+}
+
+impl Press {
+    pub(super) fn new(run: u64, act: Act) -> Self {
+        Self {
+            run,
+            act,
+            at_once: false,
+        }
+    }
 }
 
 /// One press of a button.
@@ -36,10 +50,8 @@ pub(super) struct Press {
 pub(super) struct Click {
     /// Of `CLOCK_MONOTONIC`.
     pub(super) now_ns: u64,
-    /// 2 for the second press of a double click.
-    pub(super) count: u32,
-    /// How far apart the presses of a double click may be, in seconds.
-    pub(super) double: f64,
+    /// The second press of a double click.
+    pub(super) double: bool,
 }
 
 impl Click {
@@ -47,8 +59,7 @@ impl Click {
     pub(super) fn single(now_ns: u64) -> Self {
         Self {
             now_ns,
-            count: 1,
-            double: 0.5,
+            double: false,
         }
     }
 }
@@ -196,19 +207,29 @@ pub(super) struct Look<'a> {
     pub(super) fill: Option<Color>,
 }
 
-/// Lets a press through to the stage.
-pub(super) fn pressable(button: El, press: Option<Press>) -> El {
+/// Lets a press through to the stage. What the button does can be another thing
+/// by the time the pointer is up, so its release says only that it is.
+pub(super) fn pressable(button: El, name: &str, press: Option<Press>) -> El {
     let Some(press) = press else {
         return button;
     };
+    let name: Rc<str> = name.into();
+    let again = Rc::clone(&name);
     button
         .cursor(rune::Cursor::Pointer)
-        .on_pressing_change(|shared: &mut Shared, _, tx: &mut Tx| {
+        .on_pressing_change(move |shared: &mut Shared, down, tx: &mut Tx| {
+            if down {
+                shared.press_down(&name, press, tx);
+            }
             shared.act(Stage::pointer_on_toolbar);
             tx.instant();
         })
         .on_press(move |shared: &mut Shared, tx: &mut Tx| {
-            shared.press(press, tx);
+            let without_a_pointer = tx.press_clicks() == 0;
+            if without_a_pointer {
+                shared.press_down(&again, press, tx);
+            }
+            shared.press_up();
             tx.instant();
         })
 }
@@ -230,7 +251,7 @@ fn button(p: Paint, look: Look, width: f32, press: Option<Press>) -> El {
             .hover_fill(on(p.k.c.hover, 0.12))
             .press_fill(on(p.k.c.pressed, 0.2));
     }
-    pressable(button, press)
+    pressable(button, look.key, press)
 }
 
 /// A round button with only its icon. What it does is said over it.
