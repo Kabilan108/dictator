@@ -195,6 +195,11 @@ fn following_ends_with_the_service() {
 fn a_status_reads_as_a_short_summary() {
     let mut state = State::default();
     assert_eq!(describe(&state), "idle\n");
+    state.last = Some(CaptureResult {
+        recording: "/rec/demo.mp4".into(),
+        ..CaptureResult::default()
+    });
+    assert_eq!(describe(&state), "idle\n  last recording: /rec/demo.mp4\n");
     state = State {
         phase: Phase::Done,
         title: "demo".into(),

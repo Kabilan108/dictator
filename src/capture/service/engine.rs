@@ -386,7 +386,7 @@ impl Engine {
         }
         match self.machine.phase() {
             Phase::Recording | Phase::Paused => self.checkpoint(),
-            Phase::Done => self.machine.check_movie(|path| path.is_file()),
+            Phase::Done | Phase::Idle => self.machine.check_movie(|path| path.is_file()),
             _ => {}
         }
     }

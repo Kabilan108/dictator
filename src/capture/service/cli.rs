@@ -326,7 +326,14 @@ fn describe(state: &State) -> String {
     let phase = match state.phase {
         Phase::Idle => {
             let notice = state.error.as_ref();
-            return notice.map_or("idle\n".into(), |notice| format!("idle  {notice}\n"));
+            let last = state.last.as_ref();
+            return format!(
+                "idle{}\n{}",
+                notice.map_or(String::new(), |notice| format!("  {notice}")),
+                last.map_or(String::new(), |last| {
+                    format!("  last recording: {}\n", last.recording.display())
+                })
+            );
         }
         Phase::Selecting => "choosing what to record",
         Phase::Recording => "recording",

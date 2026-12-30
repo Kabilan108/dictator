@@ -104,7 +104,9 @@ the recording.
 
 After `dismiss`, `idle` carries `last`: the finished recording's `result`, until
 the next recording ends or the service does. `copy`, `open` and `open_folder`
-still work on it and are listed in `actions`.
+still work on it and are listed in `actions`. Starting puts a finished recording
+aside as `dismiss` does, and one that is cancelled, fails or leaves nothing does
+not take its place.
 
 `idle` carries `error` as well when the last recording left nothing because it
 was paused from beginning to end. That is an ending, not a failure; the next

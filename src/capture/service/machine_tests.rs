@@ -122,6 +122,12 @@ fn failed() -> Machine {
     machine
 }
 
+fn dismissed(preset: Preset) -> Machine {
+    let mut machine = done(preset);
+    machine.command(Command::Dismiss, at(8000)).unwrap();
+    machine
+}
+
 fn publishing() -> Machine {
     let mut machine = done(Preset::Record);
     machine.command(Command::Publish, at(9000)).unwrap();
@@ -165,6 +171,12 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
         machine.set_locked(true, 4000 * MS);
         machine
     };
+    let mut dismissed_without_movie = dismissed(Preset::Record);
+    dismissed_without_movie.check_movie(|_| false);
+    let mut selecting_again = dismissed(Preset::Record);
+    selecting_again
+        .command(start(Preset::Record), at(9000))
+        .unwrap();
     let mut unpublishable = done(Preset::Record);
     unpublishable.configure(CaptureSettings::default());
     vec![
@@ -293,6 +305,24 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             without(&[Meeting]),
         ),
         ("failed", failed(), Phase::Error, vec![Start, Dismiss]),
+        (
+            "dismissed",
+            dismissed(Preset::Annotate),
+            Phase::Idle,
+            vec![Start, Copy, Open, OpenFolder],
+        ),
+        (
+            "dismissed, movie gone",
+            dismissed_without_movie,
+            Phase::Idle,
+            vec![Start],
+        ),
+        (
+            "selecting after a dismissal",
+            selecting_again,
+            Phase::Selecting,
+            vec![Cancel],
+        ),
         ("idle, locked", locked(machine()), Phase::Idle, vec![]),
         (
             "recording, locked",
@@ -403,6 +433,7 @@ fn no_order_of_events_makes_actions_lie() {
             assert_eq!(state.actions, machine.actions());
             assert_eq!(state.result.is_some(), state.phase == Phase::Done);
             assert_eq!(state.error.is_some(), state.phase == Phase::Error);
+            assert!(state.last.is_none() || state.phase == Phase::Idle);
             assert!(!machine.clock().is_some_and(CaptureClock::is_paused) || !state.drawing);
             assert_eq!(state.progress.is_some(), state.phase == Phase::Processing);
             assert!(!state.drawing || state.phase == Phase::Recording);
@@ -721,6 +752,81 @@ fn a_recovered_recording_shows_only_when_nothing_else_does() {
         [Effect::Job { kind: JobKind::Meeting, context, .. }] if context.title == "old"
     ));
     assert_eq!(busy.phase(), Phase::Recording);
+}
+
+#[test]
+fn the_last_recording_stays_at_hand_until_another_is_finished() {
+    let mut machine = done(Preset::Annotate);
+    machine.copied(Ok(()));
+    let result = machine.state(0).result;
+    machine.command(Command::Dismiss, at(8000)).unwrap();
+    let state = machine.state(0);
+    assert_eq!((state.result, &state.last), (None, &result));
+    assert_eq!((&*state.title, state.job), ("", None));
+
+    // One that was given up on leaves nothing to put in its place.
+    let run = |machine: &mut Machine| {
+        machine.command(start(Preset::Record), at(9000)).unwrap();
+        assert_eq!(machine.state(0).last, None);
+        let run = machine.run();
+        machine.picked(run, Ok(Some(target())));
+        machine.started(run, Ok(9100 * MS));
+        run
+    };
+    run(&mut machine);
+    machine.command(Command::Cancel, at(9500)).unwrap();
+    assert_eq!(machine.state(0).last, result);
+
+    let next = run(&mut machine);
+    machine.command(STOP, at(9500)).unwrap();
+    machine.stopped(next, movie());
+    machine.command(Command::Dismiss, at(9600)).unwrap();
+    let last = machine.state(0).last.unwrap();
+    assert_eq!((last.bundle, last.copied), (None, false));
+
+    // Starting puts a recording out of sight as a dismissal does.
+    let mut machine = done(Preset::Record);
+    let result = machine.state(0).result;
+    machine.command(start(Preset::Record), at(9000)).unwrap();
+    machine.command(Command::Cancel, at(9001)).unwrap();
+    assert_eq!(machine.state(0).last, result);
+}
+
+#[test]
+fn copying_and_opening_the_last_recording_say_what_became_of_it() {
+    let mut machine = dismissed(Preset::Annotate);
+    let effects = machine.command(Command::Copy, at(9000)).unwrap();
+    assert!(matches!(
+        &effects[..],
+        [Effect::Copy {
+            what: Copied::Bundle(_),
+            current: true
+        }]
+    ));
+    machine.copied(Err("no display".into()));
+    let last = machine.state(0).last.unwrap();
+    assert!(!last.copied && last.warning.unwrap().contains("no display"));
+    machine.copied(Ok(()));
+    let last = machine.state(0).last.unwrap();
+    assert_eq!((last.copied, last.warning), (true, None));
+
+    // Its hand-off was still under way, and moved the movie.
+    let mut machine = stopping(Preset::Meeting);
+    machine.stopped(1, movie());
+    machine.command(Command::Dismiss, at(8000)).unwrap();
+    let moved = JobOutput {
+        recording: Some("/inbox/demo.mp4".into()),
+        ..JobOutput::default()
+    };
+    machine.job_finished(1, Ok(moved), true);
+    assert_eq!(
+        machine.command(Command::Open, at(9000)).unwrap(),
+        [Effect::Open("/inbox/demo.mp4".into())]
+    );
+    assert_eq!(
+        machine.command(Command::OpenFolder, at(9000)).unwrap(),
+        [Effect::Open("/inbox".into())]
+    );
 }
 
 #[test]

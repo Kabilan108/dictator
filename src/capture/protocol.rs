@@ -218,6 +218,9 @@ pub struct State {
     pub progress: Option<Progress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<CaptureResult>,
+    /// While idle, the recording that was finished last and then dismissed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<CaptureResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<Job>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
