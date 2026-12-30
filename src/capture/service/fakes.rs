@@ -10,9 +10,9 @@ use tokio_util::sync::CancellationToken;
 use super::ServiceHandle;
 use super::ports::*;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
-use crate::capture::input::{Cutoff, LiveFeed};
+use crate::capture::input::{Cutoff, LiveFeed, Readable};
 use crate::capture::model::{Event, Rect, Session, Stroke, StrokePoint, Target, TargetMode};
-use crate::capture::protocol::{Phase, Progress, State};
+use crate::capture::protocol::{KeyDisplay, Phase, Progress, State};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Act {
@@ -68,6 +68,7 @@ pub struct Script {
     pub cutoff: Cutoff,
     pub input: Act,
     pub input_warnings: Vec<String>,
+    pub readable: Readable,
     pub pipeline: Act,
     /// Whether an earlier process had published the bundle.
     pub bundle_finished: bool,
@@ -427,6 +428,14 @@ impl Collecting for Fakes {
 
     fn set_drawing(&self, on: bool) {
         self.call(format!("input drawing {on}"));
+    }
+
+    fn show_keys(&self, keys: KeyDisplay) {
+        self.call(format!("input shows {keys:?}"));
+    }
+
+    fn readable(&self) -> Readable {
+        self.script().readable.clone()
     }
 
     fn so_far(&self, _clock: &CaptureClock) -> Collected {

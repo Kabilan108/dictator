@@ -145,7 +145,8 @@ The app's Settings change the draw key and each of these but Escape. So do
 Clicks always show. `--keys` decides about the keyboard: `off`, `shortcuts`
 (such as Ctrl+C, and named keys such as Escape), or `all`, which also shows what
 you type, **passwords included**. In `shortcuts`, anything that might be ordinary
-typing is left out, so a very quick shortcut can be missing. Locking the screen
+typing is left out, so a very quick shortcut can be missing. `dictator-capture
+show-keys` turns shortcuts off and on during a recording. Locking the screen
 pauses the recording.
 
 ### For agents

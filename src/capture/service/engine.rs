@@ -29,7 +29,7 @@ use super::ports::{
 };
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::config::{Sources, Stamp};
-use crate::capture::input::LiveFeed;
+use crate::capture::input::{LiveFeed, Readable};
 use crate::capture::model::{Event, Session, Stroke};
 use crate::capture::protocol::{CaptureResult, Command, JobKind, Phase, Preset, Progress, State};
 
@@ -136,6 +136,7 @@ pub(super) enum Msg {
 pub(super) struct Listening {
     warnings: Vec<String>,
     feed: LiveFeed,
+    readable: Readable,
     /// Whether there is a collector.
     listens: bool,
 }
@@ -197,6 +198,7 @@ struct Active {
     /// The overlay is up, and every lock before that was heard of.
     settled: bool,
     listens: bool,
+    readable: Readable,
     /// Fires when the recording is over, for an overlay still opening.
     over: CancellationToken,
     strokes: Vec<Stroke>,
@@ -335,6 +337,7 @@ impl Engine {
 
     /// Sends the state when something changed or another second went by.
     fn announce(&mut self) {
+        self.look_at_keys();
         let state = self.machine.state(monotonic_ns());
         if is_news(self.last.as_ref(), &state) {
             (self.publish)(&state);
@@ -353,6 +356,12 @@ impl Engine {
                 });
             }
         }
+    }
+
+    fn look_at_keys(&mut self) {
+        let active = self.active.as_ref();
+        let readable = active.is_some_and(|active| active.readable.get());
+        self.machine.set_keys_readable(readable);
     }
 
     fn on_the_screen(&self, what: &'static str, task: impl FnOnce(&mut Scene) + Send + 'static) {
@@ -455,6 +464,7 @@ impl Engine {
                     let loaded = self.sources.load();
                     self.machine.configure(loaded.settings);
                 }
+                self.look_at_keys();
                 let asks_for_copy = command == Command::Copy;
                 let now = Now {
                     monotonic_ns: arrival.at_ns,
@@ -723,6 +733,19 @@ impl Engine {
                 }
                 self.if_presented("Changing the pen", move |scene| scene.overlay.draw(on));
             }
+            Effect::ShowKeys(keys) => {
+                self.input
+                    .ears
+                    .call("Changing the shown keys", self.limits.part, move |ears| {
+                        if let Some(collector) = ears.collector() {
+                            collector.show_keys(keys);
+                        }
+                    });
+                // Saved with the next checkpoint: it only says what was shown.
+                if let Some(entry) = &mut self.entry {
+                    entry.journal.spec.keys = keys;
+                }
+            }
             Effect::Finish {
                 after,
                 at_ns,
@@ -902,6 +925,7 @@ impl Engine {
                 pen: None,
                 settled: false,
                 listens: false,
+                readable: Readable::default(),
                 over: CancellationToken::new(),
                 strokes: Vec::new(),
                 checkpoint: Instant::now(),
@@ -988,6 +1012,7 @@ impl Engine {
                 let mut listening = Listening {
                     warnings: Vec::new(),
                     feed: LiveFeed::default(),
+                    readable: Readable::default(),
                     listens: false,
                 };
                 if reads && !over.is_cancelled() {
@@ -995,6 +1020,7 @@ impl Engine {
                         Ok(collector) => {
                             listening.feed = collector.feed();
                             listening.warnings = collector.warnings();
+                            listening.readable = collector.readable();
                             listening.listens = true;
                             ears.put_on(collector, &gate);
                         }
@@ -1021,6 +1047,7 @@ impl Engine {
             return;
         };
         active.listens = listening.listens;
+        active.readable = listening.readable;
         active.presented = true;
         let pen = active.pen.take();
         let over = active.over.clone();

@@ -480,6 +480,31 @@ fn what_the_overlay_reports_never_comes_back_to_it() {
 }
 
 #[test]
+fn shown_keys_are_offered_while_they_can_be_read_and_a_change_reaches_the_input() {
+    let fakes = Fakes::default();
+    let (rig, _service, mut client) = recording(Preset::Record, &fakes);
+    let show = |keys| Command::ShowKeys { keys };
+    let error = client.send(show(KeyDisplay::Off)).unwrap_err();
+    assert!(error.to_string().contains("cannot be read"), "{error}");
+    let offers = |state: &State| state.actions.contains(&Action::ShowKeys);
+    fakes.script().readable.set(true);
+    wait_for(&mut client, "the keyboard is noticed", offers);
+
+    client.send(show(KeyDisplay::Off)).unwrap();
+    assert_eq!(rig.client().state().unwrap().keys, KeyDisplay::Off);
+    client.send(Command::Pause).unwrap();
+    client.send(show(KeyDisplay::Shortcuts)).unwrap();
+    assert_eq!(rig.client().state().unwrap().keys, KeyDisplay::Shortcuts);
+    eventually("the input hears of both", || {
+        let calls = fakes.script().calls.clone();
+        let shown = calls.iter().filter(|call| call.starts_with("input shows"));
+        shown.eq(["input shows Off", "input shows Shortcuts"])
+    });
+    fakes.script().readable.set(false);
+    wait_for(&mut client, "the keyboard is gone", |state| !offers(state));
+}
+
+#[test]
 fn the_socket_is_private_and_survives_nonsense() {
     let rig = Rig::new();
     drop(UnixListener::bind(rig.path("capture.sock")).unwrap());

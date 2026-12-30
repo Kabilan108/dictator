@@ -87,6 +87,11 @@ fn recording(preset: Preset) -> Machine {
     machine
 }
 
+fn readable(mut machine: Machine) -> Machine {
+    machine.set_keys_readable(true);
+    machine
+}
+
 fn paused(preset: Preset) -> Machine {
     let mut machine = recording(preset);
     machine.command(Command::Pause, at(3000)).unwrap();
@@ -210,6 +215,30 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             recording(Preset::Meeting),
             Phase::Recording,
             vec![Pause, Stop, Cancel],
+        ),
+        (
+            "recording with keys",
+            readable(recording(Preset::Annotate)),
+            Phase::Recording,
+            vec![Pause, Stop, Cancel, Draw, ShowKeys],
+        ),
+        (
+            "recording a meeting with keys",
+            readable(recording(Preset::Meeting)),
+            Phase::Recording,
+            vec![Pause, Stop, Cancel],
+        ),
+        (
+            "paused with keys",
+            readable(paused(Preset::Record)),
+            Phase::Paused,
+            vec![Resume, Stop, Cancel, ShowKeys],
+        ),
+        (
+            "stopping with keys",
+            readable(stopping(Preset::Record)),
+            Phase::Processing,
+            vec![],
         ),
         (
             "paused",
@@ -352,6 +381,18 @@ fn commands() -> Vec<(Command, Vec<Action>)> {
         (Command::Draw { on: None }, vec![Draw]),
         (Command::Draw { on: Some(true) }, vec![Draw]),
         (Command::Rename { title: "x".into() }, vec![Rename]),
+        (
+            Command::ShowKeys {
+                keys: KeyDisplay::Off,
+            },
+            vec![ShowKeys],
+        ),
+        (
+            Command::ShowKeys {
+                keys: KeyDisplay::All,
+            },
+            vec![],
+        ),
         (Command::Publish, vec![Publish]),
         (Command::Meeting, vec![Meeting]),
         (Command::Copy, vec![Copy]),
@@ -400,6 +441,7 @@ fn no_order_of_events_makes_actions_lie() {
             let run = machine.run().saturating_sub(random(5) / 4);
             let ok = random(4) > 0;
             let fail = || Err("broken".to_string());
+            machine.set_keys_readable(random(3) > 0);
             match random(12) {
                 0..=4 => {
                     let mut commands = commands();
@@ -881,6 +923,26 @@ fn a_meeting_shows_what_went_wrong() {
     assert!(machine.state(0).toolbar);
     machine.command(Command::Dismiss, at(9000)).unwrap();
     assert!(!machine.state(0).toolbar);
+}
+
+#[test]
+fn shown_keys_change_for_this_recording_only() {
+    let show = |keys| Command::ShowKeys { keys };
+    let mut machine = readable(recording(Preset::Annotate));
+    assert_eq!(machine.state(0).keys, KeyDisplay::Shortcuts);
+    let off = machine.command(show(KeyDisplay::Off), at(2000)).unwrap();
+    assert_eq!(off, [Effect::ShowKeys(KeyDisplay::Off)]);
+    assert_eq!(machine.state(0).keys, KeyDisplay::Off);
+    let again = machine.command(show(KeyDisplay::Off), at(2001)).unwrap();
+    assert_eq!(again, []);
+    let refusal = machine.command(show(KeyDisplay::All), at(2002));
+    assert!(refusal.unwrap_err().contains("when a recording starts"));
+    assert_eq!(machine.state(0).keys, KeyDisplay::Off);
+    assert_eq!(machine.state(0).defaults.keys, KeyDisplay::Shortcuts);
+
+    machine.command(Command::Cancel, at(3000)).unwrap();
+    machine.command(start(Preset::Annotate), at(4000)).unwrap();
+    assert_eq!(machine.state(0).keys, KeyDisplay::Shortcuts);
 }
 
 #[test]

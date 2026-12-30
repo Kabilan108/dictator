@@ -23,6 +23,7 @@ use crate::capture::model::Button;
 use crate::capture::protocol::KeyDisplay;
 
 use super::keys::{DrawKey, KeyInput, Motion};
+use super::live::Mode;
 use super::pointers::Pointers;
 use super::settings::{InputSettings, Section};
 
@@ -103,6 +104,8 @@ pub(super) struct Batch {
     pub(super) inputs: Vec<Input>,
     /// niri may hear a keyboard that is not read here.
     pub(super) unseen: bool,
+    /// There is a keyboard whose keys count.
+    pub(super) keyboard: bool,
 }
 
 /// Whether a key counts as typing to libinput, which lets modifiers pass.
@@ -222,10 +225,10 @@ impl MouseSettings {
 }
 
 /// What to read of the devices.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Scope {
     /// In `Off` no key but the draw key gets past the decoder.
-    keys: KeyDisplay,
+    keys: Mode,
     draw_key: DrawKey,
     mouse: MouseSettings,
 }
@@ -278,7 +281,7 @@ impl Decoder {
         if !counts && motion != Motion::Release {
             return;
         }
-        if self.scope.keys != KeyDisplay::Off || self.scope.draw_key.0 == code {
+        if self.scope.keys.get() != KeyDisplay::Off || self.scope.draw_key.0 == code {
             batch.inputs.push(Input::Key(KeyInput {
                 device: self.id,
                 code,
@@ -367,8 +370,8 @@ struct Device {
     node: PathBuf,
     identity: Identity,
     file: File,
-    /// Only asked which keys are down, in `Shortcuts`. Asking `file` would
-    /// throw away the events that wait in it.
+    /// Only asked which keys are down, to confirm a shortcut. Asking `file`
+    /// would throw away the events that wait in it.
     state: Option<File>,
     decoder: Decoder,
     kinds: Kinds,
@@ -394,7 +397,7 @@ impl Device {
             // Without the right times nothing it says can be placed.
             return Err(io::Error::last_os_error());
         }
-        if decoder.scope.keys == KeyDisplay::All && identity.keyboard {
+        if decoder.scope.keys.get() == KeyDisplay::All && identity.keyboard {
             let (mut has_lights, mut lights) = ([0_u64; 1], [0_u64; 1]);
             read_bits(fd, event_bits(EV_LED), &mut has_lights);
             if has_lights[0] >> LED_CAPSL & 1 == 1 && read_bits(fd, EVIOCGLED_NR, &mut lights) {
@@ -404,8 +407,8 @@ impl Device {
                 });
             }
         }
-        let shortcuts = decoder.scope.keys == KeyDisplay::Shortcuts;
-        let state = shortcuts.then(|| open_deaf(&node)).transpose()?;
+        // In every mode, because shortcuts can be turned on later.
+        let state = Some(open_deaf(&node)?);
         let fine_wheel = (moves(fd, REL_HWHEEL_HI_RES), moves(fd, REL_WHEEL_HI_RES));
         Ok(Some(Self {
             node,
@@ -484,7 +487,7 @@ fn is_gone(error: &io::Error) -> bool {
 /// How a recording reads its devices.
 pub(super) struct Setup {
     pub(super) seat: String,
-    pub(super) keys: KeyDisplay,
+    pub(super) keys: Mode,
     pub(super) draw_key: DrawKey,
     pub(super) settings: InputSettings,
 }
@@ -605,7 +608,7 @@ impl Devices {
         self.opened += 1;
         let decoder = Decoder {
             id: self.opened,
-            scope: self.scope,
+            scope: self.scope.clone(),
             ..Decoder::default()
         };
         let has_keys = identity.has_keys;
@@ -628,9 +631,12 @@ impl Devices {
     /// come from another. keyd's keyboards do not count: keyd has them to
     /// itself, but they still open.
     fn unseen(&self) -> bool {
+        (!self.all_told || !self.unread.is_empty()) && self.any_counts()
+    }
+
+    fn any_counts(&self) -> bool {
         let mut open = self.open.iter();
-        (!self.all_told || !self.unread.is_empty())
-            && open.any(|device| device.decoder.standing == Standing::Counts)
+        open.any(|device| device.decoder.standing == Standing::Counts)
     }
 
     /// Decides anew whose keys count, after a device came or went. keyd
@@ -744,6 +750,7 @@ impl Devices {
             self.pointers = None;
         }
         batch.unseen = self.unseen();
+        batch.keyboard = self.any_counts();
         true
     }
 

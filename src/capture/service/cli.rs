@@ -67,6 +67,11 @@ enum Commands {
         /// toggles when left out
         state: Option<Switch>,
     },
+    /// show shortcuts in this recording, or stop showing them
+    ShowKeys {
+        /// toggles when left out
+        state: Option<Switch>,
+    },
     /// rename the finished recording
     Rename { title: String },
     /// run the publish command on the finished recording
@@ -288,6 +293,20 @@ fn control(service: &Remote, command: Commands, out: &mut dyn Write) -> Result<(
         Commands::Draw { state } => Command::Draw {
             on: state.map(|state| state == Switch::On),
         },
+        Commands::ShowKeys { state } => {
+            let mut client = service.connect()?;
+            let on = match state {
+                Some(state) => state == Switch::On,
+                None => client.state()?.keys == KeyDisplay::Off,
+            };
+            return client.send(Command::ShowKeys {
+                keys: if on {
+                    KeyDisplay::Shortcuts
+                } else {
+                    KeyDisplay::Off
+                },
+            });
+        }
         Commands::Rename { title } => Command::Rename { title },
         Commands::Publish => Command::Publish,
         Commands::Meeting => Command::Meeting,

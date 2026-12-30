@@ -16,7 +16,7 @@ use super::naming::AudioTrack;
 use super::{ServiceHandle, Watchdog};
 use crate::capture::clock::CaptureClock;
 use crate::capture::drawing_keys::DrawingKeys;
-use crate::capture::input::{Cutoff, LiveFeed};
+use crate::capture::input::{Cutoff, LiveFeed, Readable};
 use crate::capture::model::{CursorSample, Event, Rect, Session, Stroke, Target, WindowSnapshot};
 use crate::capture::protocol::{KeyDisplay, Preset, Progress, State, TargetKind};
 use crate::utils::Config;
@@ -182,6 +182,11 @@ pub trait Collecting: Send {
     /// nothing is read still.
     fn resume(&self) -> bool;
     fn set_drawing(&self, on: bool);
+    /// Shows other keys from now on. One that is down or still waits to be
+    /// shown belongs to neither side.
+    fn show_keys(&self, keys: KeyDisplay);
+    /// Whether shortcuts could be shown, looked at from any thread.
+    fn readable(&self) -> Readable;
     /// Everything so far but the last moments, saved now and then so a crash
     /// does not lose it.
     fn so_far(&self, clock: &CaptureClock) -> Collected;

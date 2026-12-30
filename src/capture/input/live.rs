@@ -1,9 +1,11 @@
 //! What the overlay hears while a recording runs.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::capture::model::Button;
+use crate::capture::protocol::KeyDisplay;
 
 use super::display::KeyItem;
 
@@ -80,6 +82,51 @@ impl Cutoff {
             times.cut_ns = u64::MAX;
         }
         times.open_ended_ns.is_none()
+    }
+}
+
+/// Whether shortcuts could be shown now: there is a keyboard whose keys count,
+/// and it is known what they mean. That can change at any time.
+#[derive(Clone, Debug, Default)]
+pub struct Readable(Arc<AtomicBool>);
+
+impl Readable {
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub(in crate::capture) fn set(&self, readable: bool) {
+        self.0.store(readable, Ordering::SeqCst);
+    }
+}
+
+/// Which keys may leave the device reader. It is looked at for every event, so
+/// that turning keys off waits for nobody.
+#[derive(Clone)]
+pub(super) struct Mode(Arc<AtomicU8>);
+
+impl Mode {
+    pub(super) fn new(display: KeyDisplay) -> Self {
+        Self(Arc::new(AtomicU8::new(display as u8)))
+    }
+
+    pub(super) fn get(&self) -> KeyDisplay {
+        let known = [KeyDisplay::Off, KeyDisplay::Shortcuts, KeyDisplay::All];
+        let now = self.0.load(Ordering::SeqCst);
+        known
+            .into_iter()
+            .find(|display| *display as u8 == now)
+            .unwrap_or(KeyDisplay::Off)
+    }
+
+    pub(super) fn set(&self, display: KeyDisplay) {
+        self.0.store(display as u8, Ordering::SeqCst);
+    }
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        Self::new(KeyDisplay::default())
     }
 }
 

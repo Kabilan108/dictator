@@ -265,9 +265,7 @@ fn a_program_that_does_not_read_holds_up_nobody() {
 #[test]
 fn an_offer_ends_when_something_else_is_copied() {
     let compositor = Compositor::start();
-    let offers = |compositor: &Compositor| {
-        compositor.ask(|clipboard| clipboard.offered.iter().map(|(s, _)| s.id()).count())
-    };
+    let offers = |compositor: &Compositor| compositor.ask(|clipboard| clipboard.offered.len());
     compositor
         .offer(vec![("text/plain", b"1".to_vec())])
         .unwrap();

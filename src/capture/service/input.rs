@@ -2,7 +2,8 @@
 
 use super::ports::{Collected, Collecting, Input, InputSetup};
 use crate::capture::clock::CaptureClock;
-use crate::capture::input::{Collector, Cutoff, DrawKey, LiveFeed, Options};
+use crate::capture::input::{Collector, Cutoff, DrawKey, LiveFeed, Options, Readable};
+use crate::capture::protocol::KeyDisplay;
 
 /// Reads the session's pointer, keyboards and windows.
 #[derive(Clone, Copy, Debug, Default)]
@@ -54,6 +55,14 @@ impl Collecting for Collector {
 
     fn set_drawing(&self, on: bool) {
         Collector::set_drawing(self, on);
+    }
+
+    fn show_keys(&self, keys: KeyDisplay) {
+        Collector::show_keys(self, keys);
+    }
+
+    fn readable(&self) -> Readable {
+        Collector::readable(self)
     }
 
     fn so_far(&self, clock: &CaptureClock) -> Collected {

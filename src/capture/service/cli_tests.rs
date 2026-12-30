@@ -6,7 +6,7 @@ use super::super::fakes::{Act, Fakes};
 use super::super::{Options, Service};
 use super::*;
 use crate::capture::config::Sources;
-use crate::capture::protocol::CaptureResult;
+use crate::capture::protocol::{Action, CaptureResult};
 
 fn parse(line: &str) -> Commands {
     Cli::parse_from(line.split_whitespace()).command
@@ -167,6 +167,31 @@ fn start_starts_an_installed_service_and_waits_for_it() {
         rig.calls(),
         format!("--user cat {UNIT}\n--user start {UNIT}\n")
     );
+}
+
+#[test]
+fn shown_keys_are_turned_on_off_and_over() {
+    let rig = Rig::new();
+    let remote = rig.remote("exit 1");
+    let fakes = Fakes::default();
+    fakes.script().readable.set(true);
+    let _service = rig.serve(&fakes);
+    output(&remote, "dictator-capture start --keys all").unwrap();
+    let keys = |remote: &Remote| remote.connect().unwrap().state().unwrap();
+    let deadline = Instant::now() + START_LIMIT;
+    while !keys(&remote).actions.contains(&Action::ShowKeys) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for (line, shown) in [
+        ("show-keys", KeyDisplay::Off),
+        ("show-keys", KeyDisplay::Shortcuts),
+        ("show-keys off", KeyDisplay::Off),
+        ("show-keys on", KeyDisplay::Shortcuts),
+    ] {
+        output(&remote, &format!("dictator-capture {line}")).unwrap();
+        assert_eq!(keys(&remote).keys, shown, "{line}");
+    }
 }
 
 #[test]

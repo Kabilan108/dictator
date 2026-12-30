@@ -52,6 +52,8 @@ binds {
     Mod+Shift+S { spawn "dictator-capture" "stop"; }
     Mod+Shift+P { spawn "dictator-capture" "toggle-pause"; }
     Mod+Shift+D { spawn "dictator-capture" "draw"; }
+    // Stop showing shortcuts in this recording, or show them again.
+    Mod+Shift+K { spawn "dictator-capture" "show-keys"; }
     Mod+Shift+X { spawn "dictator-capture" "cancel"; }
 }
 ```

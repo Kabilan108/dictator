@@ -18,7 +18,7 @@ use crate::capture::protocol::{
     Phase, Preset, Progress, StartRequest, State,
 };
 
-pub const ALL_ACTIONS: [Action; 13] = [
+pub const ALL_ACTIONS: [Action; 14] = [
     Action::Start,
     Action::Pause,
     Action::Resume,
@@ -26,6 +26,7 @@ pub const ALL_ACTIONS: [Action; 13] = [
     Action::Cancel,
     Action::Dismiss,
     Action::Draw,
+    Action::ShowKeys,
     Action::Rename,
     Action::Publish,
     Action::Meeting,
@@ -115,6 +116,7 @@ pub enum Effect {
         at_ns: u64,
     },
     Draw(bool),
+    ShowKeys(KeyDisplay),
     /// Close the overlay and finish the movie; answered with
     /// [`Machine::stopped`]. Nothing after `at_ns` belongs in it.
     Finish {
@@ -263,6 +265,8 @@ pub struct Machine {
     info: Info,
     warnings: Vec<String>,
     settings: CaptureSettings,
+    /// Input is being read, and it is known what the keys mean.
+    keys_readable: bool,
     locked: bool,
     asleep: bool,
     /// Why the last recording left nothing, while idle.
@@ -321,6 +325,10 @@ impl Machine {
     /// choosing a target can take a while.
     pub fn set_began(&mut self, created_at_ms: u64) {
         self.info.created_at_ms = created_at_ms;
+    }
+
+    pub fn set_keys_readable(&mut self, readable: bool) {
+        self.keys_readable = readable;
     }
 
     pub fn can_draw(&self) -> bool {
@@ -395,6 +403,18 @@ impl Machine {
                     "Meeting recordings have no drawing"
                 },
             ),
+            Action::ShowKeys => (
+                matches!(self.stage, Stage::Recording { .. })
+                    && self.can_draw()
+                    && self.keys_readable,
+                match self.stage {
+                    Stage::Recording { .. } if self.can_draw() => {
+                        "The keyboard cannot be read, so no keys can be shown"
+                    }
+                    Stage::Recording { .. } => "Meeting recordings show no keys",
+                    _ => "Nothing is being recorded",
+                },
+            ),
             Action::Rename | Action::Publish | Action::Meeting => match outcome {
                 None => (false, "There is no finished recording"),
                 Some(outcome) if !outcome.movie_present => {
@@ -452,6 +472,7 @@ impl Machine {
             Command::Dismiss => Action::Dismiss,
             Command::Draw { .. } => Action::Draw,
             Command::Rename { .. } => Action::Rename,
+            Command::ShowKeys { .. } => Action::ShowKeys,
             Command::Publish => Action::Publish,
             Command::Meeting => Action::Meeting,
             Command::Copy => Action::Copy,
@@ -485,6 +506,14 @@ impl Machine {
             Command::Draw { on } => {
                 let on = on.unwrap_or(!self.drawing());
                 self.draw(on)
+            }
+            Command::ShowKeys {
+                keys: KeyDisplay::All,
+            } => return Err("Typed text can only be chosen when a recording starts".to_string()),
+            Command::ShowKeys { keys } if keys == self.info.keys => Vec::new(),
+            Command::ShowKeys { keys } => {
+                self.info.keys = keys;
+                vec![Effect::ShowKeys(keys)]
             }
             Command::Rename { title } => {
                 let title = naming::safe_title(&title, &self.info.title);

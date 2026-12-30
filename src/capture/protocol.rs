@@ -88,6 +88,10 @@ pub enum Command {
     Rename {
         title: String,
     },
+    /// Show other keys for the rest of this recording. Never `All`.
+    ShowKeys {
+        keys: KeyDisplay,
+    },
     Publish,
     /// Hand the finished recording to the meeting command.
     Meeting,
@@ -115,6 +119,7 @@ pub enum Action {
     Cancel,
     Dismiss,
     Draw,
+    ShowKeys,
     Rename,
     Publish,
     Meeting,

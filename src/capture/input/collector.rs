@@ -20,7 +20,7 @@ use super::keymap::Keymap;
 use super::keys::{
     Decided, DrawKey, KeyInput, Keys, Motion, RepeatRate, Shortcuts, Typing, Witness,
 };
-use super::live::{Cutoff, Live, LiveFeed, MARGIN_NS, PointerPosition};
+use super::live::{Cutoff, Live, LiveFeed, MARGIN_NS, Mode, PointerPosition, Readable};
 use super::log::Log;
 use super::niri::{self, Change, Desktop, Follower};
 use super::pointer::PointerLog;
@@ -80,6 +80,13 @@ enum Waiting {
     Pointer(Option<PointerPosition>),
 }
 
+/// What the keymap makes impossible.
+enum KeysOff {
+    /// It is not known, and this is why.
+    Unknown(String),
+    DrawKeyTypes,
+}
+
 /// Everything recorded and published passes through here, under one lock and
 /// behind the gates.
 struct Core {
@@ -96,12 +103,20 @@ struct Core {
     keymap: Gate,
     /// The newest question the compositor has answered.
     answered: u64,
-    /// What the keymap makes impossible, ready to show. That can pass: a
-    /// program that types brings its own keymap for as long as it does.
-    keys_off: Option<String>,
+    /// That can pass: a program that types brings its own keymap for as long
+    /// as it does.
+    keys_off: Option<KeysOff>,
     /// niri may hear a keyboard that is not read here.
     unseen: bool,
+    readable: Readable,
     display: KeyDisplay,
+    /// What the device reader lets out, which follows `display`.
+    mode: Mode,
+    /// When `display` changed last. A key from before that never shows.
+    display_since: Option<u64>,
+    /// Whether keys were to be shown at any time, for what the recording goes
+    /// without.
+    wanted_keys: bool,
     /// `None` unless the keymap is known and it types nothing there.
     draw_key: Option<DrawKey>,
     /// Whether touchpads rest while someone types.
@@ -142,7 +157,11 @@ impl Core {
             answered: 0,
             keys_off: None,
             unseen: false,
+            readable: Readable::default(),
             display,
+            mode: Mode::new(display),
+            display_since: None,
+            wanted_keys: display != KeyDisplay::Off,
             draw_key: None,
             dwt: false,
             typed_ns: None,
@@ -178,8 +197,18 @@ impl Core {
     /// Everything the recording goes without as things are now.
     fn warnings(&self) -> Vec<String> {
         let unseen = "A keyboard cannot be read, so shortcuts stay hidden except for named keys.";
-        let unseen = (self.unseen && self.display == KeyDisplay::Shortcuts).then(|| unseen.into());
-        let now = self.keys_off.iter().cloned().chain(unseen);
+        let shortcuts = self.wanted_keys && self.display != KeyDisplay::All;
+        let unseen = (self.unseen && shortcuts).then(|| unseen.into());
+        let keys_off = self.keys_off.as_ref().map(|off| match off {
+            KeysOff::DrawKeyTypes => "The draw key set in `capture.draw_key` types something in \
+                                      one of the keyboard layouts, so it is off."
+                .into(),
+            KeysOff::Unknown(reason) if self.wanted_keys => {
+                format!("{reason}, so keys stay hidden and the draw key is off.")
+            }
+            KeysOff::Unknown(reason) => format!("{reason}, so the draw key is off."),
+        });
+        let now = keys_off.into_iter().chain(unseen);
         self.warnings.iter().cloned().chain(now).collect()
     }
 
@@ -191,6 +220,52 @@ impl Core {
         self.draw_key = None;
         self.forget_draw_key(at_ns);
         self.wake.send();
+    }
+
+    /// Shows other keys from here on. One that is down, or that still waits to
+    /// be decided, belongs to neither side, as at a pause. The draw key is
+    /// heard in every mode, so a hold goes on.
+    fn show_keys(&mut self, display: KeyDisplay, at_ns: u64) {
+        if self.display == display {
+            return;
+        }
+        self.display = display;
+        self.display_since = Some(at_ns);
+        self.wanted_keys |= display != KeyDisplay::Off;
+        self.epoch += 1;
+        self.cut_shown(at_ns);
+        let waiting = std::mem::take(&mut self.waiting);
+        self.waiting = waiting
+            .into_iter()
+            .filter_map(|(at_ns, waiting)| {
+                Some(match waiting {
+                    Waiting::Input(input) => (at_ns, Waiting::Input(self.let_in(input)?)),
+                    pointer => (at_ns, pointer),
+                })
+            })
+            .collect();
+        self.wake.send();
+    }
+
+    /// With keys off, what the device reader would have made of a key that it
+    /// read just before.
+    fn let_in(&self, input: Input) -> Option<Input> {
+        let Input::Key(key) = input else {
+            return Some(input);
+        };
+        if self.display != KeyDisplay::Off || self.draw_key.is_some_and(|draw| draw.0 == key.code) {
+            return Some(input);
+        }
+        (key.motion == Motion::Press).then_some(Input::AnotherKey {
+            types: devices::is_typing(key.code),
+            at_ns: key.at_ns,
+        })
+    }
+
+    /// Whether a key at that time falls under what is shown now.
+    fn is_shown_now(&self, at_ns: u64) -> bool {
+        self.display_since
+            .is_none_or(|since| at_ns >= since + MARGIN_NS)
     }
 
     /// Lets go of everything that is under way, and takes back what came
@@ -296,7 +371,9 @@ impl Core {
 
     /// Takes in what a device did; what belongs to no span stops here.
     fn receive(&mut self, input: Input) {
-        if self.records(input.at_ns()) {
+        if self.records(input.at_ns())
+            && let Some(input) = self.let_in(input)
+        {
             self.wait(input.at_ns(), Waiting::Input(input));
         }
     }
@@ -693,6 +770,10 @@ impl Witness for Session<'_> {
 struct KeyReader {
     /// `None` when nothing is shown, or the keymap is not known.
     keys: Option<Keys>,
+    /// What `keys` was made for.
+    display: KeyDisplay,
+    /// The keymap that was judged last, or why there is none.
+    keymap: Result<String, String>,
     draw_key: DrawKey,
     epoch: u64,
     news: Arc<Mutex<DeviceNews>>,
@@ -701,8 +782,11 @@ struct KeyReader {
 
 impl KeyReader {
     fn new(draw_key: DrawKey, news: Arc<Mutex<DeviceNews>>, core: Arc<Mutex<Core>>) -> Self {
+        let display = lock(&core).display;
         let mut reader = Self {
             keys: None,
+            display,
+            keymap: Err(String::new()),
             draw_key,
             epoch: 0,
             news,
@@ -712,34 +796,35 @@ impl KeyReader {
         reader
     }
 
-    /// Takes up the newest keymap, with nothing held and nothing waiting.
+    /// Takes up the newest keymap, or other keys to show, with nothing held
+    /// and nothing waiting.
     fn judge_keymap(&mut self) {
-        let Some(announced) = lock(&self.core).announced.take() else {
-            return;
+        let (announced, display) = {
+            let mut core = lock(&self.core);
+            (core.announced.take(), core.display)
         };
+        match announced {
+            Some(announced) => self.keymap = announced,
+            None if display == self.display => return,
+            None => {}
+        }
+        self.display = display;
         let locks = match self.keys.take() {
             Some(Keys::All(typing)) => typing.locks(),
             _ => (false, false),
         };
         let unusable = || "niri's keyboard layout could not be understood".to_owned();
-        let keymap = announced.and_then(|text| Keymap::read(text).ok_or_else(unusable));
+        let known = self.keymap.clone();
+        let keymap = known.and_then(|text| Keymap::read(text).ok_or_else(unusable));
         let mut core = lock(&self.core);
         let draws = keymap.as_ref().is_ok_and(|map| !map.types(self.draw_key.0));
         // A newer one may have come meanwhile, and will be judged next.
         core.draw_key = (draws && core.announced.is_none()).then_some(self.draw_key);
-        core.keys_off = match (&keymap, core.display) {
-            (Ok(_), _) if draws => None,
-            (Ok(_), _) => Some(
-                "The draw key set in `capture.draw_key` types something in one of the \
-                 keyboard layouts, so it is off."
-                    .into(),
-            ),
-            (Err(reason), KeyDisplay::Off) => Some(format!("{reason}, so the draw key is off.")),
-            (Err(reason), _) => Some(format!(
-                "{reason}, so keys stay hidden and the draw key is off."
-            )),
+        core.keys_off = match &keymap {
+            Ok(_) => (!draws).then_some(KeysOff::DrawKeyTypes),
+            Err(reason) => Some(KeysOff::Unknown(reason.clone())),
         };
-        self.keys = match (keymap, core.display) {
+        self.keys = match (keymap, display) {
             (Err(_), _) | (_, KeyDisplay::Off) => None,
             (Ok(keymap), KeyDisplay::Shortcuts) => Some(Keys::Shortcuts(Shortcuts::new(keymap))),
             (Ok(keymap), KeyDisplay::All) => {
@@ -758,11 +843,15 @@ impl KeyReader {
             let news = lock(&self.news);
             (news.layout, news.repeat)
         };
-        let (keys, epoch) = (&mut self.keys, &mut self.epoch);
+        let (keys, epoch, display) = (&mut self.keys, &mut self.epoch, self.display);
         update(&self.core, |core| {
             core.unseen = batch.unseen;
-            // One that came just now makes what the keys say worthless.
-            let mut keys = keys.as_mut().filter(|_| core.announced.is_none());
+            let is_known = !matches!(core.keys_off, Some(KeysOff::Unknown(_)));
+            core.readable.set(batch.keyboard && is_known);
+            // One that came just now makes what the keys say worthless, and so
+            // does a change of what is shown.
+            let is_current = core.announced.is_none() && core.display == display;
+            let mut keys = keys.as_mut().filter(|_| is_current);
             if let Some(keys) = &mut keys {
                 keys.set_unseen(batch.unseen, looked_ns);
                 keys.set_repeat(repeat);
@@ -795,7 +884,9 @@ impl KeyReader {
                 core.apply(at_ns, waiting);
                 match (waiting, &mut keys) {
                     (Waiting::Input(Input::Key(key)), Some(keys))
-                        if core.listens(key.at_ns) && core.keymap.admits(key.at_ns) =>
+                        if core.listens(key.at_ns)
+                            && core.keymap.admits(key.at_ns)
+                            && core.is_shown_now(key.at_ns) =>
                     {
                         keys.input(key);
                     }
@@ -971,7 +1062,7 @@ impl Collector {
         let settings = InputSettings::load(&places.config);
         let setup = devices::Setup {
             seat,
-            keys: options.keys,
+            keys: lock(&collector.core).mode.clone(),
             draw_key: options.draw_key,
             settings: settings.unwrap_or_else(|_| InputSettings::of_niri()),
         };
@@ -1170,6 +1261,22 @@ impl Collector {
     /// they are neither recorded nor reported, except the draw key.
     pub fn set_drawing(&self, drawing: bool) {
         update(&self.core, |core| core.set_drawing(drawing, monotonic_ns()));
+    }
+
+    /// Shows other keys from now on, in this recording only.
+    pub fn show_keys(&self, display: KeyDisplay) {
+        let mode = lock(&self.core).mode.clone();
+        // Closed ahead of everything else, and opened after it.
+        if display == KeyDisplay::Off {
+            mode.set(display);
+        }
+        update(&self.core, |core| core.show_keys(display, monotonic_ns()));
+        mode.set(display);
+    }
+
+    /// Whether shortcuts can be shown, which can change at any time.
+    pub fn readable(&self) -> Readable {
+        lock(&self.core).readable.clone()
     }
 
     /// Everything so far, for saving in case of a crash; recording goes on.
