@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::ServiceHandle;
 use super::ports::*;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
-use crate::capture::input::{Cutoff, LiveFeed, Readable};
+use crate::capture::input::{Cutoff, KeyGate, LiveFeed, Readable};
 use crate::capture::model::{Event, Rect, Session, Stroke, StrokePoint, Target, TargetMode};
 use crate::capture::protocol::{KeyDisplay, Phase, Progress, State};
 
@@ -73,6 +73,9 @@ pub struct Script {
     pub readable: Readable,
     /// How long saving the input holds its worker up.
     pub checkpoint_takes: Duration,
+    pub key_gate: KeyGate,
+    /// Read in place of this one, once.
+    pub collector: Option<Box<dyn Collecting>>,
     pub show_keys: Act,
     pub show_keys_takes: Duration,
     /// From when each change of the shown keys was to count.
@@ -394,7 +397,8 @@ impl Input for Fakes {
         let how = self.script().input;
         act(how, "input", None)?;
         self.call("input");
-        Ok(Box::new(self.clone()))
+        let real = self.script().collector.take();
+        Ok(real.unwrap_or_else(|| Box::new(self.clone())))
     }
 }
 
@@ -405,6 +409,10 @@ impl Switches for Fakes {
 
     fn set_pointer_taken(&self, taken: bool, _at_ns: u64) {
         self.call(format!("input pointer taken {taken}"));
+    }
+
+    fn key_gate(&self) -> KeyGate {
+        self.script().key_gate.clone()
     }
 
     fn show_keys(&self, keys: KeyDisplay, at_ns: u64) -> Result<(), String> {

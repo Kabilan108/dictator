@@ -439,8 +439,12 @@ impl Engine {
             Msg::Command(_, _, arrival, _)
             | Msg::Locked(_, arrival)
             | Msg::Asleep(_, arrival)
-            | Msg::LockRequested(arrival) => (arrival.hold.take(), arrival.turn.take()),
-            _ => (None, None),
+            | Msg::LockRequested(arrival) => (
+                arrival.hold.take(),
+                arrival.turn.take(),
+                arrival.shut.take(),
+            ),
+            _ => (None, None, None),
         };
         self.answer(msg);
         self.input.set_wanted(self.reads_input());
@@ -468,6 +472,8 @@ impl Engine {
                 }
                 self.look_at_keys();
                 let asks_for_copy = command == Command::Copy;
+                let came_too_early = matches!(command, Command::ShowKeys { .. })
+                    && arrival.shut_for != Some(self.machine.run());
                 let now = Now {
                     monotonic_ns: arrival.at_ns,
                     local: Local::now(),
@@ -482,6 +488,9 @@ impl Engine {
                             }
                         }
                         return;
+                    }
+                    Ok(_) if came_too_early => {
+                        Err("The keyboard was not being read yet. Try again".to_string())
                     }
                     effects => effects,
                 };
@@ -734,12 +743,14 @@ impl Engine {
                 }
                 self.if_presented("Changing the pen", move |scene| scene.overlay.draw(on));
             }
-            // Not on the input's lane: nobody may be told that keys are off
-            // while what is typed still shows.
+            // No key has shown since the request arrived, and none does until
+            // it is dealt with. Not on the input's lane, which can be busy for
+            // longer than that should take.
             Effect::ShowKeys { keys, at_ns } => {
-                let switches = self.input.gate.switches(run);
+                let switches = self.input.gate.switches(Some(run));
                 switches
                     .ok_or("The keyboard is not being read")?
+                    .1
                     .show_keys(keys, at_ns)?;
                 self.machine.keys_shown(keys);
                 // Saved with the next checkpoint: it only says what was shown.

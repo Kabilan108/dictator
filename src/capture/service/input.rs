@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use super::ports::{Collected, Collecting, Input, InputSetup, Switches};
 use crate::capture::clock::CaptureClock;
-use crate::capture::input::{self, Collector, Cutoff, DrawKey, LiveFeed, Options, Readable};
+use crate::capture::input::{
+    self, Collector, Cutoff, DrawKey, KeyGate, LiveFeed, Options, Readable,
+};
 use crate::capture::protocol::KeyDisplay;
 
 /// Reads the session's pointer, keyboards and windows.
@@ -41,6 +43,10 @@ impl Switches for input::Switches {
 
     fn set_pointer_taken(&self, taken: bool, at_ns: u64) {
         input::Switches::set_pointer_taken(self, taken, at_ns);
+    }
+
+    fn key_gate(&self) -> KeyGate {
+        input::Switches::key_gate(self)
     }
 
     fn show_keys(&self, keys: KeyDisplay, at_ns: u64) -> Result<(), String> {

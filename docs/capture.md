@@ -36,7 +36,9 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
   the warning colour while it is on.
 - The mode can change during a recording (`show_keys`). A key counts only under
   the mode in force from its press to the moment it is decided: one that was
-  down or undecided at the change never shows, in either direction.
+  down or undecided at the change never shows, in either direction. A change
+  counts from when `show_keys` arrives, and until it is made or refused no key
+  shows at all.
 - Shown keys are at the bottom left of the recorded area, whatever it is. They
   keep clear of the toolbar and of the dictation island with its transcript,
   whether or not those are there: long text is cut short of them, and where not
