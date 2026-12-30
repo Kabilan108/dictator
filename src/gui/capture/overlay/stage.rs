@@ -1723,6 +1723,49 @@ mod tests {
         assert!(commands(&mut shared.borrow_mut()).is_empty());
     }
 
+    /// Typed text is shown, which takes the most room and has to be said.
+    #[test]
+    fn stop_stays_on_a_narrow_screen_and_the_tools_give_way() {
+        for (screen, wanted) in [
+            (
+                1_280.0,
+                &["Discard the", "Red", "Arrow", "Stop showing", "Pause"][..],
+            ),
+            (640.0, &["Discard the", "Stop showing", "Pause"]),
+            (300.0, &["Discard the", "Stop showing", "Pause"]),
+            (150.0, &[]),
+        ] {
+            let mut setup = setup([0.0, 0.0, screen, 720.0]);
+            setup.output.width = screen;
+            setup.keys = KeyDisplay::All;
+            let mut stage = Stage::new(Some(true));
+            let show = stage.open(&setup, unheard(), Ledger::default());
+            stage.presented(show);
+            let mut state = in_phase(Phase::Recording);
+            state.keys = KeyDisplay::All;
+            state.actions = vec![Action::ShowKeys];
+            say(&mut stage, state, 0);
+            rest(&mut stage, 3_600_000, 3_602_000);
+            stage.now = seconds(START + 3_602_000 * MS);
+            let runtime = toolbar_surface(&Shared::new(stage));
+            let edge = (screen as f32 / 2.0).min(SURFACE.0 / 2.0);
+            let on_screen = |label: &str| {
+                let all = runtime.elements();
+                let found = all
+                    .iter()
+                    .find(|part| part.label.as_deref().is_some_and(|l| l.starts_with(label)));
+                found.is_some_and(|part| {
+                    let [x, _, width, _] = part.rect;
+                    let from_middle = x - SURFACE.0 / 2.0;
+                    from_middle >= -edge && from_middle + width <= edge
+                })
+            };
+            for label in wanted.iter().chain(&["Stop recording"]) {
+                assert!(on_screen(label), "{label} on {screen}");
+            }
+        }
+    }
+
     #[test]
     fn giving_up_on_the_annotation_is_offered_only_while_there_is_one() {
         let mut stage = recording(REGION);

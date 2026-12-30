@@ -79,6 +79,16 @@ pub(super) const COLORS: [(InkColor, &str); 5] = [
     (InkColor::White, "White"),
 ];
 
+/// What gives way on a narrow output, more with each. Stop, the bin and the
+/// warning that typing is shown go last.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+enum Squeeze {
+    Nothing,
+    Colors,
+    Tools,
+    Words,
+}
+
 /// What the toolbar is about.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Face {
@@ -346,7 +356,8 @@ impl Toolbar {
         // Measuring reads only the type scale, which both appearances share.
         let p = Paint::new(true, 1.0);
         let (strip, height) = self.content(p, face, reading, 0.0, 0.0, None);
-        [strip.width.ceil(), height.max(HEIGHT).ceil()]
+        let width = strip.width.min(reading.room());
+        [width.ceil(), height.max(HEIGHT).ceil()]
     }
 
     fn content(
@@ -358,17 +369,19 @@ impl Toolbar {
         since: f64,
         live: Option<u64>,
     ) -> (Strip, f32) {
-        let build = |compact: bool| match face {
-            Face::Recording => (recording(p, reading, self.asks(), compact, live), HEIGHT),
+        let build = |squeeze: Squeeze| match face {
+            Face::Recording => (recording(p, reading, self.asks(), squeeze, live), HEIGHT),
             Face::Processing => (processing(p, reading, now, live), HEIGHT),
-            Face::Ended(card) => card.strip(p, now, since, compact, live),
+            Face::Ended(card) => card.strip(p, now, since, squeeze > Squeeze::Nothing, live),
         };
-        let full = build(false);
-        if full.0.width <= reading.room() {
-            full
-        } else {
-            build(true)
+        let more = [Squeeze::Colors, Squeeze::Tools, Squeeze::Words];
+        let mut content = build(Squeeze::Nothing);
+        for squeeze in more {
+            if content.0.width > reading.room() {
+                content = build(squeeze);
+            }
         }
+        content
     }
 
     pub(super) fn view(&self, p: Paint, size: [f32; 2], reading: &Reading, now: f64) -> Option<El> {
@@ -412,15 +425,17 @@ impl Toolbar {
             let live = live.filter(|_| !layer.leaving());
             let (strip, tall) = self.content(p, &layer.face, reading, now, now - layer.since, live);
             let (wide, tall) = (strip.width, tall.max(HEIGHT));
+            // Stop is at the end, so that is what stays on the screen.
+            let room = reading.room();
+            let left = if wide > room {
+                room - wide
+            } else {
+                (width - wide) / 2.0
+            };
             let content = strip
                 .view()
                 .key(name(&layer.face))
-                .pin(
-                    Some((width - wide) / 2.0),
-                    Some((height - tall) / 2.0),
-                    None,
-                    None,
-                )
+                .pin(Some(left), Some((height - tall) / 2.0), None, None)
                 .size(wide, tall);
             let presence = layer.presence.x.clamp(0.0, 1.0);
             if presence < 1.0 {
@@ -483,7 +498,13 @@ fn time_style(p: Paint) -> TextStyle {
     p.numeric(label_style(p))
 }
 
-fn recording(p: Paint, reading: &Reading, asks: bool, compact: bool, live: Option<u64>) -> Strip {
+fn recording(
+    p: Paint,
+    reading: &Reading,
+    asks: bool,
+    squeeze: Squeeze,
+    live: Option<u64>,
+) -> Strip {
     let act = |act: Act| live.map(|run| Press { run, act });
     let bin = if asks {
         let look = Look {
@@ -537,24 +558,21 @@ fn recording(p: Paint, reading: &Reading, asks: bool, compact: bool, live: Optio
         .gap(8.0)
         .text(&clock(reading.elapsed_ms), time_style(p), ink)
         .then(|strip| {
-            if !reading.can_draw {
-                return strip;
+            if !reading.can_draw || squeeze >= Squeeze::Tools {
+                return strip.gap(GAP);
             }
             let live = live.filter(|_| !reading.paused);
             let faded = if reading.paused { 0.4 } else { 1.0 };
-            add(tools(p, add(strip, rule(p)), reading, live, faded), rule(p))
+            let colors = squeeze < Squeeze::Colors;
+            let strip = tools(p, add(strip, rule(p)), reading, colors, live, faded);
+            add(strip, rule(p))
         })
-        .then(|strip| {
-            if reading.can_draw {
-                strip
-            } else {
-                strip.gap(GAP)
-            }
-        })
-        .then(|strip| match shown_keys(p, reading, compact, live) {
-            Some(keys) => add(strip, keys).gap(4.0),
-            None => strip,
-        })
+        .then(
+            |strip| match shown_keys(p, reading, squeeze == Squeeze::Words, live) {
+                Some(keys) => add(strip, keys).gap(4.0),
+                None => strip,
+            },
+        )
         .then(|strip| add(strip, icon_button(p, pause, act(Stage::pause_pressed))))
         .gap(4.0)
         .then(|strip| add(strip, icon_button(p, stop, act(Stage::stop_pressed))))
@@ -594,7 +612,14 @@ fn shown_keys(p: Paint, reading: &Reading, compact: bool, live: Option<u64>) -> 
 }
 
 /// The pointer, the tools and the colours, each with its key under it.
-fn tools(p: Paint, strip: Strip, reading: &Reading, live: Option<u64>, faded: f32) -> Strip {
+fn tools(
+    p: Paint,
+    strip: Strip,
+    reading: &Reading,
+    colors: bool,
+    live: Option<u64>,
+    faded: f32,
+) -> Strip {
     let ink = readable(p, reading.color);
     let press = |act: Act| live.map(|run| Press { run, act });
     let pointer = tool(
@@ -622,6 +647,9 @@ fn tools(p: Paint, strip: Strip, reading: &Reading, live: Option<u64>, faded: f3
             press(act),
         );
         strip = strip.add(TOOL_W, button.opacity(faded));
+    }
+    if !colors {
+        return strip;
     }
     strip = strip.gap(GAP);
     for (color, label) in COLORS {
@@ -813,9 +841,6 @@ mod tests {
         };
         let wide = width(&Face::Recording, &full);
         assert!(wide < 860.0, "{wide} of 1280");
-        full.screen = Some(720.0);
-        let narrow = width(&Face::Recording, &full);
-        assert!(narrow < wide && narrow <= 720.0 - MARGIN * 2.0, "{narrow}");
 
         let job =
             serde_json::json!({"kind": "meeting", "phase": "error", "error": "no ".repeat(90)});
@@ -833,7 +858,7 @@ mod tests {
             ..State::default()
         };
         let card = Face::Ended(Card::new(&state));
-        for screen in [720.0, 1_280.0] {
+        for screen in [640.0, 1_280.0] {
             full.screen = Some(screen);
             let card = width(&card, &full);
             assert!(card <= screen - MARGIN * 2.0, "{card} of {screen}");

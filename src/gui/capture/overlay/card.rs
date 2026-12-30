@@ -18,6 +18,7 @@ const TITLE_H: f32 = 20.0;
 const NOTE_H: f32 = 15.0;
 const NOTE_LINES: usize = 2;
 const NOTE_MAX: f32 = 300.0;
+const NOTE_MAX_COMPACT: f32 = 180.0;
 /// Above the title and under the note.
 const PAD_Y: f32 = 6.0;
 
@@ -129,7 +130,7 @@ impl Card {
         } else {
             check(p, since)
         };
-        let (words, height, message) = self.message(p);
+        let (words, height, message) = self.message(p, compact);
         let plain = |key, glyph, label| Look {
             key,
             glyph: Some(glyph),
@@ -250,7 +251,7 @@ impl Card {
     }
 
     /// What it is, how long, and under that what went wrong.
-    fn message(&self, p: Paint) -> (f32, f32, El) {
+    fn message(&self, p: Paint, compact: bool) -> (f32, f32, El) {
         let title = label_style(p).lh(TITLE_H);
         let small = p.k.ty.small.lh(NOTE_H);
         let numbers = p.numeric(p.k.ty.ui).lh(TITLE_H);
@@ -261,8 +262,9 @@ impl Card {
                     Some(length) => strip.gap(8.0).text(length, numbers, p.muted()),
                     None => strip,
                 });
+        let most = if compact { NOTE_MAX_COMPACT } else { NOTE_MAX };
         let (width, height) = self.note.as_ref().map_or((0.0, 0.0), |note| {
-            let (width, height) = measure(&note.text, small, Some(NOTE_MAX));
+            let (width, height) = measure(&note.text, small, Some(most));
             (width.ceil() + 1.0, height.min(NOTE_H * NOTE_LINES as f32))
         });
         let note = self.note.as_ref().map(|note| {
