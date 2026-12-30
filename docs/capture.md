@@ -33,6 +33,9 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
 - Key display has three modes: `off`, `shortcuts` (chords and named keys, the
   default) and `all` (typed text too). `all` can show passwords, so it is
   chosen per recording, never remembered, and the capsule says it is on.
+- The mode can change during a recording (`show_keys`). A key counts only under
+  the mode in force from its press to the moment it is decided: one that was
+  down or undecided at the change never shows, in either direction.
 - Key events the mode does not show are dropped in memory. They are never
   logged or written to a bundle. `Event` and `Session` can hold shown text, so
   never print them with `{:?}`.
@@ -69,6 +72,9 @@ output, where the dictation island goes. It never moves for the recorded area.
   clear of the toolbar. The island may be in the movie.
 - Discarding takes two presses: the bin turns into "Discard?", and turns back
   after 3 seconds. It is at the other end from stop.
+- A keyboard button turns shown shortcuts on and off for the rest of the
+  recording. Typed text can only be chosen at the start: from `all` the button
+  goes to `off`, and from there to `shortcuts`.
 - The card offers what `actions` allows: copy, play, open folder,
   share link, and trying a failed hand-off to the meeting command again. It
   leaves 10 seconds after the last change, but not while the pointer is on it,
@@ -122,6 +128,7 @@ Commands are one object with an optional `id`, answered by
 | `pause`, `resume`, `toggle_pause`, `cancel`, `dismiss` | |
 | `draw` | optional `on` (toggles without it) |
 | `rename` | `title` |
+| `show_keys` | `keys`: `off` or `shortcuts`, for this recording only; `all` is refused |
 | `publish`, `copy`, `open`, `open_folder` | |
 | `meeting` | |
 
