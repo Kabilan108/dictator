@@ -1826,6 +1826,43 @@ mod tests {
         same_places(stage, cards, |_, _| {});
     }
 
+    /// Without a publish command there is no Share, not even while another job
+    /// keeps it from being offered.
+    #[test]
+    fn a_card_keeps_the_slots_it_came_with() {
+        let mut stage = recording(REGION);
+        stage.finish(START + 1_000 * MS);
+        let tried = |phase: &str, actions: &[Action]| State {
+            result: Some(CaptureResult::default()),
+            job: serde_json::from_value(
+                serde_json::json!({"kind": "meeting", "phase": phase, "error": "no"}),
+            )
+            .unwrap(),
+            actions: actions.to_vec(),
+            ..in_phase(Phase::Done)
+        };
+        let files = [Action::Copy, Action::Open, Action::OpenFolder];
+        let failed = [&files[..], &[Action::Meeting, Action::Dismiss]].concat();
+        let states = [
+            tried("error", &failed),
+            tried("running", &files),
+            tried("done", &failed),
+        ];
+        let mut cards = Vec::new();
+        for (state, ms) in states.into_iter().zip([1_000, 3_000, 5_000]) {
+            say(&mut stage, state, ms);
+            rest(&mut stage, ms, ms + 1_000);
+            let shared = Shared::new(stage);
+            let mut buttons = places(&shared);
+            buttons.remove("meeting");
+            cards.push(buttons);
+            stage = std::mem::take(&mut *shared.borrow_mut());
+        }
+        assert!(cards[0].contains_key("close") && !cards[0].contains_key("share"));
+        assert_eq!(cards[1], cards[0]);
+        assert_eq!(cards[2], cards[0]);
+    }
+
     #[test]
     fn every_button_says_what_it_does_over_it_and_to_a_screen_reader() {
         let mut stage = recording(REGION);

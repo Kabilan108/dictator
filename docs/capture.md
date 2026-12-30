@@ -109,7 +109,8 @@ output, where the dictation island goes. It never moves for the recorded area.
   recording. Typed text can only be chosen at the start: from `all` the button
   goes to `off`, and from there to `shortcuts`.
 - The card offers what `actions` allows: copy, play, open folder,
-  share link, and trying a failed hand-off to the meeting command again. What
+  share link, and trying a failed hand-off to the meeting command again. The
+  buttons in its row are those it came with. What
   went wrong or goes on with it is said over its row. It leaves 10 seconds after
   the last change since it can be seen, but not while the pointer is on it, a
   job runs, or a job has failed. A press that came in time goes before that. The

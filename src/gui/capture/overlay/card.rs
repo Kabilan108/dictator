@@ -42,8 +42,8 @@ enum Work {
     Failed,
 }
 
-/// Whether the service would accept what a button asks for. Once it has a
-/// place on a card it keeps that.
+/// Whether the service would accept what a button asks for. One that comes with
+/// a card keeps its place there, and no other gets one later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Offer {
     Never,
@@ -57,10 +57,10 @@ impl Offer {
     }
 
     fn after(self, before: Self) -> Self {
-        if self == Self::Never && before != Self::Never {
-            Self::NotNow
-        } else {
-            self
+        match (before, self) {
+            (Self::Never, _) => Self::Never,
+            (_, Self::Never) => Self::NotNow,
+            _ => self,
         }
     }
 }
@@ -157,7 +157,7 @@ impl Card {
         self.failed
     }
 
-    /// Keeps every button that this card had `before`, where it was.
+    /// Keeps the buttons this card had `before` where they were, and adds none.
     pub(super) fn keep_buttons(&mut self, before: &Self) {
         self.copy = self.copy.after(before.copy);
         self.play = self.play.after(before.play);
@@ -244,7 +244,7 @@ impl Card {
             &[folder.label],
             Stage::folder_pressed,
         );
-        match self.sharing {
+        match self.sharing.filter(|_| self.share != Offer::Never) {
             Some(Work::Running) => {
                 let look = Look {
                     ink: p.muted(),
