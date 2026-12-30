@@ -931,7 +931,10 @@ fn shown_keys_change_for_this_recording_only() {
     let mut machine = readable(recording(Preset::Annotate));
     assert_eq!(machine.state(0).keys, KeyDisplay::Shortcuts);
     let off = machine.command(show(KeyDisplay::Off), at(2000)).unwrap();
-    assert_eq!(off, [Effect::ShowKeys(KeyDisplay::Off)]);
+    let (keys, at_ns) = (KeyDisplay::Off, 2000 * MS);
+    assert_eq!(off, [Effect::ShowKeys { keys, at_ns }]);
+    assert_eq!(machine.state(0).keys, KeyDisplay::Shortcuts, "not yet");
+    machine.keys_shown(keys);
     assert_eq!(machine.state(0).keys, KeyDisplay::Off);
     let again = machine.command(show(KeyDisplay::Off), at(2001)).unwrap();
     assert_eq!(again, []);

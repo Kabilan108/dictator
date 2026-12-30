@@ -20,7 +20,7 @@ mod space;
 
 #[cfg(test)]
 pub(crate) use collector::tests::simulated;
-pub use collector::{Collected, Collector, Options};
+pub use collector::{Collected, Collector, Options, Switches};
 pub(super) use cursor::display_path;
 pub use display::{KeyItem, KeyItemKind};
 pub use keys::DrawKey;

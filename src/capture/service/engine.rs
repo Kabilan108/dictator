@@ -96,11 +96,8 @@ impl From<String> for NotFinished {
 pub(super) enum Msg {
     /// From the overlay of a recording, or for whatever is going on.
     Command(Option<Run>, Command, Arrival, Answer),
-    /// Whether the overlay has the pointer and keyboard, and whether the pen
-    /// is on.
-    Drawing(Run, bool, bool),
-    /// Whether the pointer is on the overlay's controls.
-    PointerTaken(Run, bool),
+    /// Whether the pen is on.
+    Drawing(Run, bool),
     Strokes(Run, Vec<Stroke>),
     Picked(Run, Result<Option<Picked>, String>),
     Started(Run, Result<Box<dyn Recording>, String>),
@@ -491,27 +488,8 @@ impl Engine {
                 answer(result);
                 return;
             }
-            Msg::Drawing(run, active, pen) if run == self.machine.run() => {
-                self.input
-                    .ears
-                    .call("Telling the input of ink", self.limits.part, move |ears| {
-                        if let Some(collector) = ears.collector() {
-                            collector.set_drawing(active);
-                        }
-                    });
+            Msg::Drawing(run, pen) if run == self.machine.run() => {
                 self.machine.set_drawing(pen);
-                Vec::new()
-            }
-            Msg::PointerTaken(run, taken) if run == self.machine.run() => {
-                self.input.ears.call(
-                    "Telling the input of the pointer",
-                    self.limits.part,
-                    move |ears| {
-                        if let Some(collector) = ears.collector() {
-                            collector.set_pointer_taken(taken);
-                        }
-                    },
-                );
                 Vec::new()
             }
             Msg::Strokes(run, strokes) if run == self.machine.run() => {
@@ -522,7 +500,7 @@ impl Engine {
                 }
                 Vec::new()
             }
-            Msg::Drawing(..) | Msg::PointerTaken(..) | Msg::Strokes(..) => Vec::new(),
+            Msg::Drawing(..) | Msg::Strokes(..) => Vec::new(),
             Msg::Picked(run, picked) => {
                 self.workers -= 1;
                 self.machine.picked(run, picked)
@@ -747,14 +725,14 @@ impl Engine {
                 }
                 self.if_presented("Changing the pen", move |scene| scene.overlay.draw(on));
             }
-            Effect::ShowKeys(keys) => {
-                self.input
-                    .ears
-                    .call("Changing the shown keys", self.limits.part, move |ears| {
-                        if let Some(collector) = ears.collector() {
-                            collector.show_keys(keys);
-                        }
-                    });
+            // Not on the input's lane: nobody may be told that keys are off
+            // while what is typed still shows.
+            Effect::ShowKeys { keys, at_ns } => {
+                let switches = self.input.gate.switches(run);
+                switches
+                    .ok_or("The keyboard is not being read")?
+                    .show_keys(keys, at_ns)?;
+                self.machine.keys_shown(keys);
                 // Saved with the next checkpoint: it only says what was shown.
                 if let Some(entry) = &mut self.entry {
                     entry.journal.spec.keys = keys;
@@ -1036,7 +1014,7 @@ impl Engine {
                             listening.warnings = collector.warnings();
                             listening.readable = collector.readable();
                             listening.listens = true;
-                            ears.put_on(collector, &gate);
+                            ears.put_on(run, collector, &gate);
                         }
                         Err(error) => listening
                             .warnings
@@ -1593,7 +1571,6 @@ impl Engine {
                 // journal, because dropping the entry leaves it on disk.
                 Msg::Recovered(_)
                 | Msg::Drawing(..)
-                | Msg::PointerTaken(..)
                 | Msg::Strokes(..)
                 | Msg::Died(..)
                 | Msg::Locked(..)

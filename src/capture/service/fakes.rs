@@ -69,6 +69,12 @@ pub struct Script {
     pub input: Act,
     pub input_warnings: Vec<String>,
     pub readable: Readable,
+    /// How long saving the input holds its worker up.
+    pub checkpoint_takes: Duration,
+    pub show_keys: Act,
+    pub show_keys_takes: Duration,
+    /// From when each change of the shown keys was to count.
+    pub keys_shown_at: Vec<u64>,
     pub pipeline: Act,
     /// Whether an earlier process had published the bundle.
     pub bundle_finished: bool,
@@ -389,6 +395,28 @@ impl Input for Fakes {
     }
 }
 
+impl Switches for Fakes {
+    fn set_drawing(&self, on: bool, _at_ns: u64) {
+        self.call(format!("input drawing {on}"));
+    }
+
+    fn set_pointer_taken(&self, taken: bool, _at_ns: u64) {
+        self.call(format!("input pointer taken {taken}"));
+    }
+
+    fn show_keys(&self, keys: KeyDisplay, at_ns: u64) -> Result<(), String> {
+        let (how, takes) = {
+            let mut script = self.script();
+            script.keys_shown_at.push(at_ns);
+            (script.show_keys, script.show_keys_takes)
+        };
+        std::thread::sleep(takes);
+        act(how, "keyboard reader", None)?;
+        self.call(format!("input shows {keys:?}"));
+        Ok(())
+    }
+}
+
 impl Collecting for Fakes {
     fn feed(&self) -> LiveFeed {
         LiveFeed::default()
@@ -426,16 +454,8 @@ impl Collecting for Fakes {
         opened
     }
 
-    fn set_drawing(&self, on: bool) {
-        self.call(format!("input drawing {on}"));
-    }
-
-    fn set_pointer_taken(&self, taken: bool) {
-        self.call(format!("input pointer taken {taken}"));
-    }
-
-    fn show_keys(&self, keys: KeyDisplay) {
-        self.call(format!("input shows {keys:?}"));
+    fn switches(&self) -> Arc<dyn Switches> {
+        Arc::new(self.clone())
     }
 
     fn readable(&self) -> Readable {
@@ -443,6 +463,9 @@ impl Collecting for Fakes {
     }
 
     fn so_far(&self, _clock: &CaptureClock) -> Collected {
+        self.call("checkpoint");
+        let takes = self.script().checkpoint_takes;
+        std::thread::sleep(takes);
         collected()
     }
 

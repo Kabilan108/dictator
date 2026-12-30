@@ -166,7 +166,7 @@ pub trait Input: Send + Sync {
 }
 
 /// The collector's calls come from one thread, in order. Only its [`Cutoff`]
-/// is used from others.
+/// and its [`Switches`] are used from others.
 pub trait Collecting: Send {
     /// What the overlay shows as it happens.
     fn feed(&self) -> LiveFeed;
@@ -181,19 +181,26 @@ pub trait Collecting: Send {
     /// False when a later close has yet to be followed by its pause, so
     /// nothing is read still.
     fn resume(&self) -> bool;
-    fn set_drawing(&self, on: bool);
-    /// Whether buttons and wheel are the overlay's and not the app's. Keys are
-    /// still read.
-    fn set_pointer_taken(&self, taken: bool);
-    /// Shows other keys from now on. One that is down or still waits to be
-    /// shown belongs to neither side.
-    fn show_keys(&self, keys: KeyDisplay);
+    /// Used from any thread and without waiting for these calls.
+    fn switches(&self) -> Arc<dyn Switches>;
     /// Whether shortcuts could be shown, looked at from any thread.
     fn readable(&self) -> Readable;
     /// Everything so far but the last moments, saved now and then so a crash
     /// does not lose it.
     fn so_far(&self, clock: &CaptureClock) -> Collected;
     fn stop(self: Box<Self>, clock: &CaptureClock) -> Collected;
+}
+
+/// What changes about the input while it is read. Each takes effect before it
+/// returns, and counts from `at_ns`.
+pub trait Switches: Send + Sync {
+    fn set_drawing(&self, on: bool, at_ns: u64);
+    /// Whether buttons and wheel are the overlay's and not the app's. Keys are
+    /// still read.
+    fn set_pointer_taken(&self, taken: bool, at_ns: u64);
+    /// Shows other keys. One that is down or still waits to be shown belongs to
+    /// neither side. After an error nothing has changed.
+    fn show_keys(&self, keys: KeyDisplay, at_ns: u64) -> Result<(), String>;
 }
 
 #[derive(Clone)]

@@ -317,6 +317,45 @@ fn off_and_on_again_at_once_forgets_what_was_held_and_what_waited() {
     assert!(bench.live_keys().is_empty());
 }
 
+/// The change is asked for at 200 ms and made at 400 ms.
+#[test]
+fn a_change_that_is_made_late_takes_back_what_showed_since_it_was_asked_for() {
+    for display in [KeyDisplay::All, KeyDisplay::Shortcuts] {
+        for read_before in [false, true] {
+            let mut bench = Bench::new(display);
+            bench.key(CTRL, Motion::Press, 10);
+            bench.tap(C, 100);
+            bench.tap(A, 250);
+            bench.look(400);
+            if read_before {
+                assert!(bench.live_keys().concat().contains("Ctrl+A"));
+            }
+            let switches = Switches(Arc::clone(&bench.core));
+            switches.show_keys(KeyDisplay::Off, 200 * MS).unwrap();
+            let live = bench.live_keys();
+            assert!(!live.concat().contains('A'), "{display:?} {}", live.len());
+            let texts = key_texts(&bench.finish(&CaptureClock::new(0)));
+            assert_eq!(texts, ["Ctrl+C"], "{display:?}");
+        }
+    }
+}
+
+#[test]
+fn a_reader_that_hangs_leaves_the_shown_keys_as_they_were() {
+    let bench = Bench::new(KeyDisplay::Shortcuts);
+    let switches = Switches(Arc::clone(&bench.core));
+    let mode = lock(&bench.core).mode.clone();
+    let held = lock(&bench.core);
+    let changed = std::thread::scope(|scope| {
+        let change = scope.spawn(|| switches.show_keys(KeyDisplay::Off, 10));
+        change.join().unwrap()
+    });
+    assert!(changed.unwrap_err().contains("does not answer"));
+    drop(held);
+    assert_eq!(mode.get(), KeyDisplay::Shortcuts);
+    assert_eq!(lock(&bench.core).display, KeyDisplay::Shortcuts);
+}
+
 #[test]
 fn a_change_during_a_pause_holds_once_it_goes_on() {
     for (before, after, shown) in [

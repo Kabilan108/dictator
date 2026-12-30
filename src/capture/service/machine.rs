@@ -116,7 +116,11 @@ pub enum Effect {
         at_ns: u64,
     },
     Draw(bool),
-    ShowKeys(KeyDisplay),
+    /// Answered with [`Machine::keys_shown`] if it worked.
+    ShowKeys {
+        keys: KeyDisplay,
+        at_ns: u64,
+    },
     /// Close the overlay and finish the movie; answered with
     /// [`Machine::stopped`]. Nothing after `at_ns` belongs in it.
     Finish {
@@ -331,6 +335,10 @@ impl Machine {
         self.keys_readable = readable;
     }
 
+    pub fn keys_shown(&mut self, keys: KeyDisplay) {
+        self.info.keys = keys;
+    }
+
     pub fn can_draw(&self) -> bool {
         self.info.preset != Preset::Meeting
     }
@@ -511,10 +519,7 @@ impl Machine {
                 keys: KeyDisplay::All,
             } => return Err("Typed text can only be chosen when a recording starts".to_string()),
             Command::ShowKeys { keys } if keys == self.info.keys => Vec::new(),
-            Command::ShowKeys { keys } => {
-                self.info.keys = keys;
-                vec![Effect::ShowKeys(keys)]
-            }
+            Command::ShowKeys { keys } => vec![Effect::ShowKeys { keys, at_ns }],
             Command::Rename { title } => {
                 let title = naming::safe_title(&title, &self.info.title);
                 self.outcome().map_or_else(Vec::new, |outcome| {
