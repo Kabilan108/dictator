@@ -1851,8 +1851,14 @@ mod tests {
             runtime.pointer_down(at[0], at[1]);
             std::thread::sleep(Duration::from_millis(if wait > 0.0 { 550 } else { 0 }));
             runtime.pointer_up(at[0], at[1]);
+            runtime.frame(0.016);
         }
-        assert!(commands(&mut shared.borrow_mut()).is_empty());
+        let mut stage = shared.borrow_mut();
+        assert!(commands(&mut stage).is_empty());
+        // Both presses arrived: another one is an answer.
+        let single = Click::single(monotonic_ns() + 600 * MS);
+        stage.bin_pressed(single);
+        assert_eq!(commands(&mut stage), [Command::Cancel]);
     }
 
     /// The press arrives when the next recording runs, and the picture under
