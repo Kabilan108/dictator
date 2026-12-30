@@ -52,13 +52,13 @@ impl Gate {
         self.cutoff.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Of `run`'s collector, or of any, while it reads.
-    pub fn switches(&self, run: Option<Run>) -> Option<Arc<dyn Switches>> {
+    /// Of `run`'s collector, or of any, while it reads, and whose it is.
+    pub fn switches(&self, run: Option<Run>) -> Option<(Run, Arc<dyn Switches>)> {
         let switches = self.switches.lock();
         let switches = switches.unwrap_or_else(PoisonError::into_inner);
         let is_wanted = |of: &Run| run.is_none_or(|run| run == *of);
         let of_run = switches.as_ref().filter(|(of, _)| is_wanted(of));
-        of_run.map(|(_, switches)| Arc::clone(switches))
+        of_run.map(|(run, switches)| (*run, Arc::clone(switches)))
     }
 
     fn set_collector(&self, collector: Option<(Run, &dyn Collecting)>) {
@@ -252,6 +252,9 @@ pub(super) struct Arrival {
     pub turn: Option<Turn>,
     /// No key shows until the engine has changed which do, or has refused to.
     pub shut: Option<Shut>,
+    /// Whose keys that shut. A change for any other recording would come too
+    /// late: keys of that one may have shown since the request.
+    pub shut_for: Option<Run>,
 }
 
 /// What a request may do to the clocks, and for whose recording if it is only
@@ -310,7 +313,8 @@ impl Door {
             Does::Show(asked_by) => self.input.gate.switches(asked_by),
             _ => None,
         };
-        let (shut, at_ns) = match switches.map(|switches| switches.key_gate().shut()) {
+        let shut_for = switches.as_ref().map(|(run, _)| *run);
+        let (shut, at_ns) = match switches.map(|(_, switches)| switches.key_gate().shut()) {
             Some((shut, at_ns)) => (Some(shut), at_ns),
             None => (None, monotonic_ns()),
         };
@@ -328,7 +332,15 @@ impl Door {
             hold,
             turn,
             shut,
+            shut_for,
         }));
+    }
+
+    #[cfg(test)]
+    pub fn before_the_collector_is_there(&self, during: impl FnOnce()) {
+        let switches = self.input.gate.switches.lock().unwrap().take();
+        during();
+        *self.input.gate.switches.lock().unwrap() = switches;
     }
 
     /// `run` is the recording an overlay belongs to; the socket's commands are
@@ -371,14 +383,14 @@ impl Door {
     /// What the overlay takes from the app. The input hears of it before this
     /// returns, because what is pressed next is already the overlay's.
     pub fn drawing(&self, run: Run, active: bool, pen: bool) {
-        if let Some(switches) = self.input.gate.switches(Some(run)) {
+        if let Some((_, switches)) = self.input.gate.switches(Some(run)) {
             switches.set_drawing(active, monotonic_ns());
         }
         self.send(Msg::Drawing(run, pen));
     }
 
     pub fn pointer_taken(&self, run: Run, taken: bool) {
-        if let Some(switches) = self.input.gate.switches(Some(run)) {
+        if let Some((_, switches)) = self.input.gate.switches(Some(run)) {
             switches.set_pointer_taken(taken, monotonic_ns());
         }
     }

@@ -121,6 +121,13 @@ struct KeyState {
     since_ns: Option<u64>,
 }
 
+impl KeyState {
+    fn reopen(&mut self, at_ns: u64) {
+        self.shut -= 1;
+        self.since_ns = self.since_ns.max(Some(at_ns));
+    }
+}
+
 impl KeyGate {
     pub(super) fn new(display: KeyDisplay) -> Self {
         let gate = Self::default();
@@ -146,10 +153,9 @@ impl KeyGate {
         monotonic_ns()
     }
 
+    #[cfg(test)]
     pub(super) fn reopen(&self, at_ns: u64) {
-        let mut state = self.lock();
-        state.shut -= 1;
-        state.since_ns = state.since_ns.max(Some(at_ns));
+        self.lock().reopen(at_ns);
     }
 
     pub(super) fn change(&self, display: KeyDisplay, at_ns: u64) {
@@ -194,7 +200,9 @@ pub struct Shut(KeyGate);
 
 impl Drop for Shut {
     fn drop(&mut self) {
-        self.0.reopen(monotonic_ns());
+        let mut state = self.0.lock();
+        // Only now: waiting for the lock is time in which it was still shut.
+        state.reopen(monotonic_ns());
     }
 }
 
@@ -373,6 +381,19 @@ mod tests {
         assert!(!cutoff.open() && !cutoff.passes(5 * MARGIN_NS));
         cutoff.pause(5 * MARGIN_NS);
         assert!(cutoff.open());
+    }
+
+    #[test]
+    fn a_key_from_before_the_gate_really_opens_is_void_however_long_that_takes() {
+        let gate = KeyGate::default();
+        let (shut, _) = gate.shut();
+        let busy = gate.lock();
+        let opening = std::thread::spawn(move || drop(shut));
+        std::thread::sleep(std::time::Duration::from_nanos(MARGIN_NS * 4));
+        let pressed_ns = monotonic_ns();
+        drop(busy);
+        opening.join().unwrap();
+        assert!(!gate.admits(pressed_ns));
     }
 
     /// Keys are published as fast as can be while another thread shuts the gate.

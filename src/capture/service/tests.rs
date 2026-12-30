@@ -754,6 +754,24 @@ fn a_change_that_is_refused_shows_nothing_meanwhile_and_keys_again_after() {
     assert!(!kept.concat().contains('A'), "{}", kept.len());
 }
 
+/// Its keys were not shut when the request came, so one may have shown since.
+#[test]
+fn a_change_from_before_the_keyboard_was_read_is_refused() {
+    let mut typing = Typing::new(KeyDisplay::Shortcuts);
+    let door = typing.overlay.door.clone();
+    typing.with_the_engine_still(|typing| {
+        door.before_the_collector_is_there(|| typing.show(KeyDisplay::Off));
+        assert_eq!(typing.chord(Keyboard::C), ["Ctrl+C"]);
+    });
+    // The engine is through with the first by the time it answers this one.
+    let keys = KeyDisplay::All;
+    assert!(typing.client.send(Command::ShowKeys { keys }).is_err());
+    assert_eq!(typing.shows(), KeyDisplay::Shortcuts);
+    let keys = KeyDisplay::Off;
+    typing.client.send(Command::ShowKeys { keys }).unwrap();
+    assert_eq!(typing.shows(), KeyDisplay::Off);
+}
+
 #[test]
 fn a_change_shuts_only_the_recording_it_is_for() {
     let mut typing = Typing::new(KeyDisplay::Shortcuts);

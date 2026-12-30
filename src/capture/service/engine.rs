@@ -472,6 +472,8 @@ impl Engine {
                 }
                 self.look_at_keys();
                 let asks_for_copy = command == Command::Copy;
+                let came_too_early = matches!(command, Command::ShowKeys { .. })
+                    && arrival.shut_for != Some(self.machine.run());
                 let now = Now {
                     monotonic_ns: arrival.at_ns,
                     local: Local::now(),
@@ -486,6 +488,9 @@ impl Engine {
                             }
                         }
                         return;
+                    }
+                    Ok(_) if came_too_early => {
+                        Err("The keyboard was not being read yet. Try again".to_string())
                     }
                     effects => effects,
                 };
@@ -745,6 +750,7 @@ impl Engine {
                 let switches = self.input.gate.switches(Some(run));
                 switches
                     .ok_or("The keyboard is not being read")?
+                    .1
                     .show_keys(keys, at_ns)?;
                 self.machine.keys_shown(keys);
                 // Saved with the next checkpoint: it only says what was shown.
