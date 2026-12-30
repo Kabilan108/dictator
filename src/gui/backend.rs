@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 
-use crate::cleanup::{CleanupSettings, CleanupStatus};
+use crate::cleanup::{CleanupSettings, CleanupStatus, NumberMode};
+use crate::glossary::{self, Entry};
 use crate::ipc::{Client, DaemonState};
 use crate::provider::{CheckOutcome, ProviderCheck};
 use crate::storage::{
@@ -141,14 +142,14 @@ pub struct ManagedSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Glossary {
     pub exists: bool,
-    pub terms: Vec<String>,
+    pub entries: Vec<Entry>,
 }
 
 impl Glossary {
-    fn from_stored(stored: Option<Vec<String>>) -> Self {
+    fn from_stored(stored: Option<Vec<Entry>>) -> Self {
         Self {
             exists: stored.is_some(),
-            terms: stored.unwrap_or_default(),
+            entries: stored.unwrap_or_default(),
         }
     }
 }
@@ -231,11 +232,20 @@ pub enum Request {
     Glossary,
     AddGlossaryTerm(String),
     RemoveGlossaryTerm(String),
-    /// Answered with [`Reply::Glossary`].
     RenameGlossaryTerm {
         from: String,
         to: String,
     },
+    AddAlias {
+        term: String,
+        alias: String,
+    },
+    RemoveAlias {
+        term: String,
+        alias: String,
+    },
+    NumberMode,
+    SetNumberMode(NumberMode),
     /// Answered with [`Reply::Cleanup`].
     Cleanup,
     /// Stores the switches in `runtime.json`; answered with
@@ -269,6 +279,17 @@ pub enum Reply {
     /// Kept apart from `Glossary` so the view clears its input only after a
     /// successful add.
     GlossaryAdded(Result<Glossary, String>),
+    GlossaryRenamed {
+        from: String,
+        to: String,
+        result: Result<Glossary, String>,
+    },
+    AliasAdded {
+        term: String,
+        alias: String,
+        result: Result<Glossary, String>,
+    },
+    NumberMode(Result<NumberMode, String>),
     /// Answers [`Request::Providers`] and [`Request::SetProvider`].
     Providers(Result<Vec<ProviderInfo>, String>),
     /// Answers [`Request::Cleanup`] and [`Request::SetCleanup`].
@@ -397,6 +418,10 @@ fn live_request_kind(request: &Request) -> LiveRequestKind {
         | Request::Glossary
         | Request::AddGlossaryTerm(_)
         | Request::RemoveGlossaryTerm(_)
+        | Request::AddAlias { .. }
+        | Request::RemoveAlias { .. }
+        | Request::NumberMode
+        | Request::SetNumberMode(_)
         | Request::Cleanup
         | Request::SetCleanup(_) => LiveRequestKind::Service,
         #[cfg(feature = "capture")]
@@ -463,7 +488,20 @@ fn failed_reply(request: Request, message: &str) -> Reply {
         }
         Request::Delete(_) => Reply::Deleted(Err(message.to_string())),
         Request::CheckConnection => Reply::Connection(Err(message.to_string())),
-        Request::Glossary | Request::RemoveGlossaryTerm(_) | Request::RenameGlossaryTerm { .. } => {
+        Request::NumberMode | Request::SetNumberMode(_) => {
+            Reply::NumberMode(Err(message.to_string()))
+        }
+        Request::RenameGlossaryTerm { from, to } => Reply::GlossaryRenamed {
+            from,
+            to,
+            result: Err(message.to_string()),
+        },
+        Request::AddAlias { term, alias } => Reply::AliasAdded {
+            term,
+            alias,
+            result: Err(message.to_string()),
+        },
+        Request::Glossary | Request::RemoveGlossaryTerm(_) | Request::RemoveAlias { .. } => {
             Reply::Glossary(Err(message.to_string()))
         }
         Request::AddGlossaryTerm(_) => Reply::GlossaryAdded(Err(message.to_string())),
@@ -801,24 +839,46 @@ fn handle_live_service(
             Reply::Connection(Ok(runtime.block_on(check_connection(fallback))))
         }
         Request::Glossary => Reply::Glossary(
-            crate::glossary::load(&crate::glossary::glossary_path())
+            glossary::load_entries(&glossary::glossary_path())
                 .map(Glossary::from_stored)
                 .map_err(|error| format!("{error:#}")),
         ),
         Request::AddGlossaryTerm(term) => Reply::GlossaryAdded(
-            crate::glossary::add(&crate::glossary::glossary_path(), &term)
+            glossary::add_entry(&glossary::glossary_path(), &term)
                 .map(|terms| Glossary::from_stored(Some(terms)))
                 .map_err(|error| format!("{error:#}")),
         ),
         Request::RemoveGlossaryTerm(term) => Reply::Glossary(
-            crate::glossary::remove(&crate::glossary::glossary_path(), &term)
+            glossary::remove_entry(&glossary::glossary_path(), &term)
                 .map(|terms| Glossary::from_stored(Some(terms)))
                 .map_err(|error| format!("{error:#}")),
         ),
-        Request::RenameGlossaryTerm { from, to } => Reply::Glossary(
-            crate::glossary::rename(&crate::glossary::glossary_path(), &from, &to)
-                .map(|terms| Glossary::from_stored(Some(terms)))
+        Request::RenameGlossaryTerm { from, to } => Reply::GlossaryRenamed {
+            result: glossary::rename_entry(&glossary::glossary_path(), &from, &to)
+                .map(|entries| Glossary::from_stored(Some(entries)))
                 .map_err(|error| format!("{error:#}")),
+            from,
+            to,
+        },
+        Request::AddAlias { term, alias } => Reply::AliasAdded {
+            result: glossary::add_alias(&glossary::glossary_path(), &term, &alias)
+                .map(|entries| Glossary::from_stored(Some(entries)))
+                .map_err(|error| format!("{error:#}")),
+            term,
+            alias,
+        },
+        Request::RemoveAlias { term, alias } => Reply::Glossary(
+            glossary::remove_alias(&glossary::glossary_path(), &term, &alias)
+                .map(|entries| Glossary::from_stored(Some(entries)))
+                .map_err(|error| format!("{error:#}")),
+        ),
+        Request::NumberMode => Reply::NumberMode(
+            crate::cleanup::load_number_mode(&crate::provider::runtime_path())
+                .map_err(|e| format!("{e:#}")),
+        ),
+        Request::SetNumberMode(mode) => Reply::NumberMode(
+            crate::cleanup::save_number_mode(&crate::provider::runtime_path(), mode)
+                .map_err(|e| format!("{e:#}")),
         ),
         Request::Cleanup => Reply::Cleanup(Ok(cleanup_status(runtime, &fallback.cleanup))),
         Request::SetCleanup(wanted) => Reply::Cleanup(
@@ -1181,7 +1241,18 @@ fn run_demo_worker(requests: Receiver<Request>, replies: Sender<Reply>) {
         .collect();
     let mut microphones = demo_microphones();
     let mut providers = demo_providers();
-    let mut glossary: Vec<String> = DEMO_GLOSSARY.map(str::to_string).to_vec();
+    let mut number_mode = NumberMode::default();
+    let mut glossary: Vec<Entry> = DEMO_GLOSSARY
+        .into_iter()
+        .map(|term| Entry {
+            term: term.to_string(),
+            aliases: match term {
+                "NixOS" => vec!["nix OS".into()],
+                "qEEG" => vec!["cue EEG".into(), "quantitative EEG".into()],
+                _ => vec![],
+            },
+        })
+        .collect();
     #[cfg(feature = "capture")]
     let mut capture = crate::capture::config::Loaded {
         settings: super::settings::capture::demo_settings(),
@@ -1393,17 +1464,34 @@ fn run_demo_worker(requests: Receiver<Request>, replies: Sender<Reply>) {
             })),
             Request::Glossary => Reply::Glossary(Ok(Glossary::from_stored(Some(glossary.clone())))),
             Request::AddGlossaryTerm(term) => Reply::GlossaryAdded(
-                crate::glossary::insert_term(&mut glossary, &term)
+                glossary::insert_entry(&mut glossary, &term)
                     .map(|()| Glossary::from_stored(Some(glossary.clone()))),
             ),
             Request::RemoveGlossaryTerm(term) => Reply::Glossary(
-                crate::glossary::delete_term(&mut glossary, &term)
+                glossary::delete_entry(&mut glossary, &term)
                     .map(|()| Glossary::from_stored(Some(glossary.clone()))),
             ),
-            Request::RenameGlossaryTerm { from, to } => Reply::Glossary(
-                crate::glossary::replace_term(&mut glossary, &from, &to)
+            Request::RenameGlossaryTerm { from, to } => Reply::GlossaryRenamed {
+                result: glossary::replace_entry(&mut glossary, &from, &to)
+                    .map(|()| Glossary::from_stored(Some(glossary.clone()))),
+                from,
+                to,
+            },
+            Request::AddAlias { term, alias } => Reply::AliasAdded {
+                result: glossary::insert_alias(&mut glossary, &term, &alias)
+                    .map(|()| Glossary::from_stored(Some(glossary.clone()))),
+                term,
+                alias,
+            },
+            Request::RemoveAlias { term, alias } => Reply::Glossary(
+                glossary::delete_alias(&mut glossary, &term, &alias)
                     .map(|()| Glossary::from_stored(Some(glossary.clone()))),
             ),
+            Request::NumberMode => Reply::NumberMode(Ok(number_mode)),
+            Request::SetNumberMode(mode) => {
+                number_mode = mode;
+                Reply::NumberMode(Ok(mode))
+            }
             Request::Cleanup => Reply::Cleanup(Ok(cleanup.clone())),
             Request::SetCleanup(wanted) => {
                 cleanup.enabled = wanted.enabled;
@@ -1428,10 +1516,10 @@ fn run_demo_worker(requests: Receiver<Request>, replies: Sender<Reply>) {
 const DEMO_GLOSSARY: [&str; 30] = [
     "Claude",
     "tmux",
-    "Sietch",
-    "home-manager",
+    "1Password",
+    "1Pass",
     "NixOS",
-    "PipeWire",
+    "qEEG",
     "Wayland",
     "niri",
     "Tailscale",
@@ -2029,7 +2117,10 @@ mod tests {
         let Reply::GlossaryAdded(Ok(added)) = reply_rx.recv().unwrap() else {
             panic!("expected an added glossary");
         };
-        assert_eq!(added.terms.last().map(String::as_str), Some("Arrakis"));
+        assert_eq!(
+            added.entries.last().map(|e| e.term.as_str()),
+            Some("Arrakis")
+        );
 
         request_tx
             .send(Request::AddGlossaryTerm("arrakis".into()))
@@ -2074,7 +2165,9 @@ mod tests {
         assert!(matches!(&replies[0], Reply::Providers(Err(error)) if error == "down"));
         assert!(matches!(&replies[1], Reply::Providers(Err(error)) if error == "down"));
         assert!(matches!(&replies[2], Reply::Microphones(Err(error)) if error == "down"));
-        assert!(matches!(&replies[3], Reply::Glossary(Err(error)) if error == "down"));
+        assert!(
+            matches!(&replies[3], Reply::GlossaryRenamed {result:Err(error),..} if error == "down")
+        );
     }
 
     #[test]
@@ -2288,9 +2381,16 @@ mod tests {
         let Reply::Glossary(Ok(initial)) = reply_rx.recv().unwrap() else {
             panic!("expected the glossary");
         };
-        assert_eq!(initial.terms.len(), 30);
+        assert_eq!(initial.entries.len(), 30);
         assert_eq!(
-            crate::glossary::sanitize(&initial.terms).1,
+            glossary::sanitize(
+                &initial
+                    .entries
+                    .iter()
+                    .map(|e| e.term.clone())
+                    .collect::<Vec<_>>()
+            )
+            .1,
             Vec::<String>::new()
         );
 
@@ -2300,11 +2400,15 @@ mod tests {
                 to: " Tmux ".into(),
             })
             .unwrap();
-        let Reply::Glossary(Ok(renamed)) = reply_rx.recv().unwrap() else {
+        let Reply::GlossaryRenamed {
+            result: Ok(renamed),
+            ..
+        } = reply_rx.recv().unwrap()
+        else {
             panic!("expected the glossary");
         };
-        assert_eq!(renamed.terms[1], "Tmux");
-        assert_eq!(renamed.terms.len(), initial.terms.len());
+        assert_eq!(renamed.entries[1].term, "Tmux");
+        assert_eq!(renamed.entries.len(), initial.entries.len());
 
         request_tx
             .send(Request::RenameGlossaryTerm {
@@ -2312,7 +2416,10 @@ mod tests {
                 to: "claude".into(),
             })
             .unwrap();
-        let Reply::Glossary(Err(error)) = reply_rx.recv().unwrap() else {
+        let Reply::GlossaryRenamed {
+            result: Err(error), ..
+        } = reply_rx.recv().unwrap()
+        else {
             panic!("expected a duplicate error");
         };
         assert_eq!(error, "\"claude\" is already in the glossary");

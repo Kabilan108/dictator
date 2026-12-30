@@ -50,6 +50,11 @@ line_icon!(
     ["M3 3v18h18", "M18 17V9", "M13 17V5", "M8 17v-3"]
 );
 line_icon!(
+    BOOK,
+    "dictator-book",
+    ["M5 3h14v18H5a2 2 0 0 1 0-4h14M3 19V5a2 2 0 0 1 2-2M8 8h7M8 12h4"]
+);
+line_icon!(
     SLIDERS,
     "dictator-sliders",
     [

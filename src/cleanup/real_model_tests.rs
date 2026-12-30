@@ -261,3 +261,57 @@ fn each_style_writes_the_tagged_text_its_own_way() {
         "{notes}"
     );
 }
+
+#[test]
+#[ignore = "needs DICTATOR_CLEANUP_MODEL_DIR pointing at the published schema-3 bundle"]
+fn formatted_versions_survive_cleanup_and_original_preserves_spoken_numbers() {
+    use crate::glossary::{Aliases, Entry};
+    let warm = Warm::new();
+    let aliases = Aliases::new(&[Entry {
+        term: "1Password".into(),
+        aliases: vec!["one password".into()],
+    }]);
+    let terms = ["1Password".to_owned()];
+    for model in [COHERE, WHISPER] {
+        let job = Job {
+            style: CleanupStyle::Prose,
+            model,
+            language: "",
+            glossary: &terms,
+        };
+        for (spoken, expected, mode) in [
+            (
+                "Use Python three twelve for this.",
+                "Python 3.12",
+                NumberMode::Technical,
+            ),
+            (
+                "Store it in one password.",
+                "1Password",
+                NumberMode::Technical,
+            ),
+            (
+                "Let's meet at two thirty tomorrow.",
+                "2:30",
+                NumberMode::Technical,
+            ),
+            (
+                "Let's meet at two thirty tomorrow.",
+                "two thirty",
+                NumberMode::Original,
+            ),
+            (
+                "Use Python three twelve for this.",
+                "Python three twelve",
+                NumberMode::Original,
+            ),
+        ] {
+            let formatted = format_text(spoken, &aliases, mode);
+            let text = warm
+                .cleaner
+                .clean_with_mode(&formatted, &job, mode)
+                .unwrap_or(formatted);
+            assert!(text.contains(expected), "{model}: {spoken:?} -> {text:?}");
+        }
+    }
+}

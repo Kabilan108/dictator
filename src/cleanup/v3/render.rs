@@ -202,11 +202,7 @@ pub(super) fn render(
         out.push_str(&sep);
         m += consumed;
     }
-    if decode.use_itn {
-        super::super::clock::format_text(&out)
-    } else {
-        out
-    }
+    out
 }
 
 #[cfg(test)]

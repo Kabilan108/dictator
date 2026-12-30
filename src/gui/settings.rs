@@ -1,6 +1,6 @@
 //! The Settings pane. What can change while the daemon runs is editable
 //! here: the transcription provider, transcript cleanup, the microphone
-//! order, the glossary and screen capture. The rest comes from `config.json` and is shown
+//! order, number formatting and screen capture. The rest comes from `config.json` and is shown
 //! read-only.
 //!
 //! Lists grow with the page instead of scrolling inside their card. Rune
@@ -8,10 +8,10 @@
 //! passes it on, so a nested list that slid under a resting pointer stopped
 //! the page from scrolling.
 
-use rune::{El, Key, KeyEvent, Tx, col, el, icon, row, text};
-use rune_kit::{ButtonVariant, ControlSize, SegmentedControl, State, Switch, TextInput};
+use rune::{El, Tx, col, el, icon, row, text};
+use rune_kit::{ButtonVariant, SegmentedControl, State, Switch};
 
-use crate::glossary::MAX_TERMS;
+use crate::cleanup::NumberMode;
 use crate::utils::CleanupStyle;
 
 use super::backend::{Microphone, ProviderInfo, Request};
@@ -21,7 +21,11 @@ use super::{Ui, describe_check, icons, logic};
 #[cfg(feature = "capture")]
 pub(super) mod capture;
 
-const CHIP_H: f32 = 28.0;
+const NUMBER_MODES: [(NumberMode, &str); 3] = [
+    (NumberMode::Original, "Original"),
+    (NumberMode::Technical, "Technical"),
+    (NumberMode::Always, "Always"),
+];
 const CLEANUP_STYLES: [(CleanupStyle, &str); 3] = [
     (CleanupStyle::Prose, "Prose"),
     (CleanupStyle::Casual, "Casual"),
@@ -36,9 +40,9 @@ pub(super) fn pane(ui: &Ui, p: Paint, _layer: &mut Vec<El>) -> (Vec<El>, El) {
         .pb(GUTTER)
         .gap(SECTION_GAP)
         .child(providers(ui, p))
+        .child(number_format(ui, p))
         .child(cleanup(ui, p))
-        .child(microphones(ui, p))
-        .child(glossary(ui, p));
+        .child(microphones(ui, p));
     #[cfg(feature = "capture")]
     let page = page.child(capture::section(ui, p));
     let page = page.child(daemon(ui, p));
@@ -85,6 +89,45 @@ fn providers(ui: &Ui, p: Paint) -> El {
     controls::section(p, "providers", "Transcription provider", None, body)
 }
 
+fn number_format(ui: &Ui, p: Paint) -> El {
+    let labels = NUMBER_MODES.map(|(_, label)| label);
+    let selected = NUMBER_MODES
+        .iter()
+        .position(|(mode, _)| *mode == ui.number_mode);
+    let control = SegmentedControl::new(&labels, selected)
+        .label("Number formatting")
+        .fit()
+        .on_pick(|ui: &mut Ui, index: usize, tx: &mut Tx| {
+            tx.instant();
+            ui.backend
+                .send(Request::SetNumberMode(NUMBER_MODES[index].0));
+        })
+        .build(p.k)
+        .key("mode");
+    let description = match ui.number_mode {
+        NumberMode::Original => "Keep numbers as the provider wrote them.",
+        NumberMode::Technical => {
+            "Use digits for references like PR 30 and Python 3.12. Keep ordinary counts in words."
+        }
+        NumberMode::Always => "Use digits for spoken numbers, including counts like 3 examples.",
+    };
+    let mut body = col().child(controls::setting_row(
+        p,
+        "numbers",
+        "English numbers",
+        Some(description),
+        control,
+    ));
+    if !ui.number_error.is_empty() {
+        body = body.child(
+            controls::note(p, "number-error", &ui.number_error, Tone::Bad)
+                .px(ROW_PX)
+                .pb(12.0),
+        );
+    }
+    controls::section(p, "number-format", "Number formatting", None, body)
+}
+
 fn cleanup(ui: &Ui, p: Paint) -> El {
     let settings = ui.cleanup_settings();
     let pending = ui.cleanup_pending > 0;
@@ -124,7 +167,7 @@ fn cleanup(ui: &Ui, p: Paint) -> El {
             "cleanup-enabled",
             "Clean up dictation",
             Some(
-                "Drops fillers, false starts and self-corrections, and writes numbers and times as digits, on this computer",
+                "Remove fillers, false starts and self-corrections on this computer. Aliases and number formatting work with cleanup off.",
             ),
             switch,
         ),
@@ -151,7 +194,7 @@ fn cleanup(ui: &Ui, p: Paint) -> El {
             .map(|status| {
                 (
                     format!(
-                        "Dictation is pasted as heard: {} ({})",
+                        "Cleanup unavailable: {} ({})",
                         status.problem, status.model_dir
                     ),
                     Tone::Neutral,
@@ -428,139 +471,6 @@ fn microphone_row(ui: &Ui, p: Paint, index: usize, microphone: &Microphone, in_u
                 .child(step("up", &icons::CHEVRON_UP, "Move up", -1))
                 .child(step("down", &icons::CHEVRON_DOWN, "Move down", 1))
                 .child(remove),
-        )
-}
-
-fn glossary(ui: &Ui, p: Paint) -> El {
-    let terms = ui
-        .glossary
-        .as_ref()
-        .map(|glossary| glossary.terms.as_slice())
-        .unwrap_or_default();
-    let send_vocabulary = ui
-        .active_provider()
-        .map_or(ui.backend.managed_settings.send_vocabulary, |provider| {
-            provider.send_vocabulary
-        });
-    let provider = ui
-        .active_provider()
-        .map_or(ui.backend.managed_settings.provider.as_str(), |provider| {
-            provider.name.as_str()
-        });
-
-    let input = TextInput::new(&ui.glossary_input)
-        .placeholder("Add a term, such as a name or a product")
-        .label("New glossary term")
-        .width(None)
-        .invalid(!ui.glossary_error.is_empty() && ui.term_edit.is_none())
-        .on_edit(|ui: &mut Ui| &mut ui.glossary_input)
-        .on_change(|ui: &mut Ui, _: &mut Tx| {
-            ui.glossary_error = logic::typing_glossary_error(&ui.glossary_input.text);
-        })
-        .on_submit(|ui: &mut Ui, _: &mut Tx| ui.add_glossary_term())
-        .build(p.k)
-        .key("glossary-input")
-        .grow(1.0)
-        .shrink();
-    let add = rune_kit::Button::new("Add")
-        .variant(ButtonVariant::Neutral)
-        .disabled(ui.glossary_input.text.trim().is_empty())
-        .on_press(|ui: &mut Ui| ui.add_glossary_term())
-        .build(p.k)
-        .key("glossary-add");
-
-    let mut body = col()
-        .px(ROW_PX)
-        .py(14.0)
-        .gap(12.0)
-        .child(row().gap(8.0).center_y().child(input).child(add));
-    if !ui.glossary_error.is_empty() {
-        body = body.child(controls::note(
-            p,
-            "glossary-error",
-            &ui.glossary_error,
-            Tone::Bad,
-        ));
-    }
-    if !terms.is_empty() {
-        let chips = row()
-            .key("terms")
-            .role("list")
-            .flex_wrap()
-            .gaps(6.0, 6.0)
-            .children(terms.iter().map(|term| chip(ui, p, term)));
-        body = body.child(chips);
-    }
-    for (index, message) in logic::glossary_notes(ui.glossary.as_ref(), send_vocabulary, provider)
-        .iter()
-        .enumerate()
-    {
-        body = body.child(controls::note(
-            p,
-            &format!("glossary-note-{index}"),
-            message,
-            Tone::Neutral,
-        ));
-    }
-    let count = text(format!("{} of {MAX_TERMS}", terms.len()))
-        .font(p.numeric(p.k.ty.small))
-        .color(p.faint());
-    controls::section(p, "glossary", "Glossary", Some(count), body)
-}
-
-/// One term. Pressing it edits it in place; the cross removes it.
-fn chip(ui: &Ui, p: Paint, term: &str) -> El {
-    if ui.term_edit.as_deref() == Some(term) {
-        return TextInput::new(&ui.term_field)
-            .label("Edit term")
-            .height(CHIP_H)
-            .width(Some(190.0))
-            .on_edit(|ui: &mut Ui| &mut ui.term_field)
-            .on_submit(|ui: &mut Ui, _: &mut Tx| ui.commit_term_edit())
-            .on_key(|ui: &mut Ui, event: &KeyEvent, _: &mut Tx| {
-                if event.key == Key::Escape {
-                    ui.term_edit = None;
-                    ui.glossary_error.clear();
-                    return true;
-                }
-                false
-            })
-            .build(p.k)
-            .key(format!("term-edit-{term}"));
-    }
-    let (edited, removed) = (term.to_string(), term.to_string());
-    row()
-        .key(format!("term-{term}"))
-        .role("listitem")
-        .h(CHIP_H)
-        .pl(10.0)
-        .pr(2.0)
-        .gap(2.0)
-        .center_y()
-        .radius(CHIP_H / 2.0)
-        .fill(p.k.c.layer_02)
-        .border(p.hair, p.k.c.border_muted)
-        .child(
-            text(term)
-                .key("label")
-                .font(p.k.ty.small_medium)
-                .color(p.text())
-                .cursor(rune::Cursor::Text)
-                .help("Edit")
-                .on_press(move |ui: &mut Ui| ui.begin_term_edit(&edited)),
-        )
-        .child(
-            rune_kit::IconButton::new(&icons::CLOSE)
-                .variant(rune_kit::IconButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .label(format!("Remove {term}"))
-                .on_press(move |ui: &mut Ui| {
-                    ui.term_edit = None;
-                    ui.backend
-                        .send(Request::RemoveGlossaryTerm(removed.clone()));
-                })
-                .build(p.k)
-                .key("remove"),
         )
 }
 

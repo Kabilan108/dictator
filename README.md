@@ -89,8 +89,9 @@ Hyprland), so it needs no window rule, and it follows the system's light or
 dark appearance.
 
 The Settings screen switches the transcription provider, turns transcript
-cleanup on or off and picks its style, orders and forgets microphones, and edits
-the glossary; each change applies to the next recording with no restart. The remaining daemon configuration is shown read-only. Microphone
+cleanup on or off, sets the writing style and number format, and manages microphones.
+The Glossary tab lets you edit terms, add spoken aliases and test a sentence.
+Changes apply to the next recording without a restart. The remaining daemon configuration is shown read-only. Microphone
 priorities live in a separate app-owned preferences file; Home Manager's
 `config.json` is never rewritten by the GUI. Discovery retains disconnected
 devices and their order, appends new devices, and resolves an input when a new
@@ -514,7 +515,9 @@ nohup dictator daemon > /dev/null 2>&1 &
 | `mic resume` | Reopen the warm microphone after `mic release` |
 | `transcripts` | Manage transcript history |
 | `retry [AUDIO_FILE]` | Retry the latest failed transcription or a saved WAV file |
-| `glossary list` | Print the vocabulary glossary, one term per line |
+| `glossary list [--aliases]` | Print preferred spellings, optionally with their spoken aliases |
+| `glossary add-alias <TERM> <ALIAS>` | Accept a local spoken form for an existing term |
+| `glossary remove-alias <TERM> <ALIAS>` | Stop replacing that spoken form |
 | `glossary add <TERM>` | Add a term to the glossary; quote terms with spaces |
 | `glossary remove <TERM>` | Remove a term, ignoring case |
 | `glossary rename <FROM> <TO>` | Replace a term in place, keeping its position |
@@ -653,6 +656,24 @@ The `notifications` field controls desktop notifications:
 | `"errors_only"` | Notify only when an operation fails |
 | `"off"` | Disable desktop notifications |
 
+### Number formatting
+
+Choose **Number formatting** in Settings. Dictator formats English references
+locally in live previews, the final paste and retries, even with cleanup off.
+The daemon reads the choice and accepted aliases when each recording or retry starts.
+
+| Mode | Result |
+|---|---|
+| Original | Keep the provider's number formatting, including spoken versions, times and units. Accepted aliases still apply. |
+| Technical (default) | Write "PR thirty" as "PR 30", "port eight thousand eighty" as "port 8080" and "Python three twelve" as "Python 3.12". Leave ordinary counts like "three examples" alone. |
+| Always | Also write ordinary cardinal numbers as digits, such as "3 examples". |
+
+Technical looks for labels such as PR, issue, step, section and version.
+It skips ambiguous phrases like "review PR one more time". With Technical or
+Always, optional cleanup can also format spoken times and measurements.
+The app stores a nondefault choice as `"number_mode": "original"` or
+`"number_mode": "always"` in `runtime.json`. Existing history stays unchanged.
+
 ### Transcript cleanup
 
 Before it pastes, the daemon cleans up the transcript on your machine with [Hex Cleanup Tagger v3.1](https://github.com/anomalyco/hex) (Apache-2.0 weights, ~27 MB zip / ~35 MB unpacked; MIT-licensed Rust decoder by Christopher Langton). It drops fillers, false starts and self-corrections, so "Send the report on Tuesday, no wait, Wednesday." becomes "Send the report on Wednesday." It writes spoken times and numbers as digits ("at two thirty" becomes "at 2:30") and joins glossary terms the provider split ("Cloud sync" becomes "CloudSync"). It never removes glossary terms, negations, digits or code. The model only knows English, so turn cleanup off if you dictate in another language.
@@ -676,15 +697,36 @@ The tagger gets `<style:casual>` for `casual` and `<style:prose>` otherwise. The
 
 Parakeet models transcribe without punctuation, so for a model whose name contains `parakeet`, cleanup punctuates the text. Other models punctuate as they go, and cleanup only adjusts punctuation that is already there or that its own deletions disturbed.
 
-The daemon loads the model in the background when a recording starts, which takes about 0.3 s, and frees it after 5 minutes unused or when you turn cleanup off. A warm run takes a few milliseconds. A transcript waits at most 1 s for a loaded model and 3 s for one still loading. If the model is late, missing or fails, the daemon pastes the words as heard, with no style applied.
+The daemon loads the model in the background when a recording starts, which takes about 0.3 s, and frees it after 5 minutes unused or when you turn cleanup off. A warm run takes a few milliseconds. A transcript waits at most 1 s for a loaded model and 3 s for one still loading. If the model is late, missing or fails, the daemon keeps local alias and number formatting and skips the style pass.
 
-When cleanup changes a transcript, history keeps both texts. Revision 0 holds the words as heard and revision 1, the current one, holds the cleaned text. History marks a recording as edited only after you change it yourself.
+When local formatting or cleanup changes a transcript, history keeps both texts. Revision 0 holds the words as heard and revision 1, the current one, holds the cleaned text. History marks a recording as edited only after you change it yourself.
 
 The daemon reads the model from `DICTATOR_CLEANUP_MODEL_DIR`, then `cleanup.model_dir`, then `$XDG_DATA_HOME/dictator/models/cleanup-v3`. The Home Manager module points `DICTATOR_CLEANUP_MODEL_DIR` at the flake's `cleanup-model` package for the service and your session. Without Nix, unpack [the release bundle](https://github.com/anomalyco/hex/releases/download/model-cleanup-tagger-3/HexCleanupTagger-3-onnx.zip) so that `runtime.json`, `tokenizer.json` and `cleanup_tagger_v3.int8.onnx` sit directly in that folder.
 
 ### Vocabulary glossary
 
-[siren](https://github.com/Kabilan108/siren) can boost the spelling of a list of terms: names, tools, jargon. Dictator keeps that list in `$XDG_DATA_HOME/dictator/glossary.json` (default `~/.local/share/dictator/glossary.json`), outside the config directory, so you can edit it while Home Manager owns `config.json`. Edit it from the Glossary section of the desktop app's settings or with `dictator glossary add|remove|rename|list`:
+[siren](https://github.com/Kabilan108/siren) can boost the spelling of a list of terms: names, tools, jargon. Dictator keeps that list in `$XDG_DATA_HOME/dictator/glossary.json` (default `~/.local/share/dictator/glossary.json`), outside the config directory, so you can edit it while Home Manager owns `config.json`. Open **Glossary** in the sidebar. Click a row to expand it. Double-click its name or press F2 on the focused row to rename it. Enter saves and Escape cancels.
+
+Select a suggested alias to accept it, or enter a phrase of your own. Only
+accepted aliases take effect. **Try a sentence** shows how aliases and number
+formatting affect text before the optional cleanup model runs. Matching ignores
+case and uses whole phrases. If you accept "one password", literal uses such as
+"one password per account" also match. Remove that alias to undo the rule.
+
+For an existing lowercase entry, the equivalent CLI commands are
+
+```sh
+dictator glossary rename 1password 1Password
+dictator glossary add-alias 1Password "one password"
+dictator glossary list --aliases
+```
+
+Aliases stay local. Providers that accept vocabulary receive only the preferred
+spellings. Saving the first alias switches the file to version 2, with an
+`entries` array of objects such as `{"term":"1Password","aliases":["one password"]}`.
+Older clients cannot read this format. Removing the last alias returns the file
+to version 1. Existing term-only files keep their original format.
+
 
 ```json
 {
