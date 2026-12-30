@@ -29,6 +29,7 @@ use super::geometry::Area;
 use super::keys::{Fit, Keys};
 use super::marks;
 use super::opening::{Opened, Opening};
+use super::raised::Raised;
 use super::spring::MAX_STEP;
 use super::strip::{Click, Press};
 use super::toolbar::{COLORS, EDGE_GAP, Face, Reading, SURFACE, TALLEST, Toolbar};
@@ -149,6 +150,7 @@ pub struct Stage {
     news: u64,
     news_at: f64,
     pub(super) toolbar: Option<Toolbar>,
+    pub(super) raised: Raised,
     /// The connector name of the output the toolbar goes on. Any output will
     /// do when it is not one.
     pub(super) shown_on: String,
@@ -330,6 +332,7 @@ impl Stage {
             state: self.state.take(),
             news: self.news,
             news_at: self.news_at,
+            raised: std::mem::take(&mut self.raised),
             ledger,
             link: self.link.take(),
             opening: std::mem::take(&mut self.opening),
@@ -402,7 +405,36 @@ impl Stage {
             self.shown_on.clone_from(&state.output);
         }
         self.toolbar = Some(Toolbar::new(state.run));
+        self.raise_toolbar();
+    }
+
+    fn raise_toolbar(&mut self) {
+        self.raised.ask();
         self.surface.push(Surface::ShowToolbar);
+    }
+
+    /// The toolbar's surface is on screen, as asked for the `ask`th time.
+    pub(super) fn toolbar_seen(&mut self, ask: u64, now_ns: u64) {
+        self.raised.seen(ask, seconds(now_ns));
+    }
+
+    /// The toolbar's surface is not on screen. Says whether it is not asked for
+    /// again.
+    pub(super) fn toolbar_lost(&mut self, ask: u64, now_ns: u64) -> bool {
+        let wanted = |toolbar: &Toolbar| !toolbar.leaving();
+        if !self.toolbar.as_ref().is_some_and(wanted) {
+            return false;
+        }
+        self.hover_toolbar(false, now_ns);
+        self.raised.lost(ask, seconds(now_ns))
+    }
+
+    /// Outputs came or went. `gone` is whether the toolbar's is among them.
+    pub(super) fn displays_changed(&mut self, gone: bool, now_ns: u64) {
+        if gone {
+            self.toolbar_lost(self.raised.asks(), now_ns);
+        }
+        self.raised.hope(seconds(now_ns));
     }
 
     fn is_recording(&self) -> bool {
@@ -517,6 +549,9 @@ impl Stage {
             self.news_at = seconds(now_ns);
         }
         self.state = Some(state.clone());
+        if was != Some(state.phase) {
+            self.raised.hope(seconds(now_ns));
+        }
         if self.opening.pending() && !matches!(state.phase, Phase::Recording | Phase::Paused) {
             self.finish(now_ns);
         }
@@ -988,6 +1023,12 @@ impl Stage {
         {
             self.close();
         }
+        let staying = |toolbar: &Toolbar| !toolbar.leaving();
+        if self.toolbar.as_ref().is_some_and(staying)
+            && self.raised.again().is_some_and(|at| now >= at)
+        {
+            self.raise_toolbar();
+        }
         let face = self.face();
         let told = self.telling(now_ns);
         let news = told != self.toolbar_drew;
@@ -996,7 +1037,8 @@ impl Stage {
             return Step::at(news, false, None, now);
         };
         let moving = toolbar.step(face, &reading, now);
-        let next = toolbar.deadline(&reading);
+        let next = [toolbar.deadline(&reading), self.raised.again()];
+        let next = next.into_iter().flatten().reduce(f64::min);
         let due = self.toolbar_due.is_some_and(|due| now >= due);
         let changed = moving || self.toolbar_moved || due || news;
         self.toolbar_moved = moving;
@@ -1057,7 +1099,7 @@ impl Stage {
             can_give_up: self.state.as_ref().is_some_and(|state| {
                 state.phase == Phase::Processing && state.actions.contains(&Action::Cancel)
             }),
-            news_at: self.news_at,
+            news_at: self.raised.since().map(|seen| seen.max(self.news_at)),
             ..Reading::default()
         };
         let Some(session) = &self.session else {
@@ -1449,6 +1491,9 @@ mod tests {
 
     fn both(stage: &mut Stage, ms: u64) -> [Step; 2] {
         let now_ns = START + ms * MS;
+        if stage.surface.contains(&Surface::ShowToolbar) {
+            stage.toolbar_seen(stage.raised.asks(), now_ns);
+        }
         [stage.step(now_ns), stage.step_toolbar(now_ns)]
     }
 
@@ -1787,6 +1832,65 @@ mod tests {
         rest(&mut stage, 31_900, 33_000);
         assert_eq!(commands(&mut stage), [Command::Dismiss]);
         assert!(stage.toolbar.is_none());
+    }
+
+    #[test]
+    fn a_toolbar_that_is_lost_comes_back_on_its_own() {
+        let mut stage = recording(REGION);
+        stage.hover_toolbar(true, START + 1_000 * MS);
+        let ask = stage.raised.asks();
+        assert!(!stage.toolbar_lost(ask, START + 1_100 * MS));
+        assert_eq!(stage.out.last(), Some(&Output::PointerTaken(false)));
+        let step = stage.step_toolbar(START + 1_100 * MS);
+        assert_eq!(stage.surface, [Surface::ShowToolbar]);
+        assert!(step.wake.is_some());
+        // Told twice of the same loss.
+        assert!(!stage.toolbar_lost(ask, START + 1_110 * MS));
+        stage.surface.clear();
+        stage.step_toolbar(START + 1_200 * MS);
+        assert!(stage.surface.is_empty());
+    }
+
+    /// It would be gone, and its result dismissed, before anyone saw it.
+    #[test]
+    fn a_card_counts_its_seconds_from_when_it_is_seen() {
+        let mut stage = recording(REGION);
+        stage.finish(START + 1_000 * MS);
+        state(&mut stage, Phase::Done, 1_000);
+        rest(&mut stage, 1_000, 2_000);
+        stage.displays_changed(true, START + 2_000 * MS);
+        for ms in (2_000..30_000).step_by(100) {
+            stage.step_toolbar(START + ms * MS);
+        }
+        assert!(commands(&mut stage).is_empty(), "nobody saw it");
+        stage.toolbar_seen(stage.raised.asks(), START + 30_000 * MS);
+        for ms in (30_000..39_900).step_by(100) {
+            stage.step_toolbar(START + ms * MS);
+        }
+        assert!(commands(&mut stage).is_empty());
+        stage.step_toolbar(START + 40_100 * MS);
+        assert_eq!(commands(&mut stage), [Command::Dismiss]);
+    }
+
+    /// Until something changes, and a new phase is such a thing.
+    #[test]
+    fn a_toolbar_that_never_comes_up_is_given_up_on() {
+        let mut stage = recording(REGION);
+        let fail = |stage: &mut Stage, from: u64| {
+            stage.surface.clear();
+            for ms in (from..from + 5_000).step_by(50) {
+                stage.toolbar_lost(stage.raised.asks(), START + ms * MS);
+                stage.step_toolbar(START + ms * MS);
+            }
+            let shows = |request: &&Surface| **request == Surface::ShowToolbar;
+            stage.surface.iter().filter(shows).count()
+        };
+        assert_eq!(fail(&mut stage, 1_000), 3);
+        assert_eq!(fail(&mut stage, 6_000), 0);
+        state(&mut stage, Phase::Paused, 11_000);
+        assert!(fail(&mut stage, 11_000) > 0);
+        stage.displays_changed(false, START + 16_000 * MS);
+        assert!(fail(&mut stage, 16_000) > 0);
     }
 
     #[test]

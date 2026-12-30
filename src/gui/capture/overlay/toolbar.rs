@@ -117,8 +117,9 @@ pub(super) struct Reading {
     pub(super) fraction: Option<f32>,
     /// There is an annotation under way to give up on.
     pub(super) can_give_up: bool,
-    /// When something last happened to the finished recording.
-    pub(super) news_at: f64,
+    /// When something last happened to the finished recording that could be
+    /// seen; `None` while nothing can.
+    pub(super) news_at: Option<f64>,
     /// The screen's width in points, once known.
     pub(super) screen: Option<f32>,
 }
@@ -248,7 +249,8 @@ impl Toolbar {
     /// When the card goes by itself.
     pub(super) fn leaves_at(&self, reading: &Reading) -> Option<f64> {
         let passes = self.face().is_some_and(Face::passes) && !self.over && !self.leaving();
-        passes.then(|| (reading.news_at + STAYS).max(self.stirred + LINGERS))
+        let news_at = reading.news_at.filter(|_| passes)?;
+        Some((news_at + STAYS).max(self.stirred + LINGERS))
     }
 
     /// Moves on and says whether anything still moves.

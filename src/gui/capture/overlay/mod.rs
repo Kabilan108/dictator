@@ -26,6 +26,7 @@ mod ink;
 mod keys;
 mod marks;
 mod opening;
+mod raised;
 pub mod scenes;
 mod spring;
 mod stage;
@@ -36,8 +37,8 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use rune::{
-    Align, Availability, DisplayTarget, KeyPolicy, OverlayHandle, OverlayInput, OverlayLevel,
-    OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Tx,
+    Align, Availability, DisplayEvent, DisplayTarget, KeyPolicy, OverlayHandle, OverlayInput,
+    OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Tx,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -359,9 +360,10 @@ fn carry_out(stage: &mut Stage) {
             Surface::Show => link.ink.show(),
             Surface::Hide => link.ink.hide(),
             Surface::ShowToolbar => {
-                let display = display_named(&stage.shown_on);
-                link.toolbar.set_display(display.unwrap_or_default());
+                let display = toolbar_display(&mut stage.shown_on);
+                link.toolbar.set_display(display);
                 link.toolbar.show();
+                follow_toolbar(&link.toolbar, stage.raised.asks());
             }
             Surface::HideToolbar => link.toolbar.hide(),
         }
@@ -370,6 +372,66 @@ fn carry_out(stage: &mut Stage) {
         // Nobody listens any more once the service is shutting down.
         let _ = link.output.send(event);
     }
+}
+
+/// Where the toolbar goes: the output with this name, or another when that one
+/// is gone, whose name then takes its place. The compositor chooses when nobody
+/// said where.
+fn toolbar_display(name: &mut String) -> DisplayTarget {
+    if name.is_empty() {
+        return DisplayTarget::default();
+    }
+    display_named(name).unwrap_or_else(|_| {
+        let other = rune::displays()
+            .into_iter()
+            .find_map(|display| Some((display.name?, display.id?)));
+        other.map_or_else(DisplayTarget::default, |(other, id)| {
+            *name = other;
+            DisplayTarget::Id(id)
+        })
+    })
+}
+
+/// Hears whether the toolbar came up, as asked for the `ask`th time.
+fn follow_toolbar(toolbar: &OverlayHandle<Shared>, ask: u64) {
+    toolbar.after_presented(move |shared, outcome, tx| {
+        if outcome.is_presented() {
+            shared.act(|stage, now_ns| stage.toolbar_seen(ask, now_ns));
+            tx.request_poll();
+        }
+    });
+    let handle = toolbar.clone();
+    toolbar.after_committed(move |_, outcome, _| {
+        if outcome.is_not_committed() {
+            // Rune records why a surface failed after it says this.
+            let toolbar = handle.clone();
+            handle.update_if(move |shared, tx| {
+                let gone = shared.act(|stage, _| !is_connected(&stage.shown_on));
+                if gone || toolbar.availability() == Availability::Unavailable {
+                    lose_toolbar(shared, Some(ask), tx);
+                }
+                false
+            });
+        }
+    });
+}
+
+/// `ask` is `None` for the surface as it is now.
+fn lose_toolbar(shared: &Shared, ask: Option<u64>, tx: &mut Tx) {
+    let given_up = shared.act(|stage, now_ns| {
+        let given_up = stage.toolbar_lost(ask.unwrap_or(stage.raised.asks()), now_ns);
+        carry_out(stage);
+        given_up
+    });
+    if given_up {
+        tracing::warn!("the capture toolbar cannot be shown; stop with `dictator-capture stop`");
+    }
+    tx.request_poll();
+}
+
+/// A name nobody gave could be any output's, so only its absence is certain.
+fn is_connected(name: &str) -> bool {
+    !name.is_empty() && display_named(name).is_ok()
 }
 
 /// The display with this connector name. Anywhere else the overlay would frame
@@ -425,6 +487,21 @@ pub fn install<S: 'static>(
                 input: OverlayInput::Regions,
                 prewarm: true,
                 ..OverlayOptions::default()
+            })
+            .on_availability(|shared, availability, tx| {
+                if availability == Availability::Unavailable {
+                    lose_toolbar(shared, None, tx);
+                }
+            })
+            // An unplugged output takes the surface with it, and nothing else
+            // says so.
+            .on_displays(|shared, event, _, tx| {
+                let removed = matches!(event, DisplayEvent::Removed(_));
+                shared.act(|stage, now_ns| {
+                    let gone = removed && !is_connected(&stage.shown_on);
+                    stage.displays_changed(gone, now_ns);
+                });
+                tx.request_poll();
             })
             .release_gpu_when_hidden()
             .poll(|shared, _, tx| poll(shared, Stage::step_toolbar, tx)),
