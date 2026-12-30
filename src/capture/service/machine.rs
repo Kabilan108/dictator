@@ -77,6 +77,16 @@ impl After {
     }
 }
 
+/// What to copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Copied {
+    Link(String),
+    /// The bundle's files, or its summary where only text can go.
+    Bundle(PathBuf),
+    /// The file, or its path.
+    Movie(PathBuf),
+}
+
 /// Everything a job may need, taken when it starts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JobContext {
@@ -127,7 +137,7 @@ pub enum Effect {
     },
     /// `current` is false for a job whose recording was already dismissed.
     Copy {
-        text: String,
+        what: Copied,
         current: bool,
     },
     Rename {
@@ -152,7 +162,6 @@ pub struct JobOutput {
 pub struct Recovered {
     pub info: Info,
     pub result: CaptureResult,
-    pub clipboard: Option<String>,
     /// Hand it to the meeting command, which had not been run.
     pub meeting: bool,
     /// The meeting command had been started and nobody knows how it ended.
@@ -176,7 +185,6 @@ enum HandOff {
 #[derive(Debug, Default)]
 struct Outcome {
     result: CaptureResult,
-    clipboard: Option<String>,
     movie_present: bool,
     hand_off: HandOff,
     job: Option<(JobId, Job)>,
@@ -185,6 +193,20 @@ struct Outcome {
 impl Outcome {
     fn job_running(&self) -> bool {
         matches!(&self.job, Some((_, job)) if job.phase == JobPhase::Running)
+    }
+
+    fn copied(&self) -> Copied {
+        let CaptureResult {
+            url,
+            bundle,
+            recording,
+            ..
+        } = &self.result;
+        match (url, bundle) {
+            (Some(url), _) => Copied::Link(url.clone()),
+            (None, Some(bundle)) => Copied::Bundle(bundle.clone()),
+            (None, None) => Copied::Movie(recording.clone()),
+        }
     }
 }
 
@@ -387,7 +409,7 @@ impl Machine {
                 Some(outcome) => (
                     outcome.movie_present
                         || (action == Action::Copy
-                            && (outcome.clipboard.is_some() || outcome.result.url.is_some())),
+                            && !matches!(outcome.copied(), Copied::Movie(_))),
                     "The recording is no longer where it was saved",
                 ),
             },
@@ -453,14 +475,8 @@ impl Machine {
             Command::Publish => self.start_job(JobKind::Publish),
             Command::Meeting => self.start_job(JobKind::Meeting),
             Command::Copy => self.outcome().map_or_else(Vec::new, |outcome| {
-                let text = outcome
-                    .result
-                    .url
-                    .clone()
-                    .or_else(|| outcome.clipboard.clone())
-                    .unwrap_or_else(|| outcome.result.recording.display().to_string());
                 vec![Effect::Copy {
-                    text,
+                    what: outcome.copied(),
                     current: true,
                 }]
             }),
@@ -798,16 +814,16 @@ impl Machine {
                 vec![Effect::Analyse]
             }
             After::Keep => {
-                self.done(result, None);
+                self.done(result);
                 vec![Effect::Settle]
             }
             After::Meeting if self.info.tracks.is_empty() => {
                 self.warn(NO_SOUND.to_string());
-                self.done(result, None);
+                self.done(result);
                 vec![Effect::Settle]
             }
             After::Meeting => {
-                self.done(result, None);
+                self.done(result);
                 self.start_job(JobKind::Meeting)
             }
         }
@@ -842,15 +858,15 @@ impl Machine {
         // cost nothing more and is already on disk.
         match analysed {
             Ok(output) => {
-                result.bundle = Some(output.bundle);
+                result.bundle = Some(output.bundle.clone());
                 for warning in output.warnings {
                     self.warn(warning);
                 }
-                self.done(result, Some(output.clipboard.clone()));
+                self.done(result);
                 vec![
                     Effect::Settle,
                     Effect::Copy {
-                        text: output.clipboard,
+                        what: Copied::Bundle(output.bundle),
                         current: true,
                     },
                 ]
@@ -861,16 +877,15 @@ impl Machine {
                 } else {
                     format!("The bundle could not be built: {error}")
                 });
-                self.done(result, None);
+                self.done(result);
                 vec![Effect::Settle]
             }
         }
     }
 
-    fn done(&mut self, result: CaptureResult, clipboard: Option<String>) {
+    fn done(&mut self, result: CaptureResult) {
         self.stage = Stage::Done(Box::new(Outcome {
             result,
-            clipboard,
             movie_present: true,
             hand_off: HandOff::Open,
             job: None,
@@ -946,9 +961,9 @@ impl Machine {
                 }
             }
         }
-        url.map_or_else(Vec::new, |text| {
+        url.map_or_else(Vec::new, |url| {
             vec![Effect::Copy {
-                text,
+                what: Copied::Link(url),
                 current: is_current,
             }]
         })
@@ -986,7 +1001,7 @@ impl Machine {
             self.reset();
             self.info = recovered.info;
             self.warnings.extend(recovered.result.warning.clone());
-            self.done(recovered.result, recovered.clipboard);
+            self.done(recovered.result);
             if let Stage::Done(outcome) = &mut self.stage
                 && recovered.maybe_handed_off
             {

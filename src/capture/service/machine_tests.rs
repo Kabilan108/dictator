@@ -47,7 +47,6 @@ fn movie() -> Result<(Movie, PathBuf, u64), String> {
 fn bundle() -> Result<PipelineOutput, String> {
     Ok(PipelineOutput {
         bundle: "/captures/1.capture".into(),
-        clipboard: "summary".into(),
         warnings: Vec::new(),
     })
 }
@@ -652,7 +651,7 @@ fn a_published_link_is_copied_even_after_a_dismissal() {
     };
     let copy = |current| {
         [Effect::Copy {
-            text: "https://x.test/1".into(),
+            what: Copied::Link("https://x.test/1".into()),
             current,
         }]
     };
@@ -675,13 +674,15 @@ fn a_published_link_is_copied_even_after_a_dismissal() {
 }
 
 #[test]
-fn copying_prefers_the_link_then_the_text_then_the_path() {
+fn copying_prefers_the_link_then_the_bundle_then_the_movie() {
     let copied = |mut machine: Machine| match &machine.command(Command::Copy, at(0)).unwrap()[..] {
-        [Effect::Copy { text, .. }] => text.clone(),
+        [Effect::Copy { what, .. }] => what.clone(),
         other => panic!("{other:?}"),
     };
-    assert_eq!(copied(done(Preset::Record)), "/rec/demo.mp4");
-    assert_eq!(copied(done(Preset::Annotate)), "summary");
+    let movie = Copied::Movie("/rec/demo.mp4".into());
+    assert_eq!(copied(done(Preset::Record)), movie);
+    let bundle = Copied::Bundle("/captures/1.capture".into());
+    assert_eq!(copied(done(Preset::Annotate)), bundle);
 
     let mut machine = done(Preset::Annotate);
     machine.copied(Err("no display".into()));
@@ -704,7 +705,6 @@ fn a_recovered_recording_shows_only_when_nothing_else_does() {
             warning: Some("Recovered".into()),
             ..CaptureResult::default()
         },
-        clipboard: None,
         meeting,
         maybe_handed_off: false,
     };

@@ -250,7 +250,6 @@ pub struct PipelineInput {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PipelineOutput {
     pub bundle: PathBuf,
-    pub clipboard: String,
     pub warnings: Vec<String>,
 }
 
@@ -265,6 +264,9 @@ pub trait Pipeline: Send + Sync {
     /// The bundle in `folder`, if it was finished.
     fn finished(&self, folder: &Path) -> Option<PipelineOutput>;
 
+    /// What to copy for the finished bundle in `folder`.
+    fn clip(&self, folder: &Path) -> Result<Clip, String>;
+
     /// Builds the bundle. When `cancel` fires, remove what was written and
     /// return any error.
     fn run(
@@ -275,8 +277,17 @@ pub trait Pipeline: Send + Sync {
     ) -> Result<PipelineOutput, String>;
 }
 
+/// One offer on the clipboard. It can hold shown keys, so it has no `Debug`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Clip {
+    pub text: String,
+    /// What a program that takes files gets instead of the text.
+    pub files: Vec<PathBuf>,
+}
+
 /// The clipboard and the default apps.
 pub trait Desktop: Send + Sync {
-    fn copy(&self, text: &str) -> Result<(), String>;
+    /// Returns once it is on the clipboard, which it is not after an error.
+    fn copy(&self, clip: Clip) -> Result<(), String>;
     fn open(&self, path: &Path) -> Result<(), String>;
 }

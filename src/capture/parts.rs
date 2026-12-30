@@ -14,8 +14,8 @@ use super::protocol::Progress;
 use super::recorder::{self, Event, Options, Outputs};
 use super::service::machine::ended_early_because;
 use super::service::ports::{
-    Movie, OnDeath, Pipeline, PipelineInput, PipelineOutput, Recorder, Recording, RecordingSpec,
-    Unrecovered,
+    Clip, Movie, OnDeath, Pipeline, PipelineInput, PipelineOutput, Recorder, Recording,
+    RecordingSpec, Unrecovered,
 };
 use crate::audio::WhisperClient;
 
@@ -316,7 +316,6 @@ impl Bundles {
         }
         Ok(PipelineOutput {
             bundle: built.dir,
-            clipboard: built.clipboard,
             warnings,
         })
     }
@@ -384,9 +383,16 @@ impl Pipeline for Bundles {
     fn finished(&self, folder: &Path) -> Option<PipelineOutput> {
         let bundle = bundle::Bundle::open(folder).ok()?;
         Some(PipelineOutput {
-            clipboard: bundle::agent_text(&bundle.annotation, &bundle.dir),
             bundle: bundle.dir,
             warnings: Vec::new(),
+        })
+    }
+
+    fn clip(&self, folder: &Path) -> Result<Clip, String> {
+        let bundle = bundle::Bundle::open(folder).map_err(sentence)?;
+        Ok(Clip {
+            files: bundle.attachments().map_err(sentence)?,
+            text: bundle::agent_text(&bundle.annotation, &bundle.dir),
         })
     }
 

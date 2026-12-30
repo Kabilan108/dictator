@@ -564,10 +564,6 @@ pub fn annotation() -> Annotation {
     TEMPLATE.built.annotation.clone()
 }
 
-pub fn clipboard() -> &'static str {
-    &TEMPLATE.built.clipboard
-}
-
 fn write_files(files: &[(PathBuf, Vec<u8>)], dir: &Path) {
     for (name, bytes) in files {
         let path = dir.join(name);

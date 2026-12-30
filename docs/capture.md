@@ -154,8 +154,9 @@ files 0600:
 
 ```text
 annotation.json     {"formatVersion":1,"annotation":{…}}, renamed into place last
-summary.md          what the clipboard text is built from
+summary.md          what was said and done, for an agent anywhere
 contact-sheet.png   every keyframe in order, numbered
+details.zip         frames/ and, up to 40 MB, recording.mp4, for the clipboard
 frames/             keyframes, cropped when auto-crop applies
 frames-full/        uncropped keyframes, only when cropped
 recording.mp4

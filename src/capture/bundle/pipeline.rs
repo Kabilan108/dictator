@@ -16,9 +16,10 @@ use tracing::{error, warn};
 use super::canvas::{Canvas, encode_png, resized};
 use super::marks::numbered;
 use super::render::{Badges, MarkBadge, Sheet, in_corner, stamp_frame};
+use super::share::{pack, shared_movie};
 use super::source::Movie;
 use super::store::{CONTACT_SHEET, SUMMARY, adopt, private_subdir, publish, write_private};
-use super::summary::{agent_text, summary_markdown};
+use super::summary::summary_markdown;
 use super::transcript::{Narrator, missing};
 use crate::capture::analysis::{
     Analysis, CANDIDATE_EDGE, CANDIDATE_INTERVAL_MS, Candidates, Options, analyse, crop_frame,
@@ -60,8 +61,6 @@ pub struct Tools<'a> {
 pub struct Built {
     pub dir: PathBuf,
     pub annotation: Annotation,
-    /// The text to put on the clipboard.
-    pub clipboard: String,
     /// What was left out and why, ready to show.
     pub warnings: Vec<String>,
 }
@@ -226,12 +225,15 @@ pub(super) fn save(
     step("Saving", None);
     write_private(
         &dir.join(SUMMARY),
-        summary_markdown(&annotation, &dir).as_bytes(),
+        summary_markdown(&annotation, shared_movie(&dir, &annotation)).as_bytes(),
     )?;
+    // Whoever hands the files over tries again, and says why there is none.
+    if let Err(error) = pack(&dir, &annotation) {
+        warn!(err = %format!("{error:#}"), "the capture's files were not packed");
+    }
     ensure!(!cancel.is_cancelled(), "cancelled");
     publish(&dir, &annotation)?;
     Ok(Built {
-        clipboard: agent_text(&annotation, &dir),
         annotation,
         dir,
         warnings,
@@ -490,6 +492,7 @@ mod tests {
     use super::super::mock::{Provider, Reply};
     use super::super::render::MODEL_MAX_EDGE;
     use super::super::speech::tests::wav;
+    use super::super::summary::agent_text;
     use super::super::{Bundle, Focus, Library, MovieInfo, ZoomOptions, zoom};
     use super::*;
 
@@ -526,6 +529,7 @@ mod tests {
 
         let bundle = Bundle::open(&built.dir).unwrap();
         let annotation = &bundle.annotation;
+        let text = agent_text(annotation, &bundle.dir);
         assert_eq!(*annotation, built.annotation);
         assert_eq!(annotation.transcript.source, "mock");
         assert!(built.dir.ends_with(format!("{}.capture", annotation.id)));
@@ -533,16 +537,16 @@ mod tests {
         for mark in &annotation.marks {
             assert!(bundle.file(mark.frame.as_ref().unwrap()).is_ok());
             assert!(
-                built.clipboard.contains(&mark.description),
-                "{}\n{}",
-                mark.description,
-                built.clipboard
+                text.contains(&mark.description),
+                "{}\n{text}",
+                mark.description
             );
         }
         let mut expected: Vec<String> = [
             "annotation.json",
             "audio.wav",
             "contact-sheet.png",
+            "details.zip",
             "recording.mp4",
             "summary.md",
         ]
@@ -558,7 +562,7 @@ mod tests {
         assert_eq!(files(&built.dir), expected);
         let sheet = bundle.image("contact-sheet.png").unwrap();
         assert!(sheet.width.max(sheet.height) <= MODEL_MAX_EDGE);
-        assert!(built.clipboard.contains("“The save button is tiny,"));
+        assert!(text.contains("“The save button is tiny,"));
         for zoomed in ["0:03", "0:07.8", "wrong total"] {
             let sheet = zoom(&bundle, &Screen, Focus::At(zoomed), ZoomOptions::default());
             assert!(sheet.unwrap().path.is_file());
@@ -660,23 +664,17 @@ mod tests {
         assert!(!format!("{no_words:?}").contains("sk-live"));
         assert_eq!(no_words.warnings.len(), 1, "{:?}", no_words.warnings);
         assert!(!no_words.annotation.keyframes.is_empty());
-        assert!(
-            no_words
-                .clipboard
-                .contains("No transcript: the provider refused the API key")
-        );
+        let text = |built: &Built| agent_text(&built.annotation, &built.dir);
+        assert!(text(&no_words).contains("No transcript: the provider refused the API key"));
 
         let no_video = run(&Broken, Reply::ok(r#"{"text":"look here"}"#));
         assert_eq!(no_video.warnings.len(), 1, "{:?}", no_video.warnings);
         assert!(no_video.annotation.keyframes.is_empty());
         assert_eq!(no_video.annotation.marks.len(), 3);
         assert!(no_video.annotation.marks.iter().all(|m| m.frame.is_none()));
-        assert!(
-            no_video.clipboard.contains("look"),
-            "{}",
-            no_video.clipboard
-        );
-        assert!(no_video.clipboard.contains("clicked in Firefox"));
+        let text = text(&no_video);
+        assert!(text.contains("look"), "{text}");
+        assert!(text.contains("clicked in Firefox"));
 
         assert_eq!(library.captures().count(), 2);
         let steps = steps.into_inner().unwrap();

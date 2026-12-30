@@ -77,7 +77,7 @@ pub struct Script {
     pub calls: Vec<String>,
     pub session: Option<Session>,
     pub had_provider: bool,
-    pub clipboard: String,
+    pub clipboard: Clip,
     pub on_death: Option<OnDeath>,
     pub overlay_handle: Option<ServiceHandle>,
     pub phases: Vec<Phase>,
@@ -526,8 +526,14 @@ impl Pipeline for Fakes {
     fn finished(&self, folder: &Path) -> Option<PipelineOutput> {
         self.script().bundle_finished.then(|| PipelineOutput {
             bundle: folder.to_path_buf(),
-            clipboard: "finished before".into(),
             warnings: Vec::new(),
+        })
+    }
+
+    fn clip(&self, folder: &Path) -> Result<Clip, String> {
+        Ok(Clip {
+            text: "summary".into(),
+            files: vec![folder.join("summary.md")],
         })
     }
 
@@ -551,14 +557,13 @@ impl Pipeline for Fakes {
         self.call("pipeline");
         Ok(PipelineOutput {
             bundle: input.bundle,
-            clipboard: "summary".into(),
             warnings: Vec::new(),
         })
     }
 }
 
 impl Desktop for Fakes {
-    fn copy(&self, text: &str) -> Result<(), String> {
+    fn copy(&self, clip: Clip) -> Result<(), String> {
         self.block();
         let (how, takes) = {
             let script = self.script();
@@ -566,7 +571,7 @@ impl Desktop for Fakes {
         };
         std::thread::sleep(takes);
         act(how, "copy", None)?;
-        self.script().clipboard = text.to_string();
+        self.script().clipboard = clip;
         Ok(())
     }
 

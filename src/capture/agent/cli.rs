@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::capture::bundle::{
     Bundle, DEFAULT_FRAMES, Focus, Library, Movie, ZoomOptions, agent_text, format_clock,
-    header_target, mark_entries, parse_clock_ms, summary_markdown, zoom,
+    header_target, local_summary, mark_entries, parse_clock_ms, zoom,
 };
 
 #[derive(Subcommand, Debug)]
@@ -155,7 +155,7 @@ fn output(command: &AgentCommand, library: &Library, movie: &dyn Movie) -> Resul
                 (true, false) if entries.is_empty() => Ok("No marks\n".into()),
                 (true, false) => Ok(entries.iter().map(|e| e.line() + "\n").collect()),
                 (false, true) => pretty(&bundle.manifest),
-                (false, false) => Ok(summary_markdown(&bundle.annotation, &bundle.dir)),
+                (false, false) => Ok(local_summary(&bundle.annotation, &bundle.dir)),
             }
         }
         AgentCommand::Zoom(args) => {
@@ -268,7 +268,7 @@ fn details(bundle: &Bundle) -> Value {
     let annotation = &bundle.annotation;
     let path = |name: &str| bundle.file(name).ok();
     let mut value = listing(bundle);
-    value["summary"] = json!(summary_markdown(annotation, &bundle.dir));
+    value["summary"] = json!(local_summary(annotation, &bundle.dir));
     value["contact_sheet"] = json!(path(&annotation.contact_sheet));
     value["video"] = json!(annotation.video.as_deref().and_then(path));
     value["frames"] = annotation

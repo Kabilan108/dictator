@@ -19,13 +19,13 @@ use super::jobs::{self, Failure};
 use super::journal::{Content, Entry, Journals, Reached};
 use super::lane::{Calls, Lane, Watchdog};
 use super::machine::{
-    After, Effect, Info, JobContext, JobId, JobOutput, Machine, NO_SOUND, Now, Recovered, Run,
-    UNFINISHED, sentences, tracks_in,
+    After, Copied, Effect, Info, JobContext, JobId, JobOutput, Machine, NO_SOUND, Now, Recovered,
+    Run, UNFINISHED, sentences, tracks_in,
 };
 use super::naming;
 use super::ports::{
-    Collected, InputSetup, Movie, Overlay, OverlaySetup, Parts, Picked, PipelineInput,
-    PipelineOutput, Recorder, Recording, RecordingSpec, Unrecovered,
+    Clip, Collected, InputSetup, Movie, Overlay, OverlaySetup, Parts, Picked, Pipeline,
+    PipelineInput, PipelineOutput, Recorder, Recording, RecordingSpec, Unrecovered,
 };
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::config::{Sources, Stamp};
@@ -47,6 +47,8 @@ const LAST_CALL: Duration = Duration::from_secs(5);
 const SLOW_DISK_BYTES_PER_SECOND: u64 = 20_000_000;
 /// How long the overlay waits to hear about the clipboard.
 pub(super) const COPY_PATIENCE: Duration = Duration::from_secs(2);
+/// How long a bundle's files may take, with a zip to make for an old one.
+const GATHER_LIMIT: Duration = Duration::from_secs(20);
 /// How long a new recording waits for the last one's overlay to go.
 const CLEAR_LIMIT: Duration = Duration::from_secs(3);
 const MAX_RECOVERIES: u32 = 2;
@@ -462,8 +464,8 @@ impl Engine {
                     // Whether it worked is known only once it is done.
                     Ok(effects) if asks_for_copy => {
                         for effect in effects {
-                            if let Effect::Copy { text, current } = effect {
-                                self.copy(text, current, Some(answer));
+                            if let Effect::Copy { what, current } = effect {
+                                self.copy(what, current, Some(answer));
                                 return;
                             }
                         }
@@ -636,12 +638,25 @@ impl Engine {
         result
     }
 
-    fn copy(&mut self, text: String, current: bool, answer: Option<Answer>) {
+    fn copy(&mut self, what: Copied, current: bool, answer: Option<Answer>) {
         let run = self.machine.run();
         let desktop = Arc::clone(&self.parts.desktop);
+        let pipeline = Arc::clone(&self.parts.pipeline);
         self.work(
             "capture-copy",
-            move || desktop.copy(&text),
+            move || {
+                desktop.copy(match what {
+                    Copied::Link(text) => Clip {
+                        text,
+                        ..Clip::default()
+                    },
+                    Copied::Bundle(folder) => gathered(pipeline, folder)?,
+                    Copied::Movie(movie) => Clip {
+                        text: movie.display().to_string(),
+                        files: vec![movie],
+                    },
+                })
+            },
             move |copied| Msg::Copied(run, current, copied, answer),
         );
     }
@@ -725,12 +740,12 @@ impl Engine {
             }
             Effect::Settle => self.settle(),
             Effect::Job { id, kind, context } => self.job(id, kind, context),
-            Effect::Copy { text, current } => {
+            Effect::Copy { what, current } => {
                 let ending = self.on_screen.as_ref().map(|state| state.phase) != Some(Phase::Done);
                 if current && ending {
                     self.awaits_copy = Some(Instant::now() + COPY_PATIENCE);
                 }
-                self.copy(text, current, None);
+                self.copy(what, current, None);
             }
             Effect::Rename { from, title } => {
                 let renamed = naming::rename_unique(&from, &title)
@@ -1687,6 +1702,17 @@ impl Scene {
     }
 }
 
+/// A bundle's files, unless the disk they are on does not answer.
+fn gathered(pipeline: Arc<dyn Pipeline>, folder: PathBuf) -> Result<Clip, String> {
+    let (tell, told) = channel();
+    std::thread::Builder::new()
+        .name("capture-gather".into())
+        .spawn(move || tell.send(attempt(|| pipeline.clip(&folder))))
+        .map_err(|error| format!("No thread could be started: {error}"))?;
+    told.recv_timeout(GATHER_LIMIT)
+        .unwrap_or_else(|_| Err("its files could not be read in time".to_string()))
+}
+
 /// Runs a part's code; a panic in it is an error like any other.
 fn attempt<T>(step: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(step))
@@ -1711,7 +1737,7 @@ fn located(spec: &RecordingSpec, movie: Movie) -> Result<(Movie, PathBuf, u64), 
 /// Notes the bundle's folder before anything can be built in it.
 fn pipeline_input(
     entry: &mut Entry,
-    pipeline: &dyn super::ports::Pipeline,
+    pipeline: &dyn Pipeline,
     provider: Result<crate::utils::Config, String>,
 ) -> Result<PipelineInput, String> {
     let bundle = match &entry.journal.bundle {
@@ -1875,7 +1901,6 @@ fn recover(
         parts.pipeline.clear_unfinished(folder);
     }
     let mut bundle = None;
-    let mut clipboard = None;
     entry.journal.attempts += 1;
     let counted = entry.save();
     if entry.journal.after == After::Bundle {
@@ -1905,7 +1930,6 @@ fn recover(
         match built {
             Ok(output) => {
                 bundle = Some(output.bundle);
-                clipboard = Some(output.clipboard);
                 warnings.extend(output.warnings);
             }
             Err(_) if cancel.is_cancelled() => {
@@ -1955,7 +1979,6 @@ fn recover(
             url: None,
             warning: Some(sentences(&warnings)),
         },
-        clipboard,
         meeting,
         maybe_handed_off: entry.journal.reached == Reached::HandingOff,
     };

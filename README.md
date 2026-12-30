@@ -103,8 +103,9 @@ the local acceptance checks and remaining platform limits.
 `dictator-capture`, in the same package as the desktop app, records the screen
 and lets you draw on it while you talk. When you stop, it writes a movie and a
 folder a coding agent can read: what you said, what you clicked, drew and
-switched to, and pictures of each moment. The summary goes to the clipboard,
-ready to paste.
+switched to, and pictures of each moment. These go to the clipboard: paste them
+into a chat, which gets the files, or into a terminal, which gets the summary
+and where the files are.
 
 It needs niri, `/dev/input` access for clicks and keys (the `input` group), and
 a GPU encoder for smooth recording: NVENC or VA-API, with x264 as the fallback.
@@ -120,7 +121,7 @@ dictator-capture stop
 
 | Preset | Microphone | Desktop sound | Afterwards |
 |---|---|---|---|
-| `annotate` | on | off | Movie, agent folder, summary on the clipboard |
+| `annotate` | on | off | Movie, agent folder, its files on the clipboard |
 | `record` | off | off | Movie |
 | `meeting` | on | on | Movie, handed to `meeting_command` |
 

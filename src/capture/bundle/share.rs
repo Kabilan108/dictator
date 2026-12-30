@@ -1,0 +1,158 @@
+//! The files an agent gets, for a chat to upload to wherever its agent runs:
+//! `summary.md`, the contact sheet, and a zip with everything else.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use zip::CompressionMethod;
+use zip::write::{SimpleFileOptions, ZipWriter};
+
+use super::store::{Bundle, SUMMARY, inside, open_plain, stage_with, sync_folder};
+use crate::capture::model::Annotation;
+
+pub const DETAILS: &str = "details.zip";
+/// A larger movie is left out, because chats refuse large files.
+const MOVIE_LIMIT: u64 = 40_000_000;
+
+/// The movie's name, if it goes into the zip.
+pub(super) fn shared_movie<'a>(dir: &Path, annotation: &'a Annotation) -> Option<&'a str> {
+    let name = annotation.video.as_deref()?;
+    let file = inside(dir, name).ok()?.metadata().ok()?;
+    (file.is_file() && file.len() <= MOVIE_LIMIT).then_some(name)
+}
+
+/// Writes the zip, unless there is nothing to put in it.
+pub(super) fn pack(dir: &Path, annotation: &Annotation) -> Result<()> {
+    let keyframes = annotation.keyframes.iter().map(|k| k.file.as_str());
+    let is_there = |name: &&str| inside(dir, name).is_ok_and(|path| path.is_file());
+    let names: Vec<&str> = keyframes
+        .chain(shared_movie(dir, annotation))
+        .filter(is_there)
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    // Pictures and movies are compressed already.
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .unix_permissions(0o600);
+    stage_with(&dir.join(DETAILS), |file| {
+        let mut zip = ZipWriter::new(file);
+        for name in names {
+            let mut from = open_plain(&inside(dir, name)?)?;
+            zip.start_file(name, options)?;
+            io::copy(&mut from, &mut zip).with_context(|| format!("could not pack {name}"))?;
+        }
+        zip.finish()?;
+        Ok(())
+    })?
+    .replace()?;
+    sync_folder(dir)
+}
+
+impl Bundle {
+    /// The files to hand over. The zip is made for a bundle that has none,
+    /// from before there was one.
+    pub fn attachments(&self) -> Result<Vec<PathBuf>> {
+        if self.file(DETAILS).is_err() {
+            pack(&self.dir, &self.annotation)?;
+        }
+        let named = [SUMMARY, &self.annotation.contact_sheet, DETAILS];
+        Ok(named
+            .into_iter()
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| self.file(name).ok())
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::super::fixture;
+    use super::*;
+
+    fn contents(path: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        (0..zip.len())
+            .map(|index| {
+                let mut entry = zip.by_index(index).unwrap();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                (entry.name().unwrap().into_owned(), bytes)
+            })
+            .collect()
+    }
+
+    fn names(files: &[PathBuf]) -> Vec<&str> {
+        let names = files.iter().map(|file| file.file_name().unwrap());
+        names.map(|name| name.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_zip_has_every_keyframe_and_a_movie_that_is_not_too_large() {
+        let (_root, bundle) = fixture::on_disk();
+        let files = bundle.attachments().unwrap();
+        assert_eq!(names(&files), [SUMMARY, "contact-sheet.png", DETAILS]);
+        let packed = contents(&files[2]);
+        let mut expected: Vec<String> = (1..=5)
+            .map(|index| format!("frames/frame-{index:02}.png"))
+            .collect();
+        expected.push("recording.mp4".into());
+        let packed_names: Vec<&String> = packed.iter().map(|(name, _)| name).collect();
+        assert_eq!(packed_names, expected.iter().collect::<Vec<_>>());
+        for (name, bytes) in &packed {
+            assert_eq!(*bytes, std::fs::read(bundle.dir.join(name)).unwrap());
+        }
+
+        let movie = File::options()
+            .write(true)
+            .open(bundle.dir.join("recording.mp4"))
+            .unwrap();
+        for (length, included) in [(MOVIE_LIMIT, true), (MOVIE_LIMIT + 1, false)] {
+            movie.set_len(length).unwrap();
+            let shared = shared_movie(&bundle.dir, &bundle.annotation);
+            assert_eq!(shared.is_some(), included, "{length}");
+        }
+        pack(&bundle.dir, &bundle.annotation).unwrap();
+        assert_eq!(contents(&files[2]).len(), 5);
+        let bundle = Bundle::open(&bundle.dir).unwrap();
+        let summary = std::fs::read_to_string(bundle.dir.join(SUMMARY)).unwrap();
+        assert!(!summary.contains("recording.mp4"), "{summary}");
+    }
+
+    #[test]
+    fn a_bundle_from_before_the_zip_gets_one_and_a_summary_without_paths() {
+        let (_root, bundle) = fixture::on_disk();
+        std::fs::remove_file(bundle.dir.join(DETAILS)).unwrap();
+        let old = format!("[dictator-capture 0:12 · {}]\n", bundle.dir.display());
+        std::fs::write(bundle.dir.join(SUMMARY), old).unwrap();
+
+        let files = Bundle::open(&bundle.dir).unwrap().attachments().unwrap();
+        assert_eq!(names(&files), [SUMMARY, "contact-sheet.png", DETAILS]);
+        let mode = files[2].metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let summary = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(!summary.contains(bundle.dir.to_str().unwrap()), "{summary}");
+    }
+
+    #[test]
+    fn what_a_bundle_does_not_have_is_not_handed_over() {
+        let (_root, mut bundle) = fixture::on_disk();
+        std::fs::remove_file(bundle.dir.join(DETAILS)).unwrap();
+        bundle
+            .update(|annotation| {
+                annotation.keyframes.clear();
+                annotation.contact_sheet.clear();
+                annotation.video = None;
+            })
+            .unwrap();
+        assert_eq!(names(&bundle.attachments().unwrap()), [SUMMARY]);
+        let summary = std::fs::read_to_string(bundle.dir.join(SUMMARY)).unwrap();
+        assert!(!summary.contains(DETAILS), "{summary}");
+    }
+}

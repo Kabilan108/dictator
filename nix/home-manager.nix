@@ -86,7 +86,6 @@ let
     (lib.makeBinPath (
       [
         pkgs.pulseaudio
-        pkgs.wl-clipboard
         pkgs.xdg-utils
         pkgs.systemd
       ]

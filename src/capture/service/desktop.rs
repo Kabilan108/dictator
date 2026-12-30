@@ -1,23 +1,26 @@
 //! The Wayland clipboard and the default apps.
 
-use std::io::Write;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use super::ports::Desktop;
+use super::clipboard::{self, Form};
+use super::ports::{Clip, Desktop};
+use crate::capture::input::display_path;
 
 /// Its failure has to be known before the overlay shows the ending.
 const COPY_LIMIT: Duration = Duration::from_millis(1500);
 const _: () = assert!(COPY_LIMIT.as_millis() < super::engine::COPY_PATIENCE.as_millis());
 
-/// `wl-copy` and `xdg-open`.
+/// The compositor of the session, and `xdg-open`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SessionDesktop;
 
 impl Desktop for SessionDesktop {
-    fn copy(&self, text: &str) -> Result<(), String> {
-        copy_with("wl-copy", text, COPY_LIMIT)
+    fn copy(&self, clip: Clip) -> Result<(), String> {
+        let display = display_path().ok_or("there is no Wayland session")?;
+        clipboard::offer(&display, forms(clip), COPY_LIMIT)
     }
 
     fn open(&self, path: &Path) -> Result<(), String> {
@@ -43,78 +46,89 @@ impl Desktop for SessionDesktop {
     }
 }
 
-/// `wl-copy` leaves a child behind that serves the clipboard. It inherits the
-/// output pipes and the process group, so neither may be waited on or killed.
-fn copy_with(program: &str, text: &str, limit: Duration) -> Result<(), String> {
-    let mut child = Command::new(program)
-        .args(["--type", "text/plain;charset=utf-8"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("{program} could not be run: {error}"))?;
-    let stdin = child.stdin.take();
-    let text = text.to_string();
-    // Written from a thread because a program that never reads would block it.
-    std::thread::spawn(move || stdin.map(|mut stdin| stdin.write_all(text.as_bytes())));
-    let deadline = Instant::now() + limit;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("{program} failed ({status})")),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
+/// Files first: a program that takes several forms often takes the first.
+fn forms(clip: Clip) -> Vec<Form> {
+    let files = (!clip.files.is_empty()).then(|| ("text/uri-list", uri_list(&clip.files)));
+    let text = clip.text.into_bytes();
+    files
+        .into_iter()
+        .chain([
+            ("text/plain;charset=utf-8", text.clone()),
+            ("text/plain", text),
+        ])
+        .collect()
+}
+
+/// One `file://` URI on each line, as RFC 2483 has it.
+fn uri_list(files: &[PathBuf]) -> Vec<u8> {
+    let mut list = String::new();
+    for file in files {
+        list.push_str("file://");
+        for &byte in file.as_os_str().as_bytes() {
+            match byte {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => {
+                    list.push(char::from(byte));
+                }
+                _ => list.push_str(&format!("%{byte:02X}")),
             }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{program} did not answer"));
-            }
-            Err(error) => return Err(format!("{program} failed: {error}")),
         }
+        list.push_str("\r\n");
     }
+    list.into_bytes()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
-    fn script(dir: &Path, body: &str) -> String {
-        let path = dir.join("copy");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.display().to_string()
-    }
-
-    /// A process that another test is forking can still have the script open.
-    fn copy(program: &str, text: &str, limit: Duration) -> Result<(), String> {
-        loop {
-            match copy_with(program, text, limit) {
-                Err(error) if error.contains("Text file busy") => {}
-                copied => return copied,
-            }
-        }
-    }
-
     #[test]
-    fn copying_waits_for_neither_the_server_it_leaves_nor_a_stuck_program() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out");
-        let program = script(
-            dir.path(),
-            &format!("cat > '{}'\nsleep 3 &\nexit 0", out.display()),
+    fn files_are_offered_as_uris_that_any_name_survives() {
+        let clip = Clip {
+            text: "héllo".into(),
+            files: vec!["/a b/50% é#?.png".into(), "/x/details.zip".into()],
+        };
+        let offered = forms(clip);
+        let mimes: Vec<&str> = offered.iter().map(|(mime, _)| *mime).collect();
+        assert_eq!(
+            mimes,
+            ["text/uri-list", "text/plain;charset=utf-8", "text/plain"]
         );
-        let started = Instant::now();
-        copy(&program, "héllo", Duration::from_secs(2)).unwrap();
-        assert_eq!(std::fs::read_to_string(out).unwrap(), "héllo");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            std::str::from_utf8(&offered[0].1).unwrap(),
+            "file:///a%20b/50%25%20%C3%A9%23%3F.png\r\nfile:///x/details.zip\r\n"
+        );
+        assert!(
+            offered[1..]
+                .iter()
+                .all(|(_, text)| text == "héllo".as_bytes())
+        );
 
-        let large = "x".repeat(1 << 20);
-        let program = script(dir.path(), "exec sleep 3");
-        let error = copy(&program, &large, Duration::from_millis(100)).unwrap_err();
-        assert!(error.contains("did not answer"), "{error}");
-        assert!(copy_with("/nonexistent/wl-copy", "", COPY_LIMIT).is_err());
+        let link = Clip {
+            text: "https://x.test".into(),
+            ..Clip::default()
+        };
+        assert_eq!(forms(link).len(), 2, "a link is no file");
+    }
+
+    /// Stays for `DICTATOR_CLIPBOARD_SECONDS`, for pasting into real programs.
+    #[test]
+    #[ignore = "sets the clipboard of the session it runs in"]
+    fn a_bundle_with_a_long_summary_on_a_real_clipboard() {
+        use crate::capture::bundle::fixture;
+        use crate::capture::parts::Bundles;
+        use crate::capture::service::ports::Pipeline;
+
+        let (_root, library, dir) = fixture::library();
+        let mut bundle = library.latest().unwrap();
+        let said = "a long story ".repeat(20_000);
+        bundle
+            .update(|annotation| annotation.keyframes[0].said = Some(said))
+            .unwrap();
+        let clip = Bundles::new(library).clip(&dir).unwrap();
+        println!("{} bytes of text, {:?}", clip.text.len(), clip.files);
+        SessionDesktop.copy(clip).unwrap();
+        let seconds = std::env::var("DICTATOR_CLIPBOARD_SECONDS");
+        let seconds = seconds.map_or(0, |seconds| seconds.parse().unwrap());
+        std::thread::sleep(Duration::from_secs(seconds));
     }
 }

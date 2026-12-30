@@ -11,6 +11,7 @@
 //! - [`ui`]: the channel to the overlay and picker on the main thread
 //! - `socket`, [`client`], [`cli`]: how everyone else talks to it
 //! - [`journal`]: what survives a crash
+//! - `clipboard`: offering files and text on the Wayland clipboard
 //! - [`jobs`]: the publish and meeting commands
 
 use std::fs::{File, OpenOptions};
@@ -44,6 +45,7 @@ use crate::ipc::unix_socket::ensure_private_socket_parent;
 
 pub mod cli;
 pub mod client;
+mod clipboard;
 pub mod desktop;
 mod engine;
 mod gate;

@@ -93,6 +93,16 @@ A meeting command may print `{"recording":"/new/path.mp4","job_id":"…"}` when 
 moved the file. A publish command prints the link, as `{"url":"…"}` or on a line
 of its own, and the link is copied.
 
+## The clipboard
+
+The service sets the clipboard itself, through `ext-data-control-v1`, and hands
+out what it copied until something else is copied. Nothing else needs to be
+installed for it, and what was copied is gone once the service ends.
+
+`copied` in a result is true only when the compositor has taken the offer. It
+has 1.5 seconds for that. A bundle made before there was a `details.zip` gets
+one the first time it is copied.
+
 ## Locking and sleep
 
 Locking the session or suspending pauses a recording, meetings included. It

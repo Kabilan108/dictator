@@ -168,7 +168,9 @@ fn an_annotation_goes_from_start_to_a_copied_bundle() {
     assert!(warning.contains("There is no transcript"), "{warning}");
 
     let script = fakes.script();
-    assert_eq!(script.clipboard, "summary");
+    assert_eq!(script.clipboard.text, "summary");
+    let files = [result.bundle.unwrap().join("summary.md")];
+    assert_eq!(script.clipboard.files, files);
     assert!(!script.had_provider);
     let session = script.session.as_ref().unwrap();
     assert_eq!(session.strokes, [stroke()]);
@@ -647,7 +649,11 @@ fn sigterm_finishes_the_movie_and_the_next_start_builds_the_bundle() {
     assert!(result.bundle.is_some());
     assert!(result.warning.unwrap().starts_with("Finished after"));
     assert_eq!(fakes.script().session.as_ref().unwrap().strokes, [stroke()]);
-    assert_eq!(fakes.script().clipboard, "", "nobody asked for it just now");
+    assert_eq!(
+        fakes.script().clipboard.text,
+        "",
+        "nobody asked for it just now"
+    );
     assert_eq!(rig.journals(), 0);
 }
 
@@ -1503,9 +1509,7 @@ fn a_bundle_that_was_finished_before_the_crash_is_not_built_twice() {
     assert!(state.result.unwrap().bundle.is_some());
     assert!(!fakes.called("pipeline") && !fakes.called("allocate"));
     client.send(Command::Copy).unwrap();
-    eventually("the text is copied", || {
-        fakes.script().clipboard == "finished before"
-    });
+    assert_eq!(fakes.script().clipboard.text, "summary");
 }
 
 #[test]
