@@ -32,7 +32,8 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
   overlay takes the pointer only while drawing.
 - Key display has three modes: `off`, `shortcuts` (chords and named keys, the
   default) and `all` (typed text too). `all` can show passwords, so it is
-  chosen per recording, never remembered, and the capsule says it is on.
+  chosen per recording, never remembered, and the toolbar's keyboard button has
+  the warning colour while it is on.
 - The mode can change during a recording (`show_keys`). A key counts only under
   the mode in force from its press to the moment it is decided: one that was
   down or undecided at the change never shows, in either direction.
@@ -71,7 +72,12 @@ output, where the dictation island goes. It never moves for the recorded area.
   "screen-capture" kind="hide"; }`. Ink, click rings, shown keys and the border
   stay on `dictator-capture` and are recorded. Without the rule the toolbar is
   in the movie when it is over the recorded area; nothing tries to detect that.
-- It sits 28 points above the edge and is never taller than 64 points. While `toolbar`
+- When its surface is lost, as with an unplugged output, it comes back on a
+  connected one. It is tried a few times, and again once something changes.
+- Once a bar is there, no button in it moves or changes its size, whatever is
+  pressed or happens. A width that depends on words has room for the longest.
+- It is 40 points tall and sits 28 points above the edge. Only a card with a
+  second line is taller, up to 64 points. While `toolbar`
   is true in the state, the dictation island moves up, so it is always clear of
   it. The island may be in the movie.
 - `toolbar` in every state says whether something is there. It is true from
@@ -79,15 +85,28 @@ output, where the dictation island goes. It never moves for the recorded area.
   no toolbar, progress or finished card: it is paused and stopped from Stillsuit
   or the command line. A meeting does get the card when it failed, its hand-off
   failed, or its result has a warning.
-- Discarding takes two presses: the bin turns into "Discard?", and turns back
-  after 3 seconds. It is at the other end from stop.
+- At rest it holds a bin, the time, a pen, the keyboard button, pause and stop.
+  The pen button turns drawing on and off. While drawing is on, by the button or
+  the draw key, the tools and colours are out to the right of the bar, which
+  stays where it is. On a narrow output the colours give way, then the tools.
+- Discarding takes two presses that are not a double click: the first turns the
+  bin into a red check and the time into "Discard?", for 3 seconds. The bin is at
+  the other end from stop.
+- While an annotation is built, a button in the bin's place gives up on it and
+  keeps the movie. It asks the same way, with "Skip?" in place of the step.
+- Every button without words says what it does, and its key, in a label over it
+  when the pointer rests on it, and says the same to a screen reader.
+- A command from the toolbar or a card is for the recording it was drawn for,
+  and is refused once that is over.
 - A keyboard button turns shown shortcuts on and off for the rest of the
   recording. Typed text can only be chosen at the start: from `all` the button
   goes to `off`, and from there to `shortcuts`.
 - The card offers what `actions` allows: copy, play, open folder,
-  share link, and trying a failed hand-off to the meeting command again. It
-  leaves 10 seconds after the last change, but not while the pointer is on it,
-  a job runs, or a job has failed. Leaving sends `dismiss`.
+  share link, and trying a failed hand-off to the meeting command again. What
+  went wrong or goes on with it is said over its row. It leaves 10 seconds after
+  the last change since it can be seen, but not while the pointer is on it, a
+  job runs, or a job has failed. The service decides that last part, and then
+  dismisses the recording; the close button always does.
 - Stillsuit only starts recordings and shows meeting progress. It opens nothing
   by itself when a recording ends.
 

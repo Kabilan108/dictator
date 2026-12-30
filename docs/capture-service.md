@@ -176,13 +176,15 @@ The Rune app must:
    overlay is up (within 16 seconds), `Finish` at once with every stroke (within 4
    seconds). Dropping a reply counts as a failure.
 4. Close the picker on `StopPicking` and leave the main loop on `Quit`.
-5. From `Show` until the finished card is gone, use the `ServiceHandle` it was
-   given: `send(command)` for the buttons of the toolbar and the card. Until
-   `Finish` also `set_drawing(active, pen)` when the overlay starts or stops
+5. For the buttons of the toolbar and the card, use
+   `ServiceHandle::for_recording(run).send(command)` with the `State::run` that
+   the toolbar was drawn for. There may be a card without a `Show`. From `Show`
+   until `Finish`, use the handle it was given: `set_drawing(active, pen)` when the overlay starts or stops
    drawing, `set_pointer_taken(taken)` when the pointer goes onto the toolbar or
    leaves it, and `strokes(all)` whenever a stroke is finished, undone or
-   cleared. Drawing takes the keyboard as well, the toolbar only the pointer. `Draw` is a client's wish or a pause putting the
-   pen down, never an echo of `set_drawing`.
+   cleared. Drawing takes the keyboard as well, the toolbar only the pointer.
+   `Draw` is a client's wish or a pause putting the pen down, never an echo of
+   `set_drawing`.
 6. Read `setup.feed` for the pointer, buttons, shown keys and the draw key, and
    give it the waker. The overlay decides when a held draw key means drawing.
 7. Expect `Pause` and `Resume` before the `State` that follows from them, and
