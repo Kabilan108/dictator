@@ -102,6 +102,12 @@ fn push(shared: &Weak<Mutex<Shared>>, input: Input) -> bool {
     };
     let waker = {
         let mut shared = shared.lock().unwrap();
+        if matches!(input, Input::Toolbar { .. }) {
+            // Only the newest counts, so it never costs a dictation's state.
+            shared
+                .queue
+                .retain(|(_, queued)| !matches!(queued, Input::Toolbar { .. }));
+        }
         if shared.queue.len() >= QUEUE_CAPACITY {
             // A newer meter sample or preview stands in for a dropped one;
             // nothing stands in for a state.
@@ -307,6 +313,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_toolbar_that_keeps_changing_pushes_no_dictation_out() {
+        let feed = Feed::default();
+        let shared = Arc::downgrade(&feed.shared);
+        push(&shared, Input::Disconnected);
+        for up in [true, false]
+            .into_iter()
+            .cycle()
+            .take(QUEUE_CAPACITY * 2 + 1)
+        {
+            push(&shared, Input::Toolbar { up });
+        }
+        let queued: Vec<_> = feed.drain().into_iter().map(|(_, input)| input).collect();
+        assert_eq!(queued, [Input::Disconnected, Input::Toolbar { up: true }]);
+    }
+
+    /// The capture service may start after the island, crash in the middle of
+    /// a recording and come back.
     #[test]
     fn the_toolbar_goes_with_the_capture_service_and_comes_back_with_it() {
         use std::io::{Read, Write};
