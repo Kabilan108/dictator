@@ -44,7 +44,7 @@ impl Feed {
         feed
     }
 
-    /// Follows the capture service's phase too, for its toolbar. Only reads:
+    /// Follows the capture service's toolbar too. Only reads:
     /// it neither starts the service nor sends it anything.
     pub(super) fn follow_capture(&self, path: PathBuf) {
         self.follow(
@@ -139,18 +139,16 @@ pub(super) fn parse(line: &str) -> Option<Input> {
 struct CaptureState {
     #[serde(rename = "type")]
     kind: String,
-    phase: String,
+    /// Missing from a service that had its toolbar elsewhere.
+    #[serde(default)]
+    toolbar: bool,
 }
 
 /// Whether the capture service's toolbar is up, or `None` for a line that
-/// doesn't say. A phase this doesn't know counts as no toolbar.
+/// doesn't say.
 fn toolbar(line: &str) -> Option<bool> {
     let state: CaptureState = serde_json::from_str(line).ok()?;
-    let up = matches!(
-        state.phase.as_str(),
-        "recording" | "paused" | "processing" | "done" | "error"
-    );
-    (state.kind == "state").then_some(up)
+    (state.kind == "state").then_some(state.toolbar)
 }
 
 /// Turns the capture service's lines into an input only when the toolbar
@@ -264,32 +262,28 @@ mod tests {
         );
     }
 
-    fn phase(phase: &str) -> String {
-        format!(r#"{{"type":"state","phase":"{phase}","elapsed_ms":4000,"actions":["stop"]}}"#)
+    fn capture(phase: &str, toolbar: bool) -> String {
+        format!(
+            r#"{{"type":"state","phase":"{phase}","toolbar":{toolbar},"elapsed_ms":4000,"actions":["stop"]}}"#
+        )
     }
 
     #[test]
-    fn the_toolbar_is_up_in_every_phase_but_idle_selecting_and_unknown_ones() {
-        let cases = [
-            ("idle", false),
-            ("selecting", false),
-            ("recording", true),
-            ("paused", true),
-            ("processing", true),
-            ("done", true),
-            ("error", true),
-            ("counting_down", false),
-        ];
-        for (name, up) in cases {
-            assert_eq!(toolbar(&phase(name)), Some(up), "{name}");
-        }
-        for line in [
-            r#"{"type":"reply","id":1,"ok":true}"#,
-            r#"{"type":"reply","phase":"recording"}"#,
-            r#"{"type":"state"}"#,
-            "not json",
+    fn the_capture_service_says_whether_its_toolbar_is_up() {
+        assert_eq!(toolbar(&capture("recording", true)), Some(true));
+        assert_eq!(
+            toolbar(&capture("recording", false)),
+            Some(false),
+            "a meeting"
+        );
+        for (line, says) in [
+            (r#"{"type":"state","phase":"recording"}"#, Some(false)),
+            (r#"{"type":"reply","toolbar":true}"#, None),
+            (r#"{"toolbar":true}"#, None),
+            ("recording", None),
+            ("", None),
         ] {
-            assert_eq!(toolbar(line), None, "{line}");
+            assert_eq!(toolbar(line), says, "{line}");
         }
     }
 
@@ -298,25 +292,21 @@ mod tests {
         let mut changes = toolbar_changes();
         let up = Some(Input::Toolbar { up: true });
         let down = Some(Input::Toolbar { up: false });
-        let steps = [
-            (Some(phase("idle")), None),
-            (Some(phase("selecting")), None),
-            (Some(phase("recording")), up.clone()),
-            (Some(phase("recording")), None),
-            (Some("not json".into()), None),
-            (Some(phase("paused")), None),
-            (Some(phase("counting_down")), down.clone()),
-            (Some(phase("done")), up),
+        for (line, input) in [
+            (Some(capture("idle", false)), None),
+            (Some(capture("recording", true)), up.clone()),
+            (Some(capture("recording", true)), None),
+            (Some("not a state".to_owned()), None),
+            (Some(capture("paused", true)), None),
+            (Some(capture("idle", false)), down.clone()),
+            (Some(capture("done", true)), up),
             (None, down),
             (None, None),
-        ];
-        for (step, (line, expected)) in steps.into_iter().enumerate() {
-            assert_eq!(changes(line.as_deref()), expected, "step {step}");
+        ] {
+            assert_eq!(changes(line.as_deref()), input, "{line:?}");
         }
     }
 
-    /// The capture service may start after the island, crash in the middle of
-    /// a recording and come back.
     #[test]
     fn the_toolbar_goes_with_the_capture_service_and_comes_back_with_it() {
         use std::io::{Read, Write};
@@ -339,7 +329,7 @@ mod tests {
         for _ in 0..2 {
             let listener = UnixListener::bind(&path).unwrap();
             let (mut stream, _) = listener.accept().unwrap();
-            writeln!(stream, "{}", phase("recording")).unwrap();
+            writeln!(stream, "{}", capture("recording", true)).unwrap();
             assert_eq!(next(&feed), Some(Input::Toolbar { up: true }));
             stream
                 .set_read_timeout(Some(Duration::from_millis(50)))

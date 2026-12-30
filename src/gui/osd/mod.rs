@@ -6,7 +6,7 @@
 //! clear of the island. A screen recording's toolbar takes the island's place
 //! at the bottom of the screen, so both stand higher while it is there. A
 //! windowless Rune app with one click-through overlay for both, fed by the
-//! daemon's OSD socket and the capture service's phase.
+//! daemon's OSD socket and whether the capture service's toolbar is up.
 
 mod feed;
 mod model;

@@ -70,7 +70,7 @@ direnv exec "$PWD" cargo run --features gui --bin dictator-osd -- \
 | `--placement floating\|bottom\|top` | `floating` | A capsule above the bottom edge, or attached to the bottom or top edge |
 | `--theme dark\|light` | the system's | Overrides the desktop's light or dark preference |
 | `--socket PATH` | `$XDG_RUNTIME_DIR/dictator/osd.sock` | The daemon's OSD socket |
-| `--capture-socket PATH` | `$XDG_RUNTIME_DIR/dictator/capture.sock` | The screen capture service's socket, read for its phase |
+| `--capture-socket PATH` | `$XDG_RUNTIME_DIR/dictator/capture.sock` | The screen capture service's socket, read for whether its toolbar is up |
 
 With Home Manager, `services.dictator.osd.enable = true` runs it as a user
 service in the graphical session (`dictator-osd.service`, part of
