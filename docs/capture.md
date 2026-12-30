@@ -66,10 +66,14 @@ output, where the dictation island goes. It never moves for the recorded area.
   "screen-capture" kind="hide"; }`. Ink, click rings, shown keys and the border
   stay on `dictator-capture` and are recorded. Without the rule the toolbar is
   in the movie when it is over the recorded area; nothing tries to detect that.
-- It sits 28 points above the edge and is never taller than 64 points. While the
-  capture phase is `selecting`, `idle` or unknown, the dictation island keeps
-  its usual place. In any other phase it moves up by 76 points, so it is always
-  clear of the toolbar. The island may be in the movie.
+- It sits 28 points above the edge and is never taller than 64 points. While `toolbar`
+  is true in the state, the dictation island moves up, so it is always clear of
+  it. The island may be in the movie.
+- `toolbar` in every state says whether something is there. It is true from
+  `recording` until the recording is dismissed, except for a meeting, which has
+  no toolbar, progress or finished card: it is paused and stopped from Stillsuit
+  or the command line. A meeting does get the card when it failed, its hand-off
+  failed, or its result has a warning.
 - Discarding takes two presses: the bin turns into "Discard?", and turns back
   after 3 seconds. It is at the other end from stop.
 - A keyboard button turns shown shortcuts on and off for the rest of the
@@ -180,8 +184,10 @@ Hex posts one prompt to OpenCode's HTTP API: the summary text, the contact
 sheet inline as an image, and the bundle path. Dictator must match that:
 
 - Clipboard, set when the bundle is ready and again by `copy`: one offer with two
-  forms. `text/uri-list` has three files, which a chat uploads to whatever
-  machine it runs on: `summary.md`, `contact-sheet.png` and `details.zip` (every
+  forms. `text/uri-list` has four files, which a chat uploads to whatever
+  machine it runs on: `summary.md`, `transcript.md` (only what was said, with a
+  time for each part; left out when nothing was), `contact-sheet.png` and
+  `details.zip` (every
   keyframe, and the movie when it is at most 40 MB). `text/plain` has the
   summary and where those files are on this machine, for a terminal. A browser
   that takes the files does not see the text. The summary in the files names
