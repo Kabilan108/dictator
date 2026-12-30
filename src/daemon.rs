@@ -11,14 +11,14 @@ use crate::audio::{
     CaptureSummary, LevelSample, PreviewAudio, PreviewOutcome, PreviewRequest, Recorder,
     StopOutcome, TranscriptionRequest, WhisperClient, write_audio_data,
 };
-use crate::cleanup::{self, Cleaner, CleanupStatus};
+use crate::cleanup::{self, Cleaner, CleanupStatus, Formatting};
 use crate::ipc::{self, CommandHandler, DaemonState, Server, StatusData};
 use crate::notifier::Notifier;
 use crate::preview::{self, PreviewSource};
 use crate::provider::{self, ProviderCheck, ProviderSelector, ProviderSummary};
 use crate::storage::{Db, Transcribed};
 use crate::typing::Typer;
-use crate::utils::{CleanupStyle, Config, NotificationMode, get_path_to_recording};
+use crate::utils::{Config, NotificationMode, get_path_to_recording};
 use crate::visual::{self, PreviewEvent, Sink, SocketSink, StateEvent, StateValue};
 
 pub const ERROR_DISPLAY_DURATION: Duration = Duration::from_secs(5);
@@ -106,9 +106,8 @@ struct Operation {
     /// Chosen when the recording or retry started; a later switch applies to
     /// the next one.
     provider: String,
-    /// The cleanup style, read when the recording or retry started; `None`
-    /// when cleanup is off.
-    cleanup: Option<CleanupStyle>,
+    /// Formatting preferences and aliases for this recording.
+    cleanup: Arc<Formatting>,
     /// What the operation pastes, once it is typing.
     text: String,
 }
@@ -120,7 +119,7 @@ impl Operation {
             preview_cancel: cancel.child_token(),
             cancel,
             provider,
-            cleanup: None,
+            cleanup: Arc::default(),
             text: String::new(),
         }
     }
@@ -707,7 +706,7 @@ impl Daemon {
         recording_duration: Duration,
         stopped_at: Instant,
         provider: String,
-        cleanup: Option<CleanupStyle>,
+        cleanup: Arc<Formatting>,
     ) {
         if cancel.is_cancelled() {
             return;
@@ -804,7 +803,14 @@ impl Daemon {
         };
 
         let latency = request_started.elapsed();
-        let cleaned = self.clean_transcript(&text, cleanup, &provider).await;
+        let model = self
+            .providers
+            .model(&provider)
+            .unwrap_or_default()
+            .to_owned();
+        let cleaned = cleanup
+            .finalize(Arc::clone(&self.cleaner), &text, model)
+            .await;
         let transcribed = Transcribed {
             heard: &text,
             cleaned: cleaned.as_deref(),
@@ -1023,43 +1029,21 @@ impl Daemon {
         }
     }
 
-    /// The transcript cleaned in `style`, or `None` when it is pasted as
-    /// heard. Waits at most the cleanup's time budget.
-    async fn clean_transcript(
-        &self,
-        text: &str,
-        style: Option<CleanupStyle>,
-        provider: &str,
-    ) -> Option<String> {
-        let style = style?;
-        let cleaner = Arc::clone(&self.cleaner);
-        let text = text.to_owned();
-        let model = self
-            .providers
-            .model(provider)
-            .unwrap_or_default()
-            .to_owned();
-        tokio::task::spawn_blocking(move || cleaner.clean_dictation(&text, style, &model))
-            .await
-            .unwrap_or_else(|err| {
-                warn!(err = %err, "transcript cleanup task failed; pasting as heard");
-                None
-            })
-    }
-
-    /// The cleanup style for a recording or retry starting now. Warms the
+    /// The formatting rules for a recording or retry starting now. Warms the
     /// model so the transcript finds it loaded, or frees it when cleanup is
     /// off.
-    fn cleanup_for_operation(&self) -> Option<CleanupStyle> {
+    fn cleanup_for_operation(&self) -> Arc<Formatting> {
         let settings =
             cleanup::effective_settings(&self.config.cleanup, self.providers.runtime_path());
         if settings.enabled {
             self.cleaner.warm();
-            Some(settings.style)
         } else {
             self.cleaner.release();
-            None
         }
+        Arc::new(Formatting::load(
+            self.providers.runtime_path(),
+            settings.enabled.then_some(settings.style),
+        ))
     }
 
     /// Cleanup as the next recording will run it. Rereads the switches, so
@@ -1207,7 +1191,7 @@ impl Daemon {
             state.next_operation_id = state.next_operation_id.wrapping_add(1).max(1);
             let operation_id = state.next_operation_id;
             let operation = Operation {
-                cleanup,
+                cleanup: Arc::clone(&cleanup),
                 ..Operation::new(operation_id, cancel.clone(), provider.clone())
             };
             let preview_cancel = operation.preview_cancel.clone();
@@ -1223,7 +1207,7 @@ impl Daemon {
         self.notify_state(DaemonState::Recording, revision);
         self.start_recording_timeout(operation_id);
         if previews {
-            self.start_preview(operation_id, preview_cancel, provider);
+            self.start_preview(operation_id, preview_cancel, provider, cleanup);
         }
         info!(operation_id, previews, "recording started");
         Ok(())
@@ -1242,6 +1226,7 @@ impl Daemon {
         operation_id: u64,
         cancel: CancellationToken,
         provider: String,
+        formatting: Arc<Formatting>,
     ) {
         let session = preview::Session {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1253,6 +1238,7 @@ impl Daemon {
             provider,
         };
         let source = Arc::new(LivePreview {
+            formatting,
             daemon: Arc::downgrade(self),
             operation_id,
             cancel: cancel.clone(),
@@ -1306,14 +1292,14 @@ impl Daemon {
         let provider = self.providers.active();
         let cleanup = crate::retry::Cleanup {
             cleaner: Arc::clone(&self.cleaner),
-            style: self.cleanup_for_operation(),
+            formatting: self.cleanup_for_operation(),
         };
         let (operation_id, revision) = {
             let mut state = self.state.write().unwrap();
             state.next_operation_id = state.next_operation_id.wrapping_add(1).max(1);
             let operation_id = state.next_operation_id;
             state.operation = Some(Operation {
-                cleanup: cleanup.style,
+                cleanup: Arc::clone(&cleanup.formatting),
                 ..Operation::new(operation_id, cancel, provider.clone())
             });
             state.state = DaemonState::Transcribing;
@@ -1597,6 +1583,7 @@ impl Daemon {
 
 /// The daemon side of one recording's live previews.
 struct LivePreview {
+    formatting: Arc<Formatting>,
     daemon: Weak<Daemon>,
     operation_id: u64,
     cancel: CancellationToken,
@@ -1624,10 +1611,18 @@ impl PreviewSource for LivePreview {
         let cancel = cancel.clone();
         async move {
             let daemon = daemon.ok_or_else(|| anyhow!("daemon stopped"))?;
-            daemon
+            let mut outcome = daemon
                 .transcriber
                 .transcribe_preview(&cancel, &request)
-                .await
+                .await?;
+            // Format before the stabilizer splits the text. An alias can
+            // otherwise straddle the stable/tentative boundary.
+            if let PreviewOutcome::Ok(response) = &mut outcome
+                && !response.gated
+            {
+                response.text = self.formatting.preview(&response.text);
+            }
+            Ok(outcome)
         }
     }
 
@@ -2478,7 +2473,7 @@ mod tests {
                     Duration::from_secs(4),
                     Instant::now(),
                     "openai".into(),
-                    None,
+                    Arc::default(),
                 )
                 .await;
         });
@@ -2807,6 +2802,7 @@ mod tests {
         *daemon.visual_sink.write().unwrap() = Sink::Socket(sink);
 
         let live = || LivePreview {
+            formatting: Arc::default(),
             daemon: Arc::downgrade(&daemon),
             operation_id: 5,
             cancel: preview_cancel.clone(),

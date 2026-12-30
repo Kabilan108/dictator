@@ -1,4 +1,4 @@
-//! The desktop app, drawn with Rune: a sidebar of four panes over the same
+//! The desktop app, drawn with Rune: a sidebar of five panes over the same
 //! backend worker the daemon's history, statistics and settings come from.
 
 pub mod backend;
@@ -7,6 +7,7 @@ pub mod capture;
 mod charts;
 mod controls;
 mod dictation;
+mod glossary;
 mod history;
 mod icons;
 mod levels;
@@ -25,7 +26,7 @@ use rune::{
     Anim, AppSpec, Cx, El, Icon, KeyEvent, TextEdit, TextStyle, Tx, col, el, icon, row, text,
 };
 
-use crate::cleanup::{CleanupSettings, CleanupStatus};
+use crate::cleanup::{CleanupSettings, CleanupStatus, NumberMode};
 use crate::ipc::DaemonState;
 use crate::provider::{CheckOutcome, ProviderCheck};
 
@@ -88,17 +89,25 @@ enum Pane {
     Dictation,
     History,
     Stats,
+    Glossary,
     Settings,
 }
 
 impl Pane {
-    const ALL: [Pane; 4] = [Pane::Dictation, Pane::History, Pane::Stats, Pane::Settings];
+    const ALL: [Pane; 5] = [
+        Pane::Dictation,
+        Pane::History,
+        Pane::Stats,
+        Pane::Glossary,
+        Pane::Settings,
+    ];
 
     fn title(self) -> &'static str {
         match self {
             Pane::Dictation => "Dictation",
             Pane::History => "History",
             Pane::Stats => "Statistics",
+            Pane::Glossary => "Glossary",
             Pane::Settings => "Settings",
         }
     }
@@ -108,6 +117,7 @@ impl Pane {
             Pane::Dictation => "nav-dictation",
             Pane::History => "nav-history",
             Pane::Stats => "nav-stats",
+            Pane::Glossary => "nav-glossary",
             Pane::Settings => "nav-settings",
         }
     }
@@ -117,6 +127,7 @@ impl Pane {
             Pane::Dictation => &icons::MIC,
             Pane::History => &icons::HISTORY,
             Pane::Stats => &icons::CHART,
+            Pane::Glossary => &icons::BOOK,
             Pane::Settings => &icons::SLIDERS,
         }
     }
@@ -184,6 +195,9 @@ struct Ui {
     cleanup_pending: usize,
     #[cfg(feature = "capture")]
     capture: settings::capture::Form,
+    number_mode: NumberMode,
+    number_error: String,
+    glossary_form: glossary::Form,
     glossary: Option<Glossary>,
     glossary_input: TextEdit,
     glossary_error: String,
@@ -254,6 +268,9 @@ impl Ui {
             cleanup_pending: 0,
             #[cfg(feature = "capture")]
             capture: settings::capture::Form::default(),
+            number_mode: NumberMode::default(),
+            number_error: String::new(),
+            glossary_form: glossary::Form::default(),
             glossary: None,
             glossary_input: TextEdit::new(""),
             glossary_error: String::new(),
@@ -420,9 +437,14 @@ impl Ui {
             Pane::Dictation => self.request_recent(),
             Pane::History => {}
             Pane::Stats => self.backend.send(Request::Stats),
+            Pane::Glossary => {
+                self.backend.send(Request::Glossary);
+                self.backend.send(Request::NumberMode);
+                self.backend.send(Request::Providers);
+            }
             Pane::Settings => {
                 self.backend.send(Request::Microphones);
-                self.backend.send(Request::Glossary);
+                self.backend.send(Request::NumberMode);
                 self.backend.send(Request::Providers);
                 self.request_cleanup();
                 #[cfg(feature = "capture")]
@@ -851,28 +873,44 @@ impl Ui {
                 }
                 Err(error) => self.notice = error,
             },
-            Reply::Glossary(result) => match result {
-                Ok(glossary) => {
-                    self.glossary = Some(glossary);
-                    self.glossary_error.clear();
+            Reply::NumberMode(result) => match result {
+                Ok(mode) => {
+                    self.number_mode = mode;
+                    self.number_error.clear();
                 }
-                Err(error) => self.glossary_error = error,
+                Err(error) => self.number_error = error,
             },
+            Reply::Glossary(result) => self.adopt_glossary(result),
+            Reply::GlossaryRenamed { from, to, result } => {
+                if result.is_ok() && self.glossary_form.expanded.as_ref() == Some(&from) {
+                    self.glossary_form.expanded = Some(to);
+                }
+                self.adopt_glossary(result);
+            }
+            Reply::AliasAdded {
+                term,
+                alias,
+                result,
+            } => {
+                if result.is_ok()
+                    && self.glossary_form.expanded.as_ref() == Some(&term)
+                    && self.glossary_form.alias.text == alias
+                {
+                    self.glossary_form.alias.clear();
+                }
+                self.adopt_glossary(result);
+            }
             Reply::GlossaryAdded(result) => {
                 let unchanged = logic::submitted_input_unchanged(
                     &mut self.glossary_adds,
                     &self.glossary_input.text,
                 );
-                match result {
-                    Ok(glossary) => {
-                        self.glossary = Some(glossary);
-                        self.glossary_error.clear();
-                        if unchanged {
-                            self.glossary_input.clear();
-                        }
-                    }
-                    Err(error) => self.glossary_error = error,
+                if unchanged && let Ok(glossary) = &result {
+                    self.glossary_input.clear();
+                    self.glossary_form.adding = false;
+                    self.glossary_form.reveal(glossary.entries.last());
                 }
+                self.adopt_glossary(result);
             }
             Reply::Providers(result) => {
                 self.provider_pending = None;
@@ -1095,6 +1133,11 @@ const SCENES: &[Scene] = &[
         ui.set_pane(Pane::Stats);
         ui.settle();
     }),
+    ("glossary", glossary::demo),
+    ("glossary-editing", |ui| {
+        glossary::demo(ui);
+        ui.begin_term_edit("1Password");
+    }),
     ("settings", |ui| {
         ui.set_pane(Pane::Settings);
         ui.settle();
@@ -1105,17 +1148,6 @@ const SCENES: &[Scene] = &[
         ui.settle();
         ui.set_pane(Pane::Settings);
         ui.settle();
-    }),
-    ("settings-editing", |ui| {
-        ui.set_pane(Pane::Settings);
-        ui.settle();
-        if let Some(term) = ui
-            .glossary
-            .as_ref()
-            .and_then(|glossary| glossary.terms.get(3).cloned())
-        {
-            ui.begin_term_edit(&term);
-        }
     }),
     #[cfg(feature = "capture")]
     ("settings-capture", |ui| {
@@ -1131,7 +1163,8 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
         ui.tick_at = clock + tick.as_secs_f64();
         tx.wake_after(tick);
     }
-    ui.pump()
+    let changed = ui.pump();
+    ui.poll_glossary(tx) || changed
 }
 
 fn on_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
@@ -1156,6 +1189,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         Pane::Dictation => dictation::pane(ui, p),
         Pane::History => history::pane(ui, p),
         Pane::Stats => stats::pane(ui, p),
+        Pane::Glossary => glossary::pane(ui, p),
         Pane::Settings => settings::pane(ui, p, &mut layer),
     };
     let panel = col()

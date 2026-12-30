@@ -4,7 +4,7 @@ pub(super) mod config;
 mod render;
 pub(super) mod runtime;
 
-use super::guard::ProtectedTerms;
+use super::{NumberMode, RenderPolicy};
 use super::{atoms::Atoms, crf, decode::Action, safety};
 use config::{Asr, Config};
 
@@ -57,7 +57,7 @@ pub(super) fn decode(
     logits: &[Logits],
     config: &Config,
     asr: Asr,
-    protected: &ProtectedTerms,
+    policy: &RenderPolicy,
 ) -> Result<(String, Vec<usize>, usize), String> {
     if atoms.items.len() != logits.len() {
         return Err("cleanup v3 atom count mismatch".into());
@@ -72,32 +72,44 @@ pub(super) fn decode(
     }
     let mut states = crf::action_crf(&config.action_crf, settings.keep_bias)
         .gated(&emissions, settings.min_span_prob);
-    let spans = crf::span_crf().gated_bio(
+    let mut spans = crf::span_crf().gated_bio(
         &logits.iter().map(|l| l.span).collect::<Vec<_>>(),
         settings.min_span_prob,
     );
+    if policy.mode == NumberMode::Original {
+        // Drop only NUMBER and UNIT spans (see decode::SPAN_NAMES). Keep
+        // punctuation, filler cleanup, URLs, email addresses and code.
+        for span in &mut spans {
+            if matches!(*span, 1 | 2 | 9 | 10) {
+                *span = 0;
+            }
+        }
+    }
     let mut actions: Vec<_> = states.iter().map(|&s| action(s)).collect();
     let paired: Vec<_> = states.iter().map(|s| *s >= 11).collect();
     let words: Vec<_> = atoms.items.iter().map(|a| a.core).collect();
-    let restored = safety::enforce(&words, &mut actions, &paired, protected);
+    let restored = safety::enforce(&words, &mut actions, &paired, &policy.protected);
     for (state, action) in states.iter_mut().zip(&actions) {
         if !action.is_delete() {
             *state = 0;
         }
     }
-    Ok((
-        render::render(
-            atoms,
-            logits,
-            &actions,
-            &spans,
-            &config.punct_pair,
-            settings,
-            asr,
-        ),
-        states,
-        restored,
-    ))
+    let rendered = render::render(
+        atoms,
+        logits,
+        &actions,
+        &spans,
+        &config.punct_pair,
+        settings,
+        asr,
+    );
+    // Clock normalization also recognizes already numeric times outside model spans.
+    let text = if settings.use_itn && policy.mode != NumberMode::Original {
+        super::clock::format_text(&rendered)
+    } else {
+        rendered
+    };
+    Ok((text, states, restored))
 }
 
 pub(super) fn action(state: usize) -> Action {

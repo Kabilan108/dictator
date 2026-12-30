@@ -127,7 +127,7 @@ enum Commands {
     ///
     /// terms in the glossary are sent with every transcription request to
     /// providers that set send_vocabulary, so the server spells them right.
-    /// changes apply to the next transcription; the daemon needs no restart.
+    /// spoken aliases are local. changes apply to the next recording or retry.
     Glossary {
         #[command(subcommand)]
         action: GlossaryAction,
@@ -142,13 +142,21 @@ enum Commands {
 #[derive(Subcommand)]
 enum GlossaryAction {
     /// print the terms, one per line
-    List,
+    List {
+        /// include accepted spoken aliases below each preferred spelling
+        #[arg(long)]
+        aliases: bool,
+    },
     /// add a term (quote terms that contain spaces)
     Add { term: String },
     /// remove a term, ignoring case
     Remove { term: String },
     /// replace a term in place, keeping its position
     Rename { from: String, to: String },
+    /// replace this spoken phrase with the preferred spelling locally
+    AddAlias { term: String, alias: String },
+    /// stop replacing a spoken phrase
+    RemoveAlias { term: String, alias: String },
 }
 
 #[derive(Subcommand)]
@@ -437,8 +445,8 @@ fn run_transcripts(num: i64, text_only: bool) {
 fn run_glossary(action: GlossaryAction) {
     let path = glossary::glossary_path();
     let result = match action {
-        GlossaryAction::List => {
-            match exit_if_error(glossary::load(&path), 1) {
+        GlossaryAction::List { aliases } => {
+            match exit_if_error(glossary::load_entries(&path), 1) {
                 None => eprintln!(
                     "no glossary at {}; the server uses its default list",
                     path.display()
@@ -446,9 +454,14 @@ fn run_glossary(action: GlossaryAction) {
                 Some(terms) if terms.is_empty() => {
                     eprintln!("the glossary is empty, so boosting is off")
                 }
-                Some(terms) => {
-                    for term in terms {
-                        println!("{term}");
+                Some(entries) => {
+                    for entry in entries {
+                        println!("{}", entry.term);
+                        if aliases {
+                            for alias in entry.aliases {
+                                println!("  {alias}");
+                            }
+                        }
                     }
                 }
             }
@@ -458,6 +471,12 @@ fn run_glossary(action: GlossaryAction) {
             .map(|terms| format!("added; {} of {} terms", terms.len(), glossary::MAX_TERMS)),
         GlossaryAction::Rename { from, to } => glossary::rename(&path, &from, &to)
             .map(|terms| format!("renamed; {} of {} terms", terms.len(), glossary::MAX_TERMS)),
+        GlossaryAction::AddAlias { term, alias } => {
+            glossary::add_alias(&path, &term, &alias).map(|_| "added alias".to_owned())
+        }
+        GlossaryAction::RemoveAlias { term, alias } => {
+            glossary::remove_alias(&path, &term, &alias).map(|_| "removed alias".to_owned())
+        }
         GlossaryAction::Remove { term } => glossary::remove(&path, &term).map(|terms| {
             if terms.is_empty() {
                 "removed; the glossary is now empty, so boosting is off".to_string()

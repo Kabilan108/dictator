@@ -22,8 +22,10 @@ mod budget;
 mod clock;
 mod crf;
 mod decode;
+mod formatting;
 mod guard;
 mod itn;
+mod numbers;
 mod onnx;
 mod post;
 mod safety;
@@ -49,7 +51,13 @@ use budget::Budget;
 use decode::Action;
 use guard::ProtectedTerms;
 
-pub use settings::{CleanupSettings, effective_settings, load_settings, save_settings};
+pub(crate) use formatting::Formatting;
+pub use formatting::format_text;
+pub use numbers::NumberMode;
+pub use settings::{
+    CleanupSettings, effective_settings, load_number_mode, load_settings, save_number_mode,
+    save_settings,
+};
 pub use v3::config::Asr;
 
 /// Overrides where the model bundle is read from.
@@ -229,27 +237,21 @@ impl Cleaner {
         }
     }
 
-    /// A dictation's transcript from `model` cleaned in `style`, with the
-    /// glossary as it is now, or `None` when it stays as heard. Dictator asks
-    /// providers for their default language, which the tagger reads as
-    /// English.
+    /// Apply the current local formatting preferences and the optional
+    /// tagger to one dictation. The daemon snapshots these at the start of
+    /// each recording so its live previews share the same rules.
     pub fn clean_dictation(&self, text: &str, style: CleanupStyle, model: &str) -> Option<String> {
-        let glossary = glossary_terms();
-        self.clean(
-            text,
-            &Job {
-                style,
-                model,
-                language: "",
-                glossary: &glossary,
-            },
-        )
+        Formatting::load(&crate::provider::runtime_path(), Some(style)).finish(self, text, model)
     }
 
     /// The cleaned and styled transcript, or `None` when it stays as heard:
     /// not English, nothing said, nothing to change, or no answer in time.
     /// Blocks for at most the time budget.
     pub fn clean(&self, text: &str, job: &Job<'_>) -> Option<String> {
+        self.clean_with_mode(text, job, NumberMode::Technical)
+    }
+
+    fn clean_with_mode(&self, text: &str, job: &Job<'_>, mode: NumberMode) -> Option<String> {
         if !applies_to(job.language) {
             debug!(
                 language = job.language,
@@ -261,12 +263,11 @@ impl Cleaner {
             return None;
         }
         let terms = job.glossary.iter().map(String::as_str);
-        let protected = ProtectedTerms::new(terms.clone());
-        let compounds = post::CompoundVocabulary::new(terms);
+        let policy = RenderPolicy::new(terms, mode);
         let budget = Budget::for_text(text, self.tagger.loaded());
         let asr = asr_for_model(job.model);
         let casual = job.style == CleanupStyle::Casual;
-        let cleaned = clean_with_lines(text, &protected, &compounds, budget, |lines, deadline| {
+        let cleaned = clean_with_lines(text, &policy, budget, |lines, deadline| {
             self.tagger.score(
                 lines
                     .into_iter()
@@ -309,22 +310,38 @@ struct Scored {
     asr: Asr,
 }
 
+#[derive(Default)]
+struct RenderPolicy {
+    protected: ProtectedTerms,
+    compounds: post::CompoundVocabulary,
+    mode: NumberMode,
+}
+
+impl RenderPolicy {
+    fn new<'a>(terms: impl Iterator<Item = &'a str> + Clone, mode: NumberMode) -> Self {
+        Self {
+            protected: ProtectedTerms::new(terms.clone()),
+            compounds: post::CompoundVocabulary::new(terms),
+            mode,
+        }
+    }
+}
+
 impl Scored {
     fn render(
         &self,
         text: &str,
-        protected: &ProtectedTerms,
-        compounds: &post::CompoundVocabulary,
+        policy: &RenderPolicy,
     ) -> Result<(String, Vec<Action>, usize), String> {
         let (rendered, states, restored) = v3::decode(
             &Atoms::new(text),
             &self.logits,
             &self.config,
             self.asr,
-            protected,
+            policy,
         )?;
         let actions = states.into_iter().map(v3::action).collect();
-        Ok((compounds.join(&rendered), actions, restored))
+        Ok((policy.compounds.join(&rendered), actions, restored))
     }
 }
 
@@ -389,14 +406,13 @@ struct Removed {
 /// deadline it is given. Logs counts and timing, never the words.
 fn clean_with_lines(
     text: &str,
-    protected: &ProtectedTerms,
-    compounds: &post::CompoundVocabulary,
+    policy: &RenderPolicy,
     budget: Budget,
     score: impl FnOnce(Vec<String>, Instant) -> Result<Vec<Scored>, Skip>,
 ) -> Result<String, String> {
     let started = Instant::now();
     let deadline = started + budget.duration();
-    let outcome = tagged(text, protected, compounds, deadline, score);
+    let outcome = tagged(text, policy, deadline, score);
     let latency_ms = started.elapsed().as_millis() as u64;
     match outcome {
         Ok((cleaned, words, changed, removed)) => {
@@ -439,8 +455,7 @@ fn clean_with_lines(
 /// around it, so line breaks stay where they are.
 fn tagged(
     text: &str,
-    protected: &ProtectedTerms,
-    compounds: &post::CompoundVocabulary,
+    policy: &RenderPolicy,
     deadline: Instant,
     score: impl FnOnce(Vec<String>, Instant) -> Result<Vec<Scored>, Skip>,
 ) -> Result<(String, usize, usize, Removed), Skip> {
@@ -478,9 +493,7 @@ fn tagged(
                 "the cleanup model answered fewer words than it was given".into(),
             ));
         };
-        let (rendered, actions, restored) = scored
-            .render(line, protected, compounds)
-            .map_err(Skip::Failed)?;
+        let (rendered, actions, restored) = scored.render(line, policy).map_err(Skip::Failed)?;
         removed.protected += restored;
         for action in actions {
             match action {
@@ -495,7 +508,7 @@ fn tagged(
         cleaned.push(rendered);
     }
     let joined = cleaned.join("\n");
-    let developer = finish(&joined);
+    let developer = finish(&joined, policy.mode);
     if developer != joined {
         changed = changed.max(1);
     }
@@ -503,10 +516,11 @@ fn tagged(
 }
 
 /// The deterministic passes over the whole cleaned text.
-fn finish(text: &str) -> String {
-    post::normalize_developer_tokens(&post::align_email_handles(
-        &post::normalize_mixed_dot_emails(text),
-    ))
+fn finish(text: &str, mode: NumberMode) -> String {
+    post::normalize_developer_tokens(
+        &post::align_email_handles(&post::normalize_mixed_dot_emails(text)),
+        mode,
+    )
 }
 
 #[cfg(test)]
@@ -544,12 +558,10 @@ mod tests {
     }
 
     fn cleaned(text: &str, terms: &[&str], delete: &'static [&'static str]) -> String {
-        let protected = ProtectedTerms::new(terms.iter().copied());
-        let compounds = post::CompoundVocabulary::new(terms.iter().copied());
+        let policy = RenderPolicy::new(terms.iter().copied(), NumberMode::Technical);
         clean_with_lines(
             text,
-            &protected,
-            &compounds,
+            &policy,
             Budget::Warm(Duration::from_secs(5)),
             |lines, _| Ok(deleting(delete, &lines)),
         )
@@ -611,32 +623,23 @@ mod tests {
     #[test]
     fn a_missing_late_or_failing_model_keeps_the_words_as_heard() {
         let said = "Um, so we go";
-        let protected = ProtectedTerms::default();
-        let compounds = post::CompoundVocabulary::default();
+        let policy = RenderPolicy::default();
         for (skip, why) in [
             (Skip::NotInstalled, "the cleanup model is not installed"),
             (Skip::Late, "the cleanup took longer than 350 ms"),
             (Skip::Failed("no model".into()), "no model"),
         ] {
-            let result = clean_with_lines(
-                said,
-                &protected,
-                &compounds,
-                Budget::Warm(budget::WARM),
-                |_, _| Err(skip),
-            );
+            let result =
+                clean_with_lines(said, &policy, Budget::Warm(budget::WARM), |_, _| Err(skip));
             assert_eq!(result, Err(why.to_string()));
         }
         // A model still loading past the cold budget says so.
-        let result = clean_with_lines(said, &protected, &compounds, Budget::Loading, |_, _| {
-            Err(Skip::Late)
-        });
+        let result = clean_with_lines(said, &policy, Budget::Loading, |_, _| Err(Skip::Late));
         assert_eq!(result, Err(Budget::Loading.late()));
         // An answer of the wrong shape is no answer.
         let result = clean_with_lines(
             said,
-            &protected,
-            &compounds,
+            &policy,
             Budget::Warm(Duration::from_secs(5)),
             |lines, _| {
                 let mut scored = deleting(&["um"], &lines);
@@ -647,8 +650,7 @@ mod tests {
         assert!(result.is_err());
         let result = clean_with_lines(
             said,
-            &protected,
-            &compounds,
+            &policy,
             Budget::Warm(Duration::from_secs(5)),
             |_, _| Ok(Vec::new()),
         );
@@ -656,8 +658,7 @@ mod tests {
         // Nothing said asks nothing.
         let result = clean_with_lines(
             " \n ",
-            &protected,
-            &compounds,
+            &policy,
             Budget::Warm(Duration::from_secs(5)),
             |_, _| panic!("asked about no words"),
         );

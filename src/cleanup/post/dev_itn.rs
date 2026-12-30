@@ -84,12 +84,14 @@ const CLOSE_DEV_PUNCT: &[char] = &[
     ',', '.', '?', '!', ';', ':', ')', ']', '}', '"', '\'', '\u{201d}', '\u{2019}', '`',
 ];
 
-pub(in crate::cleanup) fn normalize_developer_tokens(text: &str) -> String {
+use crate::cleanup::NumberMode;
+
+pub(in crate::cleanup) fn normalize_developer_tokens(text: &str, mode: NumberMode) -> String {
     if !contains_spoken_dot(text) {
         return text.to_owned();
     }
     text.split('\n')
-        .map(normalize_developer_line)
+        .map(|line| normalize_developer_line(line, mode))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -100,7 +102,7 @@ fn contains_spoken_dot(text: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(b"dot"))
 }
 
-fn normalize_developer_line(line: &str) -> String {
+fn normalize_developer_line(line: &str, mode: NumberMode) -> String {
     let pieces = split_preserving_spaces(line);
     if pieces.len() < 3 {
         return line.to_owned();
@@ -109,7 +111,9 @@ fn normalize_developer_line(line: &str) -> String {
     let mut index = 0;
     while index < pieces.len() {
         let (gap, token) = pieces[index];
-        if let Some((joined, consumed)) = try_spoken_version(&pieces[index..]) {
+        if mode != NumberMode::Original
+            && let Some((joined, consumed)) = try_spoken_version(&pieces[index..])
+        {
             out.push_str(gap);
             out.push_str(&joined);
             index += consumed;
@@ -423,6 +427,21 @@ fn is_valid_filename_stem(stem: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn normalize_developer_tokens(text: &str) -> String {
+        super::normalize_developer_tokens(text, super::NumberMode::Technical)
+    }
+
+    #[test]
+    fn original_keeps_version_words_and_still_joins_files() {
+        assert_eq!(
+            super::normalize_developer_tokens(
+                "version two dot one in main dot rs",
+                super::NumberMode::Original
+            ),
+            "version two dot one in main.rs"
+        );
+    }
+
     use super::*;
 
     #[test]
