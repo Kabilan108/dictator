@@ -30,7 +30,7 @@ use super::keys::{Fit, Keys};
 use super::marks;
 use super::opening::{Opened, Opening};
 use super::spring::MAX_STEP;
-use super::strip::Press;
+use super::strip::{Click, Press};
 use super::toolbar::{COLORS, EDGE_GAP, Face, Reading, SURFACE, TALLEST, Toolbar};
 use super::{Input, Link, Output, Setup};
 
@@ -190,9 +190,14 @@ impl Shared {
         f(&mut self.0.borrow_mut(), monotonic_ns())
     }
 
-    pub(super) fn press(&self, press: Press) {
+    pub(super) fn press(&self, press: Press, tx: &Tx) {
         self.act(|stage, now_ns| {
-            press(stage, now_ns);
+            let click = Click {
+                now_ns,
+                count: tx.press_clicks(),
+                double: tx.double_click_interval(),
+            };
+            press(stage, click);
             stage.sync(now_ns);
             stage.stir_ink = true;
         });
@@ -728,34 +733,34 @@ impl Stage {
         self.sync(now_ns);
     }
 
-    pub(super) fn bin_pressed(&mut self, now_ns: u64) {
+    pub(super) fn bin_pressed(&mut self, click: Click) {
         let toolbar = self.toolbar.as_mut();
-        if toolbar.is_some_and(|toolbar| toolbar.press_bin(seconds(now_ns))) {
+        if toolbar.is_some_and(|toolbar| toolbar.press_bin(click)) {
             self.command(Command::Cancel);
         }
     }
 
-    pub(super) fn give_up_pressed(&mut self, _: u64) {
+    pub(super) fn give_up_pressed(&mut self, _: Click) {
         self.command(Command::Cancel);
     }
 
-    pub(super) fn close_pressed(&mut self, _: u64) {
+    pub(super) fn close_pressed(&mut self, _: Click) {
         self.close();
     }
 
-    pub(super) fn pointer_pressed(&mut self, now_ns: u64) {
-        self.stop_drawing(now_ns);
+    pub(super) fn pointer_pressed(&mut self, click: Click) {
+        self.stop_drawing(click.now_ns);
     }
 
     /// Takes the tool up, and starts to draw unless something draws already.
-    pub(super) fn tool_pressed(&mut self, tool: Tool, now_ns: u64) {
+    pub(super) fn tool_pressed(&mut self, tool: Tool, click: Click) {
         self.set_tool(tool);
-        if self.armed() && !self.drawing.active(now_ns) {
+        if self.armed() && !self.drawing.active(click.now_ns) {
             self.drawing.set_pen(true);
         }
     }
 
-    pub(super) fn pause_pressed(&mut self, _: u64) {
+    pub(super) fn pause_pressed(&mut self, _: Click) {
         let paused = self.session.as_ref().is_some_and(Session::paused);
         self.command(if paused {
             Command::Resume
@@ -765,7 +770,7 @@ impl Stage {
     }
 
     /// Typed text is only ever chosen at the start, so this never turns it on.
-    pub(super) fn shown_keys_pressed(&mut self, _: u64) {
+    pub(super) fn shown_keys_pressed(&mut self, _: Click) {
         let keys = match self.shows() {
             KeyDisplay::Off => KeyDisplay::Shortcuts,
             KeyDisplay::Shortcuts | KeyDisplay::All => KeyDisplay::Off,
@@ -786,7 +791,7 @@ impl Stage {
             .unwrap_or_default()
     }
 
-    pub(super) fn stop_pressed(&mut self, _: u64) {
+    pub(super) fn stop_pressed(&mut self, _: Click) {
         self.command(Command::Stop { meeting: false });
     }
 
@@ -1584,19 +1589,38 @@ mod tests {
     #[test]
     fn discarding_takes_two_presses_that_are_not_a_double_click() {
         let mut stage = recording(REGION);
-        let mut press = |ms: u64| {
-            stage.bin_pressed(START + ms * MS);
-            rest(&mut stage, ms, ms + 80);
+        let mut press = |ms: u64, count: u32| {
+            let single = Click::single(START + ms * MS);
+            stage.bin_pressed(Click { count, ..single });
             commands(&mut stage)
         };
-        assert!(press(1_000).is_empty());
-        assert!(press(1_150).is_empty(), "the rest of a double click");
-        assert_eq!(press(1_500), [Command::Cancel]);
-        assert!(press(2_000).is_empty());
-        rest(&mut stage, 2_080, 5_100);
-        let shared = Shared::new(stage);
-        // It has turned back into a bin, so this asks again.
-        click_on(&shared, "Discard the recording");
+        assert!(press(1_000, 1).is_empty());
+        assert!(press(1_400, 2).is_empty(), "a double click");
+        assert!(press(1_850, 1).is_empty(), "one with a slip of the pointer");
+        assert!(press(2_360, 2).is_empty(), "one that was let go of late");
+        assert_eq!(press(2_900, 1), [Command::Cancel]);
+        // No step came between to say that the time is up.
+        assert!(press(4_000, 1).is_empty());
+        assert!(press(7_001, 1).is_empty(), "too late to be an answer");
+        assert_eq!(press(8_000, 1), [Command::Cancel]);
+    }
+
+    /// Through Rune, which counts the presses. The interval is over by the
+    /// clock here, as when the second press is let go of late.
+    #[test]
+    fn a_double_click_on_the_bin_never_discards() {
+        let shared = Shared::new(recording(REGION));
+        let mut runtime = toolbar_surface(&shared);
+        let bin = runtime.find_by_role("button", "Discard the recording");
+        let [x, y, width, height] = bin.unwrap().rect;
+        let at = [x + width / 2.0, y + height / 2.0];
+        for wait in [0.0, 0.4] {
+            runtime.frame(wait);
+            runtime.pointer_move(at[0], at[1]);
+            runtime.pointer_down(at[0], at[1]);
+            std::thread::sleep(Duration::from_millis(if wait > 0.0 { 550 } else { 0 }));
+            runtime.pointer_up(at[0], at[1]);
+        }
         assert!(commands(&mut shared.borrow_mut()).is_empty());
     }
 
@@ -1850,7 +1874,7 @@ mod tests {
             if held {
                 key(&mut stage, true, 1_000);
             } else {
-                stage.tool_pressed(Tool::Pen, START + 1_000 * MS);
+                stage.tool_pressed(Tool::Pen, Click::single(START + 1_000 * MS));
             }
             rest(&mut stage, 1_000, 1_256);
             assert!(matches!(&stage.out[..], [first] if on(first)), "{held}");
@@ -2414,7 +2438,7 @@ mod tests {
         stage.input(Input::Draw(Some(true)), START + 2_000 * MS);
         assert!(!stage.drawing.active(START + 2_000 * MS));
         assert!(!button(&mut stage, true, (3000.0, 400.0), 2_000));
-        stage.pause_pressed(START + 2_000 * MS);
+        stage.pause_pressed(Click::single(START + 2_000 * MS));
         assert_eq!(commands(&mut stage), [Command::Resume]);
 
         let at_ns = START + 3_000 * MS;
@@ -2490,7 +2514,7 @@ mod tests {
             (
                 "discard",
                 WHOLE,
-                Box::new(|stage, now| stage.bin_pressed(now)),
+                Box::new(|stage, now| stage.bin_pressed(Click::single(now))),
             ),
             (
                 "tools",

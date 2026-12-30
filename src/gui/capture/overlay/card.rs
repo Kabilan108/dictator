@@ -9,7 +9,7 @@ use super::super::super::controls::Paint;
 use super::super::super::icons::{CLOSE, COPY, PLAY};
 use super::stage::Stage;
 use super::strip::{
-    AGAIN, CHECK, FOLDER, GAP, GLYPH, LINK, Look, PAD_BUTTON, PAD_TEXT, Press, Strip, clock,
+    AGAIN, CHECK, Click, FOLDER, GAP, GLYPH, LINK, Look, PAD_BUTTON, PAD_TEXT, Press, Strip, clock,
     icon_button, label_button, label_style, measure, ring, status, warning_ink,
 };
 
@@ -351,23 +351,23 @@ fn alert(p: Paint) -> El {
 }
 
 impl Stage {
-    fn copy_pressed(&mut self, _: u64) {
+    fn copy_pressed(&mut self, _: Click) {
         self.command(Command::Copy);
     }
 
-    fn play_pressed(&mut self, _: u64) {
+    fn play_pressed(&mut self, _: Click) {
         self.command(Command::Open);
     }
 
-    fn folder_pressed(&mut self, _: u64) {
+    fn folder_pressed(&mut self, _: Click) {
         self.command(Command::OpenFolder);
     }
 
-    fn share_pressed(&mut self, _: u64) {
+    fn share_pressed(&mut self, _: Click) {
         self.command(Command::Publish);
     }
 
-    fn hand_over_pressed(&mut self, _: u64) {
+    fn hand_over_pressed(&mut self, _: Click) {
         self.command(Command::Meeting);
     }
 }

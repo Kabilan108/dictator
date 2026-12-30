@@ -19,6 +19,7 @@ use crate::capture::protocol::{
 use super::super::picker::{self, PickRequest, Picker};
 use super::opening::Opened;
 use super::stage::{self, Backdrop, Ledger, Shared, Stage};
+use super::strip::Click;
 use super::{CaptureOverlay, Input, KeyLabel, Setup, install};
 
 const SCREEN: (f32, f32) = (1280.0, 720.0);
@@ -623,7 +624,7 @@ fn drawing(stage: &Shared, frame: [f64; 4], backdrop: Backdrop) {
 fn discard(stage: &Shared, backdrop: Backdrop) {
     let mut play = Play::new(stage, REGION, backdrop);
     let at = play.now_ns;
-    play.stage.bin_pressed(at);
+    play.stage.bin_pressed(Click::single(at));
     play.wait(700);
 }
 

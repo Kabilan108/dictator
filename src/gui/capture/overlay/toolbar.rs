@@ -13,14 +13,15 @@ use crate::capture::protocol::KeyDisplay;
 
 use super::super::super::controls::Paint;
 use super::super::super::icons::{PAUSE, PLAY, TRASH};
+use super::board::seconds;
 use super::card::{CHECK_DRAWN, Card};
 use super::marks::ink_color;
 use super::spring::{MAX_STEP, OPACITY, Track};
 use super::stage::{Shared, Stage};
 use super::strip::{
-    ARROW, BUTTON, GAP, GLYPH, KEYBOARD, KEYBOARD_OFF, Look, NUMBER, PAD_BUTTON, PAD_TEXT, PEN,
-    POINTER, Press, RECTANGLE, STOP, Strip, clock, icon_button, label_button, label_style, ring,
-    rule, warning_ink,
+    ARROW, BUTTON, Click, GAP, GLYPH, KEYBOARD, KEYBOARD_OFF, Look, NUMBER, PAD_BUTTON, PAD_TEXT,
+    PEN, POINTER, Press, RECTANGLE, STOP, Strip, clock, icon_button, label_button, label_style,
+    ring, rule, warning_ink,
 };
 
 /// The layer-shell namespace that niri's layer rule names.
@@ -56,8 +57,6 @@ const SINK: f32 = 8.0;
 
 /// How long "Discard?" waits for the second press.
 const ASKS: f64 = 3.0;
-/// A second press this soon is the rest of a double click, not an answer.
-const TOO_SOON: f64 = 0.3;
 /// How long the card stays after the last thing that happened to it.
 const STAYS: f64 = 10.0;
 /// How long it stays at least once the pointer has left it.
@@ -153,6 +152,8 @@ pub(super) struct Toolbar {
     now: Option<f64>,
     /// When "Discard?" was asked, while it is.
     asked: Option<f64>,
+    /// When the bin was last pressed.
+    binned: f64,
     over: bool,
     /// When the pointer last did something here, or left.
     stirred: f64,
@@ -169,6 +170,7 @@ impl Toolbar {
             show,
             now: None,
             asked: None,
+            binned: f64::NEG_INFINITY,
             over: false,
             stirred: f64::NEG_INFINITY,
         }
@@ -215,19 +217,21 @@ impl Toolbar {
         self.over && now < self.stirred + PARKED
     }
 
-    /// A press on the bin. The second one, if it comes in time, is an answer.
-    pub(super) fn press_bin(&mut self, now: f64) -> bool {
-        match self.asked {
-            Some(at) if now < at + TOO_SOON => false,
-            Some(_) => {
-                self.asked = None;
-                true
-            }
-            None => {
-                self.asked = Some(now);
-                false
-            }
+    /// A press on the bin. The second one is an answer if it comes in time and
+    /// is not the rest of a double click. Rune does not count one as such when
+    /// the pointer slipped in between, so the time alone is enough as well.
+    pub(super) fn press_bin(&mut self, click: Click) -> bool {
+        let now = seconds(click.now_ns);
+        let repeats = click.count > 1 || now <= self.binned + click.double;
+        self.binned = now;
+        if self.asked.is_none_or(|at| now >= at + ASKS) {
+            self.asked = Some(now);
+            return false;
         }
+        if !repeats {
+            self.asked = None;
+        }
+        !repeats
     }
 
     fn asks(&self) -> bool {
@@ -590,10 +594,10 @@ fn tools(p: Paint, strip: Strip, reading: &Reading, live: bool, faded: f32) -> S
     let mut strip = strip.add(TOOL_W, pointer.opacity(faded));
     for (kind, label, glyph) in TOOLS {
         let press: Press = match kind {
-            Tool::Pen => |stage, now| stage.tool_pressed(Tool::Pen, now),
-            Tool::Pin => |stage, now| stage.tool_pressed(Tool::Pin, now),
-            Tool::Arrow => |stage, now| stage.tool_pressed(Tool::Arrow, now),
-            Tool::Rectangle => |stage, now| stage.tool_pressed(Tool::Rectangle, now),
+            Tool::Pen => |stage, click| stage.tool_pressed(Tool::Pen, click),
+            Tool::Pin => |stage, click| stage.tool_pressed(Tool::Pin, click),
+            Tool::Arrow => |stage, click| stage.tool_pressed(Tool::Arrow, click),
+            Tool::Rectangle => |stage, click| stage.tool_pressed(Tool::Rectangle, click),
         };
         let key = reading.keys.key(DrawingAction::Tool(kind));
         let on = reading.drawing && kind == reading.tool;
@@ -671,7 +675,7 @@ fn choice(
             tx.instant();
         })
         .on_press(move |shared: &mut Shared, tx: &mut Tx| {
-            shared.press(press);
+            shared.press(press, tx);
             tx.instant();
         })
 }

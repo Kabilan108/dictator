@@ -17,8 +17,30 @@ const LABEL_PAD: f32 = 12.0;
 const LABEL_GAP: f32 = 7.0;
 const LABEL_GLYPH: f32 = 15.0;
 
-/// What a press does, at that moment in nanoseconds of `CLOCK_MONOTONIC`.
-pub(super) type Press = fn(&mut Stage, u64);
+/// What a press does.
+pub(super) type Press = fn(&mut Stage, Click);
+
+/// One press of a button.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Click {
+    /// Of `CLOCK_MONOTONIC`.
+    pub(super) now_ns: u64,
+    /// 2 for the second press of a double click.
+    pub(super) count: u32,
+    /// How far apart the presses of a double click may be, in seconds.
+    pub(super) double: f64,
+}
+
+impl Click {
+    /// For pictures and tests, which press without a pointer.
+    pub(super) fn single(now_ns: u64) -> Self {
+        Self {
+            now_ns,
+            count: 1,
+            double: 0.5,
+        }
+    }
+}
 
 macro_rules! line_icon {
     ($static:ident, $name:literal, $body:literal) => {
@@ -184,7 +206,7 @@ fn button(p: Paint, look: Look, width: f32, press: Option<Press>) -> El {
             tx.instant();
         })
         .on_press(move |shared: &mut Shared, tx: &mut Tx| {
-            shared.press(press);
+            shared.press(press, tx);
             tx.instant();
         })
 }
