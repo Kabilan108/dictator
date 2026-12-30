@@ -352,6 +352,7 @@ impl Machine {
                     "Meeting recordings have no drawing"
                 },
             ),
+            Action::ShowKeys => (false, "Shown keys cannot be changed yet"),
             Action::Rename | Action::Export | Action::Publish | Action::Meeting => match outcome {
                 None => (false, "There is no finished recording"),
                 Some(outcome) if !outcome.movie_present => {
@@ -408,6 +409,7 @@ impl Machine {
             Command::Cancel => Action::Cancel,
             Command::Dismiss => Action::Dismiss,
             Command::Draw { .. } => Action::Draw,
+            Command::ShowKeys { .. } => Action::ShowKeys,
             Command::Rename { .. } => Action::Rename,
             Command::Export { .. } => Action::Export,
             Command::Publish => Action::Publish,
@@ -444,6 +446,7 @@ impl Machine {
                 let on = on.unwrap_or(!self.drawing());
                 self.draw(on)
             }
+            Command::ShowKeys { .. } => Vec::new(),
             Command::Rename { title } => {
                 let title = naming::safe_title(&title, &self.info.title);
                 self.outcome().map_or_else(Vec::new, |outcome| {
@@ -1042,6 +1045,7 @@ impl Machine {
             desktop_audio: self.info.desktop_audio,
             keys: self.info.keys,
             drawing: self.drawing(),
+            toolbar: !matches!(self.phase(), Phase::Idle | Phase::Selecting),
             actions: self.actions(),
             defaults: self.defaults(),
             ..State::default()

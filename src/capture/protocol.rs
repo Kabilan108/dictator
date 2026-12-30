@@ -92,6 +92,10 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
     },
+    /// Which keys to show for the rest of this recording. `All` is refused.
+    ShowKeys {
+        keys: KeyDisplay,
+    },
     Rename {
         title: String,
     },
@@ -125,6 +129,7 @@ pub enum Action {
     Cancel,
     Dismiss,
     Draw,
+    ShowKeys,
     Rename,
     Export,
     Publish,
@@ -225,6 +230,9 @@ pub struct State {
     pub keys: KeyDisplay,
     #[serde(default)]
     pub drawing: bool,
+    /// Whether the toolbar, its progress or its card is on screen.
+    #[serde(default)]
+    pub toolbar: bool,
     pub actions: Vec<Action>,
     #[serde(default)]
     pub defaults: Defaults,
