@@ -126,14 +126,14 @@ impl ServiceHandle {
     /// `pen` is whether the pen is on, which a held draw key does not change.
     /// Neither comes back through `Overlay::draw`.
     pub fn set_drawing(&self, active: bool, pen: bool) {
-        self.door.send(Msg::Drawing(self.run, active, pen));
+        self.door.drawing(self.run, active, pen);
     }
 
     /// The pointer went onto the overlay's own controls, or left them. Until it
     /// leaves, its buttons, wheel and drags are not recorded as the app's. The
     /// keyboard is not affected.
     pub fn set_pointer_taken(&self, taken: bool) {
-        self.door.send(Msg::PointerTaken(self.run, taken));
+        self.door.pointer_taken(self.run, taken);
     }
 
     /// Every stroke of the recording so far, sent whenever one is finished,

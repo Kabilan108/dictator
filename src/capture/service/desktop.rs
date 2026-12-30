@@ -10,7 +10,7 @@ use super::ports::{Clip, Desktop};
 use crate::capture::input::display_path;
 
 /// Its failure has to be known before the overlay shows the ending.
-const COPY_LIMIT: Duration = Duration::from_millis(1500);
+pub(super) const COPY_LIMIT: Duration = Duration::from_millis(1500);
 const _: () = assert!(COPY_LIMIT.as_millis() < super::engine::COPY_PATIENCE.as_millis());
 
 /// The compositor of the session, and `xdg-open`.

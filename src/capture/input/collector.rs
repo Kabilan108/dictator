@@ -5,9 +5,9 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::model::{CursorSample, Event, Target, WindowEntry, WindowSnapshot};
@@ -229,9 +229,10 @@ impl Core {
         self.wake.send();
     }
 
-    /// Shows other keys from here on. One that is down, or that still waits to
-    /// be decided, belongs to neither side, as at a pause. The draw key is
-    /// heard in every mode, so a hold goes on.
+    /// Shows other keys as of `at_ns`, a moment ago. What was shown from after
+    /// that is taken back. One that is down, or that still waits to be decided,
+    /// belongs to neither side, as at a pause. The draw key is heard in every
+    /// mode, so a hold goes on.
     fn show_keys(&mut self, display: KeyDisplay, at_ns: u64) {
         if self.display == display {
             return;
@@ -240,6 +241,7 @@ impl Core {
         self.display_since = Some(at_ns);
         self.wanted_keys |= display != KeyDisplay::Off;
         self.epoch += 1;
+        self.feed.withdraw_keys(at_ns);
         self.cut_shown(at_ns);
         let waiting = std::mem::take(&mut self.waiting);
         self.waiting = waiting
@@ -1002,6 +1004,53 @@ impl Places {
     }
 }
 
+/// What can be changed about a recording's input while it runs, at once and
+/// from any thread, whatever the collector itself is busy with. Every change
+/// counts from `at_ns`, when it was asked for.
+#[derive(Clone)]
+pub struct Switches(Arc<Mutex<Core>>);
+
+/// Nobody holds the lock for long, so only a reader that hangs takes this.
+const LOCK_LIMIT: Duration = Duration::from_secs(1);
+
+impl Switches {
+    /// Shows other keys, in this recording only. After an error nothing has
+    /// changed.
+    pub fn show_keys(&self, display: KeyDisplay, at_ns: u64) -> Result<(), String> {
+        let deadline = Instant::now() + LOCK_LIMIT;
+        let mut core = loop {
+            match self.0.try_lock() {
+                Ok(core) => break core,
+                Err(TryLockError::Poisoned(core)) => break core.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err("The keyboard reader does not answer".into());
+                }
+            }
+        };
+        core.show_keys(display, at_ns);
+        core.mode.set(display);
+        let feed = core.feed.clone();
+        drop(core);
+        feed.wake();
+        Ok(())
+    }
+
+    /// While drawing, buttons, wheel and keys belong to the overlay's tools:
+    /// they are neither recorded nor reported, except the draw key.
+    pub fn set_drawing(&self, drawing: bool, at_ns: u64) {
+        update(&self.0, |core| core.set_drawing(drawing, at_ns));
+    }
+
+    /// While the pointer is on the overlay's own controls, its buttons, wheel
+    /// and drags are neither recorded nor reported. Keys still are.
+    pub fn set_pointer_taken(&self, taken: bool, at_ns: u64) {
+        update(&self.0, |core| core.set_pointer_taken(taken, at_ns));
+    }
+}
+
 /// The input sources of one recording. Dropping it stops them.
 pub struct Collector {
     core: Arc<Mutex<Core>>,
@@ -1286,29 +1335,8 @@ impl Collector {
         self.feed.cutoff().clone()
     }
 
-    /// While drawing, buttons, wheel and keys belong to the overlay's tools:
-    /// they are neither recorded nor reported, except the draw key.
-    pub fn set_drawing(&self, drawing: bool) {
-        update(&self.core, |core| core.set_drawing(drawing, monotonic_ns()));
-    }
-
-    /// While the pointer is on the overlay's own controls, its buttons, wheel
-    /// and drags are neither recorded nor reported. Keys still are.
-    pub fn set_pointer_taken(&self, taken: bool) {
-        update(&self.core, |core| {
-            core.set_pointer_taken(taken, monotonic_ns());
-        });
-    }
-
-    /// Shows other keys from now on, in this recording only.
-    pub fn show_keys(&self, display: KeyDisplay) {
-        let mode = lock(&self.core).mode.clone();
-        // Closed ahead of everything else, and opened after it.
-        if display == KeyDisplay::Off {
-            mode.set(display);
-        }
-        update(&self.core, |core| core.show_keys(display, monotonic_ns()));
-        mode.set(display);
+    pub fn switches(&self) -> Switches {
+        Switches(Arc::clone(&self.core))
     }
 
     /// Whether shortcuts can be shown, which can change at any time.

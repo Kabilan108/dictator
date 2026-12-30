@@ -747,28 +747,44 @@ fn a_published_link_is_copied_even_after_a_dismissal() {
         url: Some("https://x.test/1".into()),
         recording: None,
     };
-    let copy = |current| {
+    let copy = |of| {
         [Effect::Copy {
             what: Copied::Link("https://x.test/1".into()),
-            current,
+            of,
         }]
     };
     let mut machine = done(Preset::Record);
     machine.command(Command::Publish, at(9000)).unwrap();
-    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(true));
-    machine.copied(Ok(()));
+    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(1));
+    machine.copied(1, Ok(()));
     let result = machine.state(0).result.unwrap();
     assert!(result.copied && result.url.is_some());
-    assert_eq!(
-        machine.command(Command::Copy, at(9000)).unwrap(),
-        copy(true)
-    );
+    assert_eq!(machine.command(Command::Copy, at(9000)).unwrap(), copy(1));
 
     let mut machine = done(Preset::Record);
     machine.command(Command::Publish, at(9000)).unwrap();
     machine.command(Command::Dismiss, at(9100)).unwrap();
-    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(false));
+    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(1));
     assert_eq!(machine.phase(), Phase::Idle);
+    assert!(!machine.is_on_show(1));
+    // The answer finds it while the next recording is on its way too.
+    machine.command(start(Preset::Record), at(9200)).unwrap();
+    machine.copied(1, Ok(()));
+    machine.command(Command::Cancel, at(9300)).unwrap();
+    let last = machine.state(0).last.unwrap();
+    assert!(last.copied && last.url.is_some());
+
+    // One that another recording has replaced is copied for nobody.
+    let mut machine = done(Preset::Record);
+    machine.command(Command::Publish, at(9000)).unwrap();
+    machine.command(start(Preset::Record), at(9100)).unwrap();
+    machine.picked(2, Ok(Some(target())));
+    machine.started(2, Ok(9200 * MS));
+    machine.command(STOP, at(9500)).unwrap();
+    machine.stopped(2, movie());
+    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(0));
+    machine.copied(0, Ok(()));
+    assert!(!machine.state(0).result.unwrap().copied);
 }
 
 #[test]
@@ -783,10 +799,10 @@ fn copying_prefers_the_link_then_the_bundle_then_the_movie() {
     assert_eq!(copied(done(Preset::Annotate)), bundle);
 
     let mut machine = done(Preset::Annotate);
-    machine.copied(Err("no display".into()));
+    machine.copied(1, Err("no display".into()));
     let result = machine.state(0).result.unwrap();
     assert!(!result.copied && result.warning.unwrap().contains("no display"));
-    machine.copied(Ok(()));
+    machine.copied(1, Ok(()));
     let result = machine.state(0).result.unwrap();
     assert_eq!((result.copied, result.warning), (true, None));
 }
@@ -824,7 +840,7 @@ fn a_recovered_recording_shows_only_when_nothing_else_does() {
 #[test]
 fn the_last_recording_stays_at_hand_until_another_is_finished() {
     let mut machine = done(Preset::Annotate);
-    machine.copied(Ok(()));
+    machine.copied(1, Ok(()));
     let result = machine.state(0).result;
     machine.command(Command::Dismiss, at(8000)).unwrap();
     let state = machine.state(0);
@@ -867,13 +883,13 @@ fn copying_and_opening_the_last_recording_say_what_became_of_it() {
         &effects[..],
         [Effect::Copy {
             what: Copied::Bundle(_),
-            current: true
+            of: 1
         }]
     ));
-    machine.copied(Err("no display".into()));
+    machine.copied(1, Err("no display".into()));
     let last = machine.state(0).last.unwrap();
     assert!(!last.copied && last.warning.unwrap().contains("no display"));
-    machine.copied(Ok(()));
+    machine.copied(1, Ok(()));
     let last = machine.state(0).last.unwrap();
     assert_eq!((last.copied, last.warning), (true, None));
 
@@ -956,7 +972,10 @@ fn shown_keys_change_for_this_recording_only() {
     let mut machine = readable(recording(Preset::Annotate));
     assert_eq!(machine.state(0).keys, KeyDisplay::Shortcuts);
     let off = machine.command(show(KeyDisplay::Off), at(2000)).unwrap();
-    assert_eq!(off, [Effect::ShowKeys(KeyDisplay::Off)]);
+    let (keys, at_ns) = (KeyDisplay::Off, 2000 * MS);
+    assert_eq!(off, [Effect::ShowKeys { keys, at_ns }]);
+    assert_eq!(machine.state(0).keys, KeyDisplay::Shortcuts, "not yet");
+    machine.keys_shown(keys);
     assert_eq!(machine.state(0).keys, KeyDisplay::Off);
     let again = machine.command(show(KeyDisplay::Off), at(2001)).unwrap();
     assert_eq!(again, []);

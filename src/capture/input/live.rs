@@ -222,6 +222,14 @@ impl LiveFeed {
         self.lock().queue.retain(passes);
     }
 
+    /// Takes back unread keys from after a change of what is shown.
+    pub(super) fn withdraw_keys(&self, after_ns: u64) {
+        let is_late = |(at_ns, live): &(u64, Live)| {
+            matches!(live, Live::Keys(_)) && at_ns.saturating_add(MARGIN_NS) > after_ns
+        };
+        self.lock().queue.retain(|queued| !is_late(queued));
+    }
+
     /// Unread positions collapse into the newest, and so do unread versions of
     /// one key item, without moving past a button or draw key message. `wake`
     /// has to follow once the caller holds no lock.

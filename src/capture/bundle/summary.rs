@@ -12,6 +12,7 @@ use super::said::{TRANSCRIPT, transcript_markdown};
 use super::share::DETAILS;
 use super::text::{
     CLAUSE_GAP_MS, ends_clause, format_clock, join_words, name, normalized, one_line, quoted,
+    shared_reason,
 };
 use crate::capture::analysis::{
     COALESCE_MS, describe_event, marks_on, pressed, settled_events, times,
@@ -75,7 +76,7 @@ pub fn summary_markdown(annotation: &Annotation, movie: Option<&str>) -> String 
             "What was said, without the marks: {TRANSCRIPT}.\n"
         ));
     }
-    summary(annotation, &annotation.id, &pictures)
+    summary(annotation, &annotation.id, &pictures, shared_reason)
 }
 
 /// The summary for an agent on this machine, which can read the folder.
@@ -85,7 +86,12 @@ pub fn local_summary(annotation: &Annotation, dir: &Path) -> String {
         let sheet = with_sheet(annotation);
         pictures = open_first(&format!("{sheet}frames/ in that folder"));
     }
-    summary(annotation, &dir.display().to_string(), &pictures)
+    summary(
+        annotation,
+        &dir.display().to_string(),
+        &pictures,
+        |reason| reason,
+    )
 }
 
 fn with_sheet(annotation: &Annotation) -> String {
@@ -102,7 +108,12 @@ fn open_first(pictures: &str) -> String {
     )
 }
 
-fn summary(annotation: &Annotation, place: &str, pictures: &str) -> String {
+fn summary(
+    annotation: &Annotation,
+    place: &str,
+    pictures: &str,
+    reason_for: impl Fn(&str) -> &str,
+) -> String {
     let mut out = format!("[dictator-capture {}", format_clock(annotation.duration_ms));
     for part in [
         &quoted(&name(&annotation.title)),
@@ -126,7 +137,7 @@ fn summary(annotation: &Annotation, place: &str, pictures: &str) -> String {
         } else {
             "Incomplete transcript"
         };
-        out.push_str(&format!("{what}: {}\n", one_line(reason, 400)));
+        out.push_str(&format!("{what}: {}\n", one_line(reason_for(reason), 400)));
     }
     if transcript.estimated {
         out.push_str(
@@ -883,6 +894,22 @@ mod tests {
             bare.matches(".md").count() + bare.matches(".zip").count(),
             0
         );
+    }
+
+    #[test]
+    fn why_there_is_no_transcript_is_sent_along_without_a_path() {
+        let mut annotation = fixture::annotation();
+        let reason = "/home/someone/config.json is not valid JSON: at line 1";
+        annotation.transcript.missing = Some(reason.into());
+        let shared = [
+            summary_markdown(&annotation, None),
+            transcript_markdown(&annotation).unwrap(),
+        ];
+        for text in shared {
+            assert!(!text.contains("someone"), "{text}");
+            assert!(text.contains("transcription could not start"), "{text}");
+        }
+        assert!(agent_text(&annotation, Path::new("/x")).contains(reason));
     }
 
     #[test]
