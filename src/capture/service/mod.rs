@@ -11,7 +11,7 @@
 //! - [`ui`]: the channel to the overlay and picker on the main thread
 //! - `socket`, [`client`], [`cli`]: how everyone else talks to it
 //! - [`journal`]: what survives a crash
-//! - [`jobs`]: exports and the publish and meeting commands
+//! - [`jobs`]: the publish and meeting commands
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;

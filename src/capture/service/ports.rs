@@ -18,7 +18,7 @@ use crate::capture::clock::CaptureClock;
 use crate::capture::drawing_keys::DrawingKeys;
 use crate::capture::input::{Cutoff, LiveFeed};
 use crate::capture::model::{CursorSample, Event, Rect, Session, Stroke, Target, WindowSnapshot};
-use crate::capture::protocol::{ExportFormat, KeyDisplay, Preset, Progress, State, TargetKind};
+use crate::capture::protocol::{KeyDisplay, Preset, Progress, State, TargetKind};
 use crate::utils::Config;
 
 /// Everything the service is built from.
@@ -29,7 +29,6 @@ pub struct Parts {
     pub input: Arc<dyn Input>,
     pub overlay: Arc<dyn Overlay>,
     pub pipeline: Arc<dyn Pipeline>,
-    pub exporter: Arc<dyn Exporter>,
     pub desktop: Arc<dyn Desktop>,
 }
 
@@ -274,17 +273,6 @@ pub trait Pipeline: Send + Sync {
         progress: &(dyn Fn(Progress) + Sync),
         cancel: &CancellationToken,
     ) -> Result<PipelineOutput, String>;
-}
-
-pub trait Exporter: Send + Sync {
-    /// Writes `output`, whose extension matches `format`.
-    fn export(
-        &self,
-        movie: &Path,
-        output: &Path,
-        format: ExportFormat,
-        cancel: &CancellationToken,
-    ) -> Result<(), String>;
 }
 
 /// The clipboard and the default apps.

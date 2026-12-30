@@ -1,4 +1,4 @@
-//! The recorder, the bundle builder and the exporter as the service's parts.
+//! The recorder and the bundle builder as the service's parts.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -10,12 +10,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::bundle::{self, Library, Narrator};
 use super::model::Frame;
-use super::protocol::{ExportFormat, Progress};
+use super::protocol::Progress;
 use super::recorder::{self, Event, Options, Outputs};
 use super::service::machine::ended_early_because;
 use super::service::ports::{
-    Exporter, Movie, OnDeath, Pipeline, PipelineInput, PipelineOutput, Recorder, Recording,
-    RecordingSpec, Unrecovered,
+    Movie, OnDeath, Pipeline, PipelineInput, PipelineOutput, Recorder, Recording, RecordingSpec,
+    Unrecovered,
 };
 use crate::audio::WhisperClient;
 
@@ -397,21 +397,6 @@ impl Pipeline for Bundles {
         cancel: &CancellationToken,
     ) -> Result<PipelineOutput, String> {
         self.build(&input, progress, cancel).map_err(sentence)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MovieExporter;
-
-impl Exporter for MovieExporter {
-    fn export(
-        &self,
-        movie: &Path,
-        output: &Path,
-        format: ExportFormat,
-        cancel: &CancellationToken,
-    ) -> Result<(), String> {
-        recorder::export(movie, format, output, cancel, |_| {}).map_err(sentence)
     }
 }
 

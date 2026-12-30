@@ -13,7 +13,7 @@ use super::fakes::{Act, Fakes, Script, quick_dir, stroke};
 use super::*;
 use crate::capture::clock::monotonic_ns;
 use crate::capture::protocol::{
-    Action, ExportFormat, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest, State,
+    Action, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest, State,
 };
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -375,8 +375,8 @@ fn a_meeting_reads_no_keys_and_runs_its_command() {
 }
 
 #[test]
-fn a_finished_recording_can_be_renamed_exported_and_opened() {
-    let fakes = scripted(|script| script.export = Act::Fail);
+fn a_finished_recording_can_be_renamed_published_and_opened() {
+    let fakes = Fakes::default();
     let (rig, _service, mut client) = recording(Preset::Record, &fakes);
     client.send(STOP).unwrap();
     wait_phase(&mut client, Phase::Done);
@@ -396,34 +396,31 @@ fn a_finished_recording_can_be_renamed_exported_and_opened() {
     client.send(Command::OpenFolder).unwrap();
     assert!(fakes.called(&format!("open {}", rig.path("rec").display())));
 
+    let offers = |state: &State| state.actions.contains(&Action::Publish);
+    assert!(!offers(&rig.client().state().unwrap()));
+    let publish_with = |script: &str| {
+        let command = json!(["/bin/sh", "-c", script]);
+        let settings = json!({"version": 1, "capture": {"publish_command": command}});
+        std::fs::write(rig.path("runtime.json"), settings.to_string()).unwrap();
+    };
+    publish_with("exit 1");
+    wait_for(&mut client, "the new command is noticed", offers);
     let job = |client: &mut Client, phase: JobPhase| {
         wait_for(
             client,
-            "the export ends",
+            "the job ends",
             |state| matches!(&state.job, Some(job) if job.phase == phase),
         )
     };
-    let format = ExportFormat::Gif;
-    client.send(Command::Export { format }).unwrap();
+    client.send(Command::Publish).unwrap();
     let state = job(&mut client, JobPhase::Error);
-    assert!(
-        state.actions.contains(&Action::Export),
-        "it can be tried again"
-    );
-    fakes.script().export = Act::Succeed;
-    client.send(Command::Export { format }).unwrap();
-    job(&mut client, JobPhase::Done);
-    assert!(rig.path("rec/a b.gif").is_file());
+    assert!(offers(&state), "it can be tried again");
+    publish_with("echo https://x.test/a");
+    client.send(Command::Publish).unwrap();
+    let state = job(&mut client, JobPhase::Done);
+    let url = state.result.unwrap().url;
+    assert_eq!(url.as_deref(), Some("https://x.test/a"));
 
-    assert!(!state.actions.contains(&Action::Publish));
-    std::fs::write(
-        rig.path("runtime.json"),
-        json!({"version": 1, "capture": {"publish_command": ["true"]}}).to_string(),
-    )
-    .unwrap();
-    wait_for(&mut client, "the new command is noticed", |state| {
-        state.actions.contains(&Action::Publish)
-    });
     std::fs::remove_file(&renamed).unwrap();
     wait_for(&mut client, "the missing file is noticed", |state| {
         !state.actions.contains(&Action::Open)
@@ -1197,7 +1194,7 @@ fn a_crash_during_a_hand_off_leaves_it_unknown() {
     let _service = rig.serve(&Fakes::default());
     let state = wait_phase(&mut rig.client(), Phase::Done);
     assert!(!state.actions.contains(&Action::Meeting));
-    assert!(state.actions.contains(&Action::Export));
+    assert!(state.actions.contains(&Action::Rename));
     let warning = state.result.unwrap().warning.unwrap();
     assert!(
         warning.contains("may already have been handed"),

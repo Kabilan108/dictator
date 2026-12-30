@@ -141,7 +141,7 @@ let parts = Parts {
     picker: ui.clone(),
     overlay: ui,
     input: Arc::new(SessionInput),
-    recorder, pipeline, exporter,
+    recorder, pipeline,
     desktop: Arc::new(SessionDesktop),
 };
 let service = Service::start(parts, Options::default(), move || port.quit())?;

@@ -16,7 +16,7 @@ use super::overlay::{self, CaptureOverlay, KeyLabel, Output, Setup};
 use super::picker::{self, Choice, Picker};
 use crate::capture::input::{self, Desktop, DesktopWindow, Live, LiveFeed};
 use crate::capture::model::{Rect, Stroke};
-use crate::capture::parts::{Bundles, MovieExporter, ScreenRecorder};
+use crate::capture::parts::{Bundles, ScreenRecorder};
 use crate::capture::protocol::{Command, TargetKind};
 use crate::capture::recorder;
 use crate::capture::service::desktop::SessionDesktop;
@@ -58,7 +58,6 @@ pub fn serve(options: Options) -> Result<()> {
         recorder: Arc::new(ScreenRecorder),
         input: Arc::new(SessionInput),
         pipeline: Arc::new(Bundles::default()),
-        exporter: Arc::new(MovieExporter),
         desktop: Arc::new(SessionDesktop),
     };
     let service = Service::start(parts, options, move |ended| {

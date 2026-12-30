@@ -123,19 +123,16 @@ fn failed() -> Machine {
     machine
 }
 
-fn exporting() -> Machine {
+fn publishing() -> Machine {
     let mut machine = done(Preset::Record);
-    let format = ExportFormat::Gif;
-    machine
-        .command(Command::Export { format }, at(9000))
-        .unwrap();
+    machine.command(Command::Publish, at(9000)).unwrap();
     machine
 }
 
 /// Every situation the service can be in, with what it must offer there.
 fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
     let finished = [
-        Start, Dismiss, Rename, Export, Publish, Meeting, Copy, Open, OpenFolder,
+        Start, Dismiss, Rename, Publish, Meeting, Copy, Open, OpenFolder,
     ];
     let without = |left_out: &[Action]| -> Vec<Action> {
         finished
@@ -151,8 +148,8 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
         .unwrap();
     let mut meeting_job = stopping(Preset::Meeting);
     meeting_job.stopped(1, movie());
-    let mut failed_job = exporting();
-    failed_job.job_finished(1, Err("no codec".into()), true);
+    let mut failed_job = publishing();
+    failed_job.job_finished(1, Err("no network".into()), true);
     let hand_off = |failure: Failure| {
         let mut machine = stopping(Preset::Meeting);
         machine.stopped(1, movie());
@@ -262,13 +259,13 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             "handing off",
             meeting_job,
             Phase::Done,
-            without(&[Rename, Export, Publish, Meeting]),
+            without(&[Rename, Publish, Meeting]),
         ),
         (
-            "exporting",
-            exporting(),
+            "publishing",
+            publishing(),
             Phase::Done,
-            without(&[Rename, Export, Publish, Meeting]),
+            without(&[Rename, Publish, Meeting]),
         ),
         (
             "after a failed job",
@@ -326,12 +323,6 @@ fn commands() -> Vec<(Command, Vec<Action>)> {
         (Command::Draw { on: None }, vec![Draw]),
         (Command::Draw { on: Some(true) }, vec![Draw]),
         (Command::Rename { title: "x".into() }, vec![Rename]),
-        (
-            Command::Export {
-                format: ExportFormat::Webm,
-            },
-            vec![Export],
-        ),
         (Command::Publish, vec![Publish]),
         (Command::Meeting, vec![Meeting]),
         (Command::Copy, vec![Copy]),
@@ -828,10 +819,7 @@ fn an_unknown_hand_off_stays_unknown_after_other_jobs() {
         "It was killed. It may have taken the recording already"
     );
 
-    let format = ExportFormat::Gif;
-    machine
-        .command(Command::Export { format }, at(9100))
-        .unwrap();
+    machine.command(Command::Publish, at(9100)).unwrap();
     machine.job_finished(2, Ok(JobOutput::default()), true);
     assert!(!machine.actions().contains(&Meeting));
     let refusal = machine.command(Command::Meeting, at(9200)).unwrap_err();

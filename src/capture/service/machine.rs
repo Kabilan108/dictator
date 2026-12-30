@@ -14,11 +14,11 @@ use super::ports::{Movie, PickRequest, Picked, PipelineOutput};
 use crate::capture::clock::CaptureClock;
 use crate::capture::config::CaptureSettings;
 use crate::capture::protocol::{
-    Action, AudioDefaults, CaptureResult, Command, Defaults, ExportFormat, Job, JobKind, JobPhase,
-    KeyDisplay, Phase, Preset, Progress, StartRequest, State,
+    Action, AudioDefaults, CaptureResult, Command, Defaults, Job, JobKind, JobPhase, KeyDisplay,
+    Phase, Preset, Progress, StartRequest, State,
 };
 
-pub const ALL_ACTIONS: [Action; 14] = [
+pub const ALL_ACTIONS: [Action; 13] = [
     Action::Start,
     Action::Pause,
     Action::Resume,
@@ -27,7 +27,6 @@ pub const ALL_ACTIONS: [Action; 14] = [
     Action::Dismiss,
     Action::Draw,
     Action::Rename,
-    Action::Export,
     Action::Publish,
     Action::Meeting,
     Action::Copy,
@@ -124,7 +123,6 @@ pub enum Effect {
     Job {
         id: JobId,
         kind: JobKind,
-        format: Option<ExportFormat>,
         context: JobContext,
     },
     /// `current` is false for a job whose recording was already dismissed.
@@ -162,7 +160,7 @@ pub struct Recovered {
 }
 
 /// Whether the meeting command has the recording. Kept apart from the last
-/// job, which a later export would replace.
+/// job, which a later one replaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum HandOff {
     /// Never tried, or it said that it failed.
@@ -352,7 +350,7 @@ impl Machine {
                     "Meeting recordings have no drawing"
                 },
             ),
-            Action::Rename | Action::Export | Action::Publish | Action::Meeting => match outcome {
+            Action::Rename | Action::Publish | Action::Meeting => match outcome {
                 None => (false, "There is no finished recording"),
                 Some(outcome) if !outcome.movie_present => {
                     (false, "The recording is no longer where it was saved")
@@ -409,7 +407,6 @@ impl Machine {
             Command::Dismiss => Action::Dismiss,
             Command::Draw { .. } => Action::Draw,
             Command::Rename { .. } => Action::Rename,
-            Command::Export { .. } => Action::Export,
             Command::Publish => Action::Publish,
             Command::Meeting => Action::Meeting,
             Command::Copy => Action::Copy,
@@ -453,9 +450,8 @@ impl Machine {
                     }]
                 })
             }
-            Command::Export { format } => self.start_job(JobKind::Export, Some(format)),
-            Command::Publish => self.start_job(JobKind::Publish, None),
-            Command::Meeting => self.start_job(JobKind::Meeting, None),
+            Command::Publish => self.start_job(JobKind::Publish),
+            Command::Meeting => self.start_job(JobKind::Meeting),
             Command::Copy => self.outcome().map_or_else(Vec::new, |outcome| {
                 let text = outcome
                     .result
@@ -812,7 +808,7 @@ impl Machine {
             }
             After::Meeting => {
                 self.done(result, None);
-                self.start_job(JobKind::Meeting, None)
+                self.start_job(JobKind::Meeting)
             }
         }
     }
@@ -881,7 +877,7 @@ impl Machine {
         }));
     }
 
-    fn start_job(&mut self, kind: JobKind, format: Option<ExportFormat>) -> Vec<Effect> {
+    fn start_job(&mut self, kind: JobKind) -> Vec<Effect> {
         let info = self.info.clone();
         let Stage::Done(outcome) = &mut self.stage else {
             return Vec::new();
@@ -893,7 +889,6 @@ impl Machine {
             Job {
                 kind,
                 phase: JobPhase::Running,
-                format,
                 output: None,
                 error: None,
             },
@@ -901,7 +896,6 @@ impl Machine {
         vec![Effect::Job {
             id,
             kind,
-            format,
             context: job_context(&info, &outcome.result),
         }]
     }
@@ -999,7 +993,7 @@ impl Machine {
                 outcome.hand_off = HandOff::Unknown;
             }
             if recovered.meeting {
-                return self.start_job(JobKind::Meeting, None);
+                return self.start_job(JobKind::Meeting);
             }
             return Vec::new();
         }
@@ -1010,7 +1004,6 @@ impl Machine {
         vec![Effect::Job {
             id: self.last_job,
             kind: JobKind::Meeting,
-            format: None,
             context: job_context(&recovered.info, &recovered.result),
         }]
     }

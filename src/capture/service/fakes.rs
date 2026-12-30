@@ -12,7 +12,7 @@ use super::ports::*;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::input::{Cutoff, LiveFeed};
 use crate::capture::model::{Event, Rect, Session, Stroke, StrokePoint, Target, TargetMode};
-use crate::capture::protocol::{ExportFormat, Phase, Progress, State};
+use crate::capture::protocol::{Phase, Progress, State};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Act {
@@ -71,7 +71,6 @@ pub struct Script {
     pub pipeline: Act,
     /// Whether an earlier process had published the bundle.
     pub bundle_finished: bool,
-    pub export: Act,
     pub copy: Act,
     pub copy_takes: Duration,
     /// What was asked of the parts, in order.
@@ -172,7 +171,6 @@ impl Fakes {
             input: part.clone(),
             overlay: part.clone(),
             pipeline: part.clone(),
-            exporter: part.clone(),
             desktop: part,
         }
     }
@@ -556,20 +554,6 @@ impl Pipeline for Fakes {
             clipboard: "summary".into(),
             warnings: Vec::new(),
         })
-    }
-}
-
-impl Exporter for Fakes {
-    fn export(
-        &self,
-        _movie: &Path,
-        output: &Path,
-        _format: ExportFormat,
-        cancel: &CancellationToken,
-    ) -> Result<(), String> {
-        let how = self.script().export;
-        act(how, "export", Some(cancel))?;
-        std::fs::write(output, "gif").map_err(|error| error.to_string())
     }
 }
 

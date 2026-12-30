@@ -12,8 +12,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use super::client::Client;
 use crate::capture::agent::cli::AgentCommand;
 use crate::capture::protocol::{
-    Command, ExportFormat, JobKind, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest,
-    State, TargetKind, default_socket_path,
+    Command, JobKind, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest, State,
+    TargetKind, default_socket_path,
 };
 
 pub const UNIT: &str = "dictator-capture.service";
@@ -69,8 +69,6 @@ enum Commands {
     },
     /// rename the finished recording
     Rename { title: String },
-    /// convert the finished recording
-    Export { format: Format },
     /// run the publish command on the finished recording
     Publish,
     /// hand the finished recording to the meeting command, or try again
@@ -145,12 +143,6 @@ enum KeysArg {
     Off,
     Shortcuts,
     All,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Format {
-    Gif,
-    Webm,
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -297,12 +289,6 @@ fn control(service: &Remote, command: Commands, out: &mut dyn Write) -> Result<(
             on: state.map(|state| state == Switch::On),
         },
         Commands::Rename { title } => Command::Rename { title },
-        Commands::Export { format } => Command::Export {
-            format: match format {
-                Format::Gif => ExportFormat::Gif,
-                Format::Webm => ExportFormat::Webm,
-            },
-        },
         Commands::Publish => Command::Publish,
         Commands::Meeting => Command::Meeting,
         Commands::Copy => Command::Copy,
@@ -383,7 +369,6 @@ fn describe(state: &State) -> String {
     }
     if let Some(job) = &state.job {
         let kind = match job.kind {
-            JobKind::Export => "export",
             JobKind::Publish => "publish",
             JobKind::Meeting => "meeting",
         };

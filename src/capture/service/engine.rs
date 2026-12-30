@@ -31,9 +31,7 @@ use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::config::{Sources, Stamp};
 use crate::capture::input::LiveFeed;
 use crate::capture::model::{Event, Session, Stroke};
-use crate::capture::protocol::{
-    CaptureResult, Command, ExportFormat, JobKind, Phase, Preset, Progress, State,
-};
+use crate::capture::protocol::{CaptureResult, Command, JobKind, Phase, Preset, Progress, State};
 
 /// How often a running recording's ink and events are saved.
 const CHECKPOINT: Duration = if cfg!(test) {
@@ -726,12 +724,7 @@ impl Engine {
                 }
             }
             Effect::Settle => self.settle(),
-            Effect::Job {
-                id,
-                kind,
-                format,
-                context,
-            } => self.job(id, kind, format, context),
+            Effect::Job { id, kind, context } => self.job(id, kind, context),
             Effect::Copy { text, current } => {
                 let ending = self.on_screen.as_ref().map(|state| state.phase) != Some(Phase::Done);
                 if current && ending {
@@ -1335,7 +1328,7 @@ impl Engine {
         Vec::new()
     }
 
-    fn job(&mut self, id: JobId, kind: JobKind, format: Option<ExportFormat>, context: JobContext) {
+    fn job(&mut self, id: JobId, kind: JobKind, context: JobContext) {
         let settings = self.sources.load().settings;
         let mut entry = None;
         if kind == JobKind::Meeting {
@@ -1353,19 +1346,11 @@ impl Engine {
                 }
             }
         }
-        let exporter = Arc::clone(&self.parts.exporter);
-        let cancel = self.closing.clone();
         let recording = context.recording.clone();
         self.work(
             "capture-job",
             move || {
                 let finished = match kind {
-                    JobKind::Export => jobs::export(
-                        exporter.as_ref(),
-                        &context,
-                        format.unwrap_or(ExportFormat::Webm),
-                        &cancel,
-                    ),
                     JobKind::Publish => {
                         jobs::publish(&settings.publish_command, &context, jobs::PUBLISH_LIMIT)
                     }
