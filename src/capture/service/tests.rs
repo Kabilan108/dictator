@@ -529,6 +529,70 @@ fn a_pointer_taken_by_the_overlay_reaches_the_input_of_its_own_recording() {
     assert_eq!(told(&fakes), both, "it belongs to the old recording");
 }
 
+/// A recording whose input worker is busy saving for longer than any of this
+/// takes.
+fn with_a_busy_input_worker(fakes: &Fakes) -> (Rig, Service, Client) {
+    fakes.script().readable.set(true);
+    let (rig, service, mut client) = recording(Preset::Annotate, fakes);
+    wait_for(&mut client, "the keyboard is read", |state| {
+        state.actions.contains(&Action::ShowKeys)
+    });
+    fakes.script().checkpoint_takes = Duration::from_secs(3);
+    fakes.script().calls.clear();
+    eventually("a checkpoint begins", || fakes.called("checkpoint"));
+    (rig, service, client)
+}
+
+#[test]
+fn keys_are_off_for_the_input_before_anyone_is_told_so() {
+    let fakes = Fakes::default();
+    let (rig, _service, mut client) = with_a_busy_input_worker(&fakes);
+    let show = |keys| Command::ShowKeys { keys };
+    let asked_ns = monotonic_ns();
+    client.send(show(KeyDisplay::Off)).unwrap();
+    assert!(fakes.called("input shows Off"), "the worker was waited for");
+    assert!(fakes.script().keys_shown_at[0] >= asked_ns);
+    assert_eq!(rig.client().state().unwrap().keys, KeyDisplay::Off);
+
+    fakes.script().show_keys = Act::Fail;
+    let error = client.send(show(KeyDisplay::Shortcuts)).unwrap_err();
+    assert!(error.to_string().contains("keyboard reader"), "{error}");
+    assert_eq!(rig.client().state().unwrap().keys, KeyDisplay::Off);
+}
+
+#[test]
+fn a_change_of_the_shown_keys_counts_from_when_it_was_asked_for() {
+    let fakes = Fakes::default();
+    let (rig, _service, mut client) = with_a_busy_input_worker(&fakes);
+    let takes = Duration::from_millis(400);
+    fakes.script().show_keys_takes = takes;
+    let first = std::thread::spawn(move || {
+        let keys = KeyDisplay::Off;
+        client.send(Command::ShowKeys { keys }).unwrap();
+    });
+    let shown = |fakes: &Fakes| fakes.script().keys_shown_at.clone();
+    eventually("the engine is busy", || shown(&fakes).len() == 1);
+    // This one waits for the engine as well.
+    let keys = KeyDisplay::Shortcuts;
+    rig.client().send(Command::ShowKeys { keys }).unwrap();
+    first.join().unwrap();
+    let [first, second] = shown(&fakes)[..] else {
+        panic!("two changes");
+    };
+    assert!(second - first < takes.as_nanos() as u64, "{first} {second}");
+}
+
+#[test]
+fn what_the_overlay_takes_is_not_the_apps_from_the_moment_it_says_so() {
+    let fakes = Fakes::default();
+    let (_rig, _service, _client) = with_a_busy_input_worker(&fakes);
+    let overlay = fakes.script().overlay_handle.clone().unwrap();
+    overlay.set_pointer_taken(true);
+    assert!(fakes.called("input pointer taken true"));
+    overlay.set_drawing(true, true);
+    assert!(fakes.called("input drawing true"));
+}
+
 #[test]
 fn the_socket_is_private_and_survives_nonsense() {
     let rig = Rig::new();
@@ -1923,6 +1987,24 @@ fn copying_says_whether_it_worked_to_whoever_is_waiting() {
     });
     assert_eq!(fakes.script().ending_copied, Some(false));
     assert!(done.elapsed() > Duration::from_secs(1));
+}
+
+#[test]
+fn a_copy_that_took_too_long_is_an_error_in_time_and_never_reaches_the_clipboard() {
+    let fakes = Fakes::default();
+    let (_rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    client.send(STOP).unwrap();
+    wait_for(&mut client, "a copied bundle", |state| {
+        state.result.as_ref().is_some_and(|result| result.copied)
+    });
+    fakes.script().clipboard = Default::default();
+    fakes.script().clip_takes = Duration::from_secs(9);
+    let asked = Instant::now();
+    let error = client.send(Command::Copy).unwrap_err();
+    assert!(error.to_string().contains("in time"), "{error}");
+    assert!(asked.elapsed() < Duration::from_secs(8));
+    std::thread::sleep(Duration::from_secs(10).saturating_sub(asked.elapsed()));
+    assert_eq!(fakes.script().clipboard.text, "");
 }
 
 #[test]

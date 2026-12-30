@@ -38,6 +38,9 @@ pub const ALL_ACTIONS: [Action; 14] = [
 /// Counts starts, so an answer meant for an abandoned one is recognised.
 pub type Run = u64;
 pub type JobId = u64;
+/// Counts finished recordings, so what comes back about one finds it after it
+/// was dismissed. 0 is none.
+pub type OutcomeId = u64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Now {
@@ -116,7 +119,11 @@ pub enum Effect {
         at_ns: u64,
     },
     Draw(bool),
-    ShowKeys(KeyDisplay),
+    /// Answered with [`Machine::keys_shown`] if it worked.
+    ShowKeys {
+        keys: KeyDisplay,
+        at_ns: u64,
+    },
     /// Close the overlay and finish the movie; answered with
     /// [`Machine::stopped`]. Nothing after `at_ns` belongs in it.
     Finish {
@@ -137,10 +144,10 @@ pub enum Effect {
         kind: JobKind,
         context: JobContext,
     },
-    /// `current` is false for a job whose recording was already dismissed.
+    /// Answered with [`Machine::copied`].
     Copy {
         what: Copied,
-        current: bool,
+        of: OutcomeId,
     },
     Rename {
         from: PathBuf,
@@ -187,6 +194,7 @@ enum HandOff {
 /// A finished recording, and what has become of it since.
 #[derive(Debug, Default)]
 struct Outcome {
+    id: OutcomeId,
     result: CaptureResult,
     warnings: Vec<String>,
     movie_present: bool,
@@ -262,6 +270,7 @@ pub struct Machine {
     stage: Stage,
     run: Run,
     last_job: JobId,
+    last_outcome: OutcomeId,
     info: Info,
     warnings: Vec<String>,
     settings: CaptureSettings,
@@ -329,6 +338,10 @@ impl Machine {
 
     pub fn set_keys_readable(&mut self, readable: bool) {
         self.keys_readable = readable;
+    }
+
+    pub fn keys_shown(&mut self, keys: KeyDisplay) {
+        self.info.keys = keys;
     }
 
     pub fn can_draw(&self) -> bool {
@@ -511,10 +524,7 @@ impl Machine {
                 keys: KeyDisplay::All,
             } => return Err("Typed text can only be chosen when a recording starts".to_string()),
             Command::ShowKeys { keys } if keys == self.info.keys => Vec::new(),
-            Command::ShowKeys { keys } => {
-                self.info.keys = keys;
-                vec![Effect::ShowKeys(keys)]
-            }
+            Command::ShowKeys { keys } => vec![Effect::ShowKeys { keys, at_ns }],
             Command::Rename { title } => {
                 let title = naming::safe_title(&title, &self.info.title);
                 self.outcome().map_or_else(Vec::new, |outcome| {
@@ -529,7 +539,7 @@ impl Machine {
             Command::Copy => self.at_hand().map_or_else(Vec::new, |outcome| {
                 vec![Effect::Copy {
                     what: outcome.copied(),
-                    current: true,
+                    of: outcome.id,
                 }]
             }),
             Command::Open => self.at_hand().map_or_else(Vec::new, |outcome| {
@@ -954,7 +964,7 @@ impl Machine {
                     Effect::Settle,
                     Effect::Copy {
                         what: Copied::Bundle(output.bundle),
-                        current: true,
+                        of: self.last_outcome,
                     },
                 ]
             }
@@ -972,7 +982,9 @@ impl Machine {
 
     fn done(&mut self, result: CaptureResult) {
         self.last = None;
+        self.last_outcome += 1;
         self.stage = Stage::Done(Box::new(Outcome {
+            id: self.last_outcome,
             result,
             warnings: std::mem::take(&mut self.warnings),
             movie_present: true,
@@ -1012,16 +1024,11 @@ impl Machine {
         finished: Result<JobOutput, Failure>,
         movie_present: bool,
     ) -> Vec<Effect> {
-        let current = match &mut self.stage {
-            Stage::Done(outcome) => Some(outcome),
-            _ => None,
-        };
-        let current = current.filter(|outcome| outcome.runs(id));
-        let is_current = current.is_some();
         // A dismissed one is still told where its recording went.
-        let current = current.or(self.last.as_mut().filter(|last| last.runs(id)));
+        let outcome = self.find(|outcome| outcome.runs(id));
+        let of = outcome.as_ref().map_or(0, |outcome| outcome.id);
         let url = finished.as_ref().ok().and_then(|output| output.url.clone());
-        if let Some(outcome) = current {
+        if let Some(outcome) = outcome {
             outcome.movie_present = movie_present;
             if let Some((_, job)) = &mut outcome.job {
                 match finished {
@@ -1054,13 +1061,29 @@ impl Machine {
         url.map_or_else(Vec::new, |url| {
             vec![Effect::Copy {
                 what: Copied::Link(url),
-                current: is_current,
+                of,
             }]
         })
     }
 
-    pub fn copied(&mut self, copied: Result<(), String>) {
-        let Some(outcome) = self.at_hand_mut() else {
+    /// A finished recording, on show or dismissed last.
+    fn find(&mut self, wanted: impl Fn(&Outcome) -> bool) -> Option<&mut Outcome> {
+        let on_show = match &mut self.stage {
+            Stage::Done(outcome) => Some(outcome),
+            _ => None,
+        };
+        let known = on_show.into_iter().chain(&mut self.last);
+        known
+            .map(|outcome| &mut **outcome)
+            .find(|outcome| wanted(outcome))
+    }
+
+    pub fn is_on_show(&self, id: OutcomeId) -> bool {
+        self.outcome().is_some_and(|outcome| outcome.id == id)
+    }
+
+    pub fn copied(&mut self, of: OutcomeId, copied: Result<(), String>) {
+        let Some(outcome) = self.find(|outcome| outcome.id == of) else {
             return;
         };
         outcome.result.copied = copied.is_ok();

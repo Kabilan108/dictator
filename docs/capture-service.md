@@ -103,7 +103,11 @@ installed for it, and what was copied is gone once the service ends.
 
 `copied` in a result is true only when the compositor has taken the offer. It
 has 1.5 seconds for that. A bundle made before there was a `details.zip` gets
-one the first time it is copied.
+one the first time it is copied. A copy that is not ready 7.5 seconds after it
+was asked for fails and sets nothing later.
+
+The files never name a path of this machine. A copy fails if its `summary.md`
+cannot be brought up to that.
 
 ## Locking and sleep
 

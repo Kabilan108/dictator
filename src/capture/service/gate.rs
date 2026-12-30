@@ -15,7 +15,7 @@ use std::time::Duration;
 use super::engine::{Answer, Msg};
 use super::lane::Lane;
 use super::machine::Run;
-use super::ports::{Collecting, Recording};
+use super::ports::{Collecting, Recording, Switches};
 use crate::capture::clock::monotonic_ns;
 use crate::capture::input::Cutoff;
 use crate::capture::protocol::Command;
@@ -39,6 +39,8 @@ pub(super) struct Gate {
     closes: AtomicU64,
     /// Of the collector now running. Held only to copy or replace it.
     cutoff: Mutex<Option<Cutoff>>,
+    /// Of the same collector, with the recording it is for.
+    switches: Mutex<Option<(Run, Arc<dyn Switches>)>>,
 }
 
 impl Gate {
@@ -48,6 +50,20 @@ impl Gate {
 
     fn cutoff(&self) -> MutexGuard<'_, Option<Cutoff>> {
         self.cutoff.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Of `run`'s collector, while it reads.
+    pub fn switches(&self, run: Run) -> Option<Arc<dyn Switches>> {
+        let switches = self.switches.lock();
+        let switches = switches.unwrap_or_else(PoisonError::into_inner);
+        let of_run = switches.as_ref().filter(|(of, _)| *of == run);
+        of_run.map(|(_, switches)| Arc::clone(switches))
+    }
+
+    fn set_collector(&self, collector: Option<(Run, &dyn Collecting)>) {
+        *self.cutoff() = collector.map(|(_, collector)| collector.cutoff());
+        let switches = collector.map(|(run, collector)| (run, collector.switches()));
+        *self.switches.lock().unwrap_or_else(PoisonError::into_inner) = switches;
     }
 
     fn close(&self, at_ns: u64) {
@@ -72,8 +88,8 @@ pub(super) struct Ears {
 
 impl Ears {
     /// Takes in a new collector, which is paused.
-    pub fn put_on(&mut self, collector: Box<dyn Collecting>, gate: &Gate) {
-        *gate.cutoff() = Some(collector.cutoff());
+    pub fn put_on(&mut self, run: Run, collector: Box<dyn Collecting>, gate: &Gate) {
+        gate.set_collector(Some((run, collector.as_ref())));
         self.collector = Some(collector);
         self.reading = false;
         self.handled = 0;
@@ -81,7 +97,7 @@ impl Ears {
     }
 
     pub fn take_off(&mut self, gate: &Gate) -> Option<Box<dyn Collecting>> {
-        *gate.cutoff() = None;
+        gate.set_collector(None);
         self.collector.take()
     }
 
@@ -334,6 +350,21 @@ impl Door {
         });
     }
 
+    /// What the overlay takes from the app. The input hears of it before this
+    /// returns, because what is pressed next is already the overlay's.
+    pub fn drawing(&self, run: Run, active: bool, pen: bool) {
+        if let Some(switches) = self.input.gate.switches(run) {
+            switches.set_drawing(active, monotonic_ns());
+        }
+        self.send(Msg::Drawing(run, pen));
+    }
+
+    pub fn pointer_taken(&self, run: Run, taken: bool) {
+        if let Some(switches) = self.input.gate.switches(run) {
+            switches.set_pointer_taken(taken, monotonic_ns());
+        }
+    }
+
     /// For what has no time of its own.
     pub fn send(&self, msg: Msg) {
         let _ = self.engine.send(msg);
@@ -376,7 +407,7 @@ mod tests {
         let put_on = || {
             let (gate, collector) = (Arc::clone(&input.gate), Box::new(fakes.clone()));
             input.ears.call("Starting", LIMIT, move |ears| {
-                ears.put_on(collector, &gate);
+                ears.put_on(1, collector, &gate);
             });
         };
         input.set_wanted(true);
@@ -416,7 +447,7 @@ mod tests {
         input.set_wanted(true);
         let (gate, collector) = (Arc::clone(&input.gate), Box::new(fakes.clone()));
         input.ears.call("Starting", LIMIT, move |ears| {
-            ears.put_on(collector, &gate);
+            ears.put_on(1, collector, &gate);
         });
         let at_ns = monotonic_ns();
         for (case, at_ns) in [
@@ -445,7 +476,7 @@ mod tests {
         input.set_wanted(true);
         let (gate, collector) = (Arc::clone(&input.gate), Box::new(fakes.clone()));
         input.ears.call("Starting", LIMIT, move |ears| {
-            ears.put_on(collector, &gate);
+            ears.put_on(1, collector, &gate);
         });
         assert_eq!(calls(&input, &fakes), ["input resume"]);
         input.ears.call("Snapshotting", LIMIT, |_| {

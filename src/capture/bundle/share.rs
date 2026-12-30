@@ -53,24 +53,28 @@ pub(super) fn pack(dir: &Path, annotation: &Annotation) -> Result<()> {
     sync_folder(dir)
 }
 
-/// Writes what was said on its own, unless nothing was.
-pub(super) fn write_transcript(dir: &Path, annotation: &Annotation) -> Result<()> {
-    transcript_markdown(annotation).map_or(Ok(()), |text| {
-        write_private(&dir.join(TRANSCRIPT), text.as_bytes())
-    })
+/// Writes what was said on its own, unless nothing was or it is there. Returns
+/// whether anything was said.
+pub(super) fn write_transcript(dir: &Path, annotation: &Annotation) -> Result<bool> {
+    let Some(text) = transcript_markdown(annotation) else {
+        return Ok(false);
+    };
+    let path = inside(dir, TRANSCRIPT)?;
+    if std::fs::read(&path).ok().as_deref() != Some(text.as_bytes()) {
+        write_private(&path, text.as_bytes())?;
+    }
+    Ok(true)
 }
 
 impl Bundle {
-    /// The files to hand over. A bundle from before there was a zip or a
-    /// transcript gets them now.
+    /// The files to hand over, none of which names a path of this machine. A
+    /// bundle from before there was a zip or a transcript gets them now.
     pub fn attachments(&self) -> Result<Vec<PathBuf>> {
+        self.share_summary()?;
         if self.file(DETAILS).is_err() {
             pack(&self.dir, &self.annotation)?;
         }
-        let said = transcript_markdown(&self.annotation).is_some();
-        if said && self.file(TRANSCRIPT).is_err() {
-            write_transcript(&self.dir, &self.annotation)?;
-        }
+        let said = write_transcript(&self.dir, &self.annotation)?;
         let transcript = if said { TRANSCRIPT } else { "" };
         let named = [SUMMARY, transcript, &self.annotation.contact_sheet, DETAILS];
         Ok(named
@@ -158,6 +162,48 @@ mod tests {
         }
         let summary = std::fs::read_to_string(&files[0]).unwrap();
         assert!(!summary.contains(bundle.dir.to_str().unwrap()), "{summary}");
+    }
+
+    /// A bundle with an event from a newer version, and this `summary.md`.
+    fn partly_known(summary: &str) -> (tempfile::TempDir, Bundle, Vec<u8>) {
+        let (root, bundle) = fixture::on_disk();
+        let mut manifest = bundle.manifest.clone();
+        let events = manifest["annotation"]["events"].as_array_mut().unwrap();
+        events.push(serde_json::json!({"kind": "telepathy", "t": 3}));
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        write_private(&bundle.dir.join("annotation.json"), &manifest).unwrap();
+        write_private(&bundle.dir.join(SUMMARY), summary.as_bytes()).unwrap();
+        let bundle = Bundle::open(&bundle.dir).unwrap();
+        (root, bundle, manifest)
+    }
+
+    #[test]
+    fn a_partly_known_bundle_is_handed_over_only_with_a_summary_without_paths() {
+        let read = |path: &Path| std::fs::read(path).unwrap();
+        let old = "[dictator-capture 0:12 · /home/someone/x.capture]\n- #1 (0:03)\n";
+        let (_root, bundle, manifest) = partly_known(old);
+        let files = bundle.attachments().unwrap();
+        let summary = String::from_utf8(read(&files[0])).unwrap();
+        assert!(!summary.contains("someone") && summary.contains("Settings review"));
+        assert_eq!(read(&bundle.dir.join("annotation.json")), manifest);
+
+        // What a newer version wrote says more than this one could.
+        let new = "[dictator-capture 0:12 · 17-abc]\n- #1 (0:03) “/help”\n  ✶ telepathy\n";
+        let (_root, bundle, _) = partly_known(new);
+        let files = bundle.attachments().unwrap();
+        assert_eq!(read(&files[0]), new.as_bytes());
+    }
+
+    #[test]
+    fn a_summary_that_cannot_be_made_portable_is_not_handed_over() {
+        let (_root, bundle) = fixture::on_disk();
+        let summary = bundle.dir.join(SUMMARY);
+        std::fs::remove_file(&summary).unwrap();
+        // Something in its place that no file can replace.
+        std::fs::create_dir_all(summary.join("full")).unwrap();
+        let bundle = Bundle::open(&bundle.dir).unwrap();
+        let error = format!("{:#}", bundle.attachments().unwrap_err());
+        assert!(error.contains("its summary could not"), "{error}");
     }
 
     #[test]

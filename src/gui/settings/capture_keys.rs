@@ -6,6 +6,7 @@
 use rune::{El, PhysicalInput, PhysicalKeyCode, col, row, text};
 use rune_kit::ButtonVariant;
 
+use crate::capture::config::CaptureSettings;
 use crate::capture::drawing_keys::DrawingKeys;
 use crate::capture::input::DrawKey;
 
@@ -203,6 +204,20 @@ impl Ui {
         true
     }
 
+    /// Stops waiting for a key and stores the change, or goes on waiting while
+    /// the last one is still being stored.
+    fn store_key(&mut self, change: impl FnOnce(&mut CaptureSettings)) -> Result<(), String> {
+        if self.capture.pending > 0 {
+            return Err("The last change is still being saved. Press the key again".into());
+        }
+        self.capture.listening.end();
+        self.save_capture(|wanted| {
+            change(wanted);
+            Ok(())
+        });
+        Ok(())
+    }
+
     fn take_key(
         &mut self,
         slot: Slot,
@@ -214,11 +229,7 @@ impl Ui {
                 let name = draw_key(key).ok_or(
                     "That key cannot draw. Use one that types nothing, such as Alt, Ctrl or F13",
                 )?;
-                self.capture.listening.end();
-                self.save_capture(|wanted| {
-                    wanted.draw_key = name.to_string();
-                    Ok(())
-                });
+                self.store_key(|wanted| wanted.draw_key = name.to_string())?;
             }
             // Held for the letter that follows.
             Slot::Drawing(_) if is_modifier(key) => {}
@@ -233,11 +244,7 @@ impl Ui {
                     let key = key.to_ascii_uppercase();
                     return Err(format!("{key} is the key for {}", title_of(taker)));
                 }
-                self.capture.listening.end();
-                self.save_capture(|wanted| {
-                    wanted.drawing_keys.set(name, key);
-                    Ok(())
-                });
+                self.store_key(|wanted| wanted.drawing_keys.set(name, key))?;
             }
         }
         Ok(())
@@ -485,6 +492,30 @@ mod tests {
         assert_eq!(keys(&runtime), DrawingKeys::default());
         rest(&mut runtime);
         assert_eq!(runtime.find(usual), None);
+    }
+
+    #[test]
+    fn a_key_pressed_while_another_is_being_saved_is_asked_for_again() {
+        let mut runtime = pane();
+        for (row, key, typed) in [
+            ("capture-draw-key/row", PhysicalKeyCode::F13, None),
+            ("capture-key-pen", PhysicalKeyCode::KeyX, Some("x")),
+        ] {
+            let before = runtime.state.capture.settings();
+            listen(&mut runtime, row);
+            let slot = runtime.state.capture.listening.slot;
+            runtime.state.capture.pending += 1;
+            press(&mut runtime, key, typed);
+            let (refused, why) = runtime.state.capture.listening.refused.clone().unwrap();
+            assert!(why.contains("being saved"), "{why}");
+            assert_eq!(Some(refused), slot);
+            assert_eq!(runtime.state.capture.listening.slot, slot);
+
+            runtime.state.capture.pending -= 1;
+            press(&mut runtime, key, typed);
+            assert_eq!(runtime.state.capture.listening.slot, None);
+            assert_ne!(runtime.state.capture.settings(), before);
+        }
     }
 
     #[test]

@@ -228,7 +228,7 @@ pub(super) fn save(
         summary_markdown(&annotation, shared_movie(&dir, &annotation)).as_bytes(),
     )?;
     // Whoever hands the files over tries again, and says why there is none.
-    if let Err(error) = write_transcript(&dir, &annotation).and_then(|()| pack(&dir, &annotation)) {
+    if let Err(error) = write_transcript(&dir, &annotation).and_then(|_| pack(&dir, &annotation)) {
         warn!(err = %format!("{error:#}"), "the capture's files were not packed");
     }
     ensure!(!cancel.is_cancelled(), "cancelled");

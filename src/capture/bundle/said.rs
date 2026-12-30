@@ -1,6 +1,6 @@
 //! `transcript.md`: only what was said, for reading on its own.
 
-use super::text::{ends_sentence, format_clock, join_words, one_line};
+use super::text::{ends_sentence, format_clock, join_words, one_line, shared_reason};
 use crate::capture::model::{Annotation, TimedText};
 
 pub const TRANSCRIPT: &str = "transcript.md";
@@ -36,7 +36,7 @@ pub fn transcript_markdown(annotation: &Annotation) -> Option<String> {
     if let Some(reason) = &transcript.missing {
         head.push(format!(
             "This transcript is incomplete: {}",
-            one_line(reason, 400)
+            one_line(shared_reason(reason), 400)
         ));
     }
     Some([head, parts].concat().join("\n\n") + "\n")
