@@ -14,6 +14,11 @@ const TAB_HOLD: f64 = 0.18;
 const DOT_HOLD: f64 = 0.28;
 /// How far a floating island sits from the bottom edge.
 const FLOAT_GAP: f32 = 28.0;
+/// What a screen recording's toolbar takes above [`FLOAT_GAP`]: up to 64
+/// points, and 12 clear of it (`docs/capture.md`).
+const TOOLBAR: f32 = 76.0;
+/// The concave fillets where an attached island leaves its edge.
+pub(super) const FILLET: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Placement {
@@ -55,6 +60,27 @@ impl Placement {
         if self.attached() { 0.0 } else { FLOAT_GAP }
     }
 
+    /// How far the island moves up to stand clear of a screen recording's
+    /// toolbar. One on the bottom edge goes where a floating one does: the
+    /// toolbar doesn't start at the edge, so 76 points would not clear it.
+    pub(super) fn lift(self) -> f32 {
+        match self {
+            Self::Floating => TOOLBAR,
+            Self::Bottom => FLOAT_GAP + TOOLBAR,
+            Self::Top => 0.0,
+        }
+    }
+
+    /// What the island is and how far it is lifted, with or without a
+    /// `toolbar` in its place: off its edge, one on the bottom edge is a
+    /// floating one.
+    pub(super) fn stand(self, toolbar: bool) -> (Self, f32) {
+        match self {
+            Self::Floating | Self::Bottom if toolbar => (Self::Floating, self.lift()),
+            _ => (self, 0.0),
+        }
+    }
+
     /// The direction away from the edge on screen: 1 down, -1 up.
     pub(super) fn away(self) -> f32 {
         match self {
@@ -63,21 +89,36 @@ impl Placement {
         }
     }
 
-    /// The island's top within a surface `surface_h` tall.
-    pub(super) fn top(self, height: f32, surface_h: f32) -> f32 {
+    /// The island's top within a surface `surface_h` tall, `raised` points
+    /// further from the edge than its usual place.
+    pub(super) fn top(self, height: f32, surface_h: f32, raised: f32) -> f32 {
         match self {
-            Self::Top => self.gap(),
-            Self::Bottom | Self::Floating => surface_h - self.gap() - height,
+            Self::Top => self.gap() + raised,
+            Self::Bottom | Self::Floating => surface_h - self.gap() - height - raised,
         }
     }
 
     /// Corner radii, `[top_left, top_right, bottom_right, bottom_left]`:
-    /// square against the edge, `radius` everywhere else.
-    pub(super) fn corners(self, radius: f32) -> [f32; 4] {
+    /// square against the edge, `radius` everywhere else. An island `raised`
+    /// off the bottom edge rounds off once its fillets have gone.
+    pub(super) fn corners(self, radius: f32, raised: f32) -> [f32; 4] {
         match self {
             Self::Top => [0.0, 0.0, radius, radius],
-            Self::Bottom => [radius, radius, 0.0, 0.0],
+            Self::Bottom => {
+                let foot = (raised - FILLET).clamp(0.0, radius);
+                [radius, radius, foot, foot]
+            }
             Self::Floating => [radius; 4],
+        }
+    }
+
+    /// The size of the fillets either side of an island `height` tall and
+    /// `raised` off its edge: they draw in as it leaves.
+    pub(super) fn fillet(self, height: f32, raised: f32) -> f32 {
+        match self {
+            Self::Top => FILLET.min(height * 0.5),
+            Self::Bottom => (FILLET - raised).min(height * 0.5).max(0.0),
+            Self::Floating => 0.0,
         }
     }
 
@@ -122,9 +163,9 @@ mod tests {
         let top = Placement::Top;
         assert_eq!(top.edge(), ScreenEdge::Top);
         assert!(top.attached());
-        assert_eq!(top.top(40.0, SURFACE_H), 0.0);
+        assert_eq!(top.top(40.0, SURFACE_H, 0.0), 0.0);
         assert_eq!(top.away(), 1.0);
-        assert_eq!(top.corners(20.0), [0.0, 0.0, 20.0, 20.0]);
+        assert_eq!(top.corners(20.0, 0.0), [0.0, 0.0, 20.0, 20.0]);
         assert_eq!(top.seed().1, 0.0);
     }
 
@@ -133,10 +174,14 @@ mod tests {
         let bottom = Placement::Bottom;
         assert_eq!(bottom.edge(), ScreenEdge::Bottom);
         assert!(bottom.attached());
-        assert_eq!(bottom.top(40.0, SURFACE_H), SURFACE_H - 40.0);
-        assert_eq!(bottom.top(64.0, SURFACE_H), SURFACE_H - 64.0, "grows up");
+        assert_eq!(bottom.top(40.0, SURFACE_H, 0.0), SURFACE_H - 40.0);
+        assert_eq!(
+            bottom.top(64.0, SURFACE_H, 0.0),
+            SURFACE_H - 64.0,
+            "grows up"
+        );
         assert_eq!(bottom.away(), -Placement::Top.away());
-        assert_eq!(bottom.corners(20.0), [20.0, 20.0, 0.0, 0.0]);
+        assert_eq!(bottom.corners(20.0, 0.0), [20.0, 20.0, 0.0, 0.0]);
         assert_eq!(bottom.seed(), Placement::Top.seed());
         assert_eq!(bottom.tab(), Placement::Top.tab());
     }
@@ -146,9 +191,48 @@ mod tests {
         let floating = Placement::Floating;
         assert_eq!(floating.edge(), ScreenEdge::Bottom);
         assert!(!floating.attached(), "no fillets");
-        assert_eq!(floating.top(40.0, SURFACE_H), SURFACE_H - FLOAT_GAP - 40.0);
-        assert_eq!(floating.corners(20.0), [20.0; 4]);
+        assert_eq!(
+            floating.top(40.0, SURFACE_H, 0.0),
+            SURFACE_H - FLOAT_GAP - 40.0
+        );
+        assert_eq!(floating.corners(20.0, 0.0), [20.0; 4]);
         let (width, height) = floating.seed();
         assert!(width == height && height > 0.0, "starts as a dot");
+    }
+
+    #[test]
+    fn a_lifted_island_stands_clear_of_the_tallest_toolbar() {
+        const TOOLBAR_TOP: f32 = 28.0 + 64.0;
+        let bottom_of = |placement: Placement| {
+            SURFACE_H - placement.top(40.0, SURFACE_H, placement.lift()) - 40.0
+        };
+        assert_eq!(Placement::Floating.lift(), 76.0);
+        assert_eq!(bottom_of(Placement::Floating), TOOLBAR_TOP + 12.0);
+        assert_eq!(
+            bottom_of(Placement::Bottom),
+            bottom_of(Placement::Floating),
+            "off its edge it goes where a floating one does"
+        );
+        assert_eq!(Placement::Top.lift(), 0.0);
+        assert_eq!(
+            Placement::Bottom.stand(true),
+            (Placement::Floating, Placement::Bottom.lift())
+        );
+        assert_eq!(Placement::Bottom.stand(false), (Placement::Bottom, 0.0));
+        assert_eq!(Placement::Top.stand(true), (Placement::Top, 0.0));
+    }
+
+    #[test]
+    fn an_attached_island_draws_in_its_fillets_then_rounds_off_as_it_leaves() {
+        let bottom = Placement::Bottom;
+        assert_eq!(bottom.fillet(40.0, 0.0), FILLET);
+        assert_eq!(bottom.corners(20.0, FILLET)[2], 0.0);
+        assert_eq!(bottom.fillet(40.0, FILLET), 0.0);
+        assert_eq!(
+            bottom.corners(20.0, bottom.lift()),
+            Placement::Floating.corners(20.0, 0.0),
+            "a capsule once it is up"
+        );
+        assert_eq!(Placement::Top.fillet(40.0, 0.0), FILLET);
     }
 }

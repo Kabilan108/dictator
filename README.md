@@ -42,11 +42,16 @@ existing daemon configuration to install `dictator-gui`.
 
 `dictator-osd`, in the same package as the desktop app, is a small overlay
 that shows each dictation as it happens: a capsule above the bottom of the
-screen with the provider, a live level scope and the elapsed time while you
-record; a sweeping scope while it transcribes; the pasted text; and errors.
+screen with a live level scope and the elapsed time while you record; a
+sweeping scope while it transcribes; the pasted text; and errors.
 It never takes focus or clicks, hides when the daemon is idle, and reconnects
 on its own when the daemon restarts. It needs a Wayland compositor with
 layer-shell (niri, sway, Hyprland) and `enable_osd` in the daemon's config.
+
+A screen recording's toolbar takes the same place, so while it is up the
+overlay stands above it, and comes back down when it goes. One attached to the
+bottom edge lets go of it and floats until then; one at the top stays put. The
+overlay only reads the capture service's socket, and doesn't need the service.
 
 ```bash
 # From the GUI package
@@ -57,7 +62,7 @@ direnv exec "$PWD" cargo run --features gui --bin dictator-osd -- --placement bo
 
 # Headless render of a scene, with no socket (see SCENES in src/gui/osd/mod.rs)
 direnv exec "$PWD" cargo run --features gui --bin dictator-osd -- \
-  --snap /tmp/osd.png --scene recording-provider
+  --snap /tmp/osd.png --scene recording
 ```
 
 | Flag | Default | |
@@ -65,6 +70,7 @@ direnv exec "$PWD" cargo run --features gui --bin dictator-osd -- \
 | `--placement floating\|bottom\|top` | `floating` | A capsule above the bottom edge, or attached to the bottom or top edge |
 | `--theme dark\|light` | the system's | Overrides the desktop's light or dark preference |
 | `--socket PATH` | `$XDG_RUNTIME_DIR/dictator/osd.sock` | The daemon's OSD socket |
+| `--capture-socket PATH` | `$XDG_RUNTIME_DIR/dictator/capture.sock` | The screen capture service's socket, read for its phase |
 
 With Home Manager, `services.dictator.osd.enable = true` runs it as a user
 service in the graphical session (`dictator-osd.service`, part of

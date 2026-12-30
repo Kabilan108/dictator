@@ -1,6 +1,6 @@
-//! The daemon's OSD socket, read on a thread that reconnects whenever it
-//! drops. Each line becomes an [`Input`] stamped with when it arrived, and
-//! the overlay is woken to take it.
+//! The daemon's OSD socket and the capture service's, each read on a thread
+//! that reconnects whenever it drops. What they say becomes an [`Input`]
+//! stamped with when it arrived, and the overlay is woken to take it.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
@@ -10,11 +10,16 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+
 use crate::visual::Event;
 
 use super::model::Input;
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+/// The capture service is often not installed at all, and then it is looked
+/// for as long as the island runs.
+const CAPTURE_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 /// About eight seconds of meter samples; older ones are dropped first.
 const QUEUE_CAPACITY: usize = 256;
 
@@ -32,20 +37,53 @@ pub(super) struct Feed {
 impl Feed {
     pub(super) fn start(path: PathBuf) -> Self {
         let feed = Self::default();
-        let shared = Arc::downgrade(&feed.shared);
+        feed.follow("osd-feed", path, RECONNECT_DELAY, |line| match line {
+            Some(line) => parse(line),
+            None => Some(Input::Disconnected),
+        });
+        feed
+    }
+
+    /// Follows the capture service's phase too, for its toolbar. Only reads:
+    /// it neither starts the service nor sends it anything.
+    pub(super) fn follow_capture(&self, path: PathBuf) {
+        self.follow(
+            "osd-capture",
+            path,
+            CAPTURE_RECONNECT_DELAY,
+            toolbar_changes(),
+        );
+    }
+
+    /// Reads the socket at `path` on a thread named `name`, looking for it
+    /// `every` so often while it isn't there. `input` gets each line, and
+    /// `None` when the connection ends.
+    fn follow(
+        &self,
+        name: &str,
+        path: PathBuf,
+        every: Duration,
+        mut input: impl FnMut(Option<&str>) -> Option<Input> + Send + 'static,
+    ) {
+        let shared = Arc::downgrade(&self.shared);
         thread::Builder::new()
-            .name("dictator-osd-feed".into())
+            .name(name.into())
             .spawn(move || {
                 while shared.strong_count() > 0 {
                     if let Ok(stream) = UnixStream::connect(&path) {
-                        read(stream, &shared);
-                        push(&shared, Input::Disconnected);
+                        let lines = BufReader::new(stream).lines().map_while(Result::ok);
+                        for line in lines.map(Some).chain([None]) {
+                            if let Some(input) = input(line.as_deref())
+                                && !push(&shared, input)
+                            {
+                                return;
+                            }
+                        }
                     }
-                    thread::sleep(RECONNECT_DELAY);
+                    thread::sleep(every);
                 }
             })
-            .expect("failed to start the OSD feed thread");
-        feed
+            .expect("failed to start an OSD feed thread");
     }
 
     pub(super) fn set_waker(&self, waker: rune::Waker) {
@@ -54,17 +92,6 @@ impl Feed {
 
     pub(super) fn drain(&self) -> Vec<(Instant, Input)> {
         self.shared.lock().unwrap().queue.drain(..).collect()
-    }
-}
-
-fn read(stream: UnixStream, shared: &Weak<Mutex<Shared>>) {
-    for line in BufReader::new(stream).lines() {
-        let Ok(line) = line else { return };
-        if let Some(input) = parse(&line)
-            && !push(shared, input)
-        {
-            return;
-        }
     }
 }
 
@@ -104,6 +131,37 @@ pub(super) fn parse(line: &str) -> Option<Input> {
         },
         Event::Preview(preview) => Input::Preview(preview),
     })
+}
+
+/// The part of a capture `state` message the island needs. The types in
+/// `capture::protocol` are only there with the `capture` feature.
+#[derive(Deserialize)]
+struct CaptureState {
+    #[serde(rename = "type")]
+    kind: String,
+    phase: String,
+}
+
+/// Whether the capture service's toolbar is up, or `None` for a line that
+/// doesn't say. A phase this doesn't know counts as no toolbar.
+fn toolbar(line: &str) -> Option<bool> {
+    let state: CaptureState = serde_json::from_str(line).ok()?;
+    let up = matches!(
+        state.phase.as_str(),
+        "recording" | "paused" | "processing" | "done" | "error"
+    );
+    (state.kind == "state").then_some(up)
+}
+
+/// Turns the capture service's lines into an input only when the toolbar
+/// comes or goes: a state arrives every second of a recording. A lost
+/// connection takes the toolbar with it.
+fn toolbar_changes() -> impl FnMut(Option<&str>) -> Option<Input> {
+    let mut up = false;
+    move |line| {
+        let now = line.map_or(Some(false), toolbar)?;
+        (std::mem::replace(&mut up, now) != now).then_some(Input::Toolbar { up: now })
+    }
 }
 
 #[cfg(test)]
@@ -204,6 +262,93 @@ mod tests {
             inputs.first(),
             Some(&Input::State(new_state_event(StateValue::Idle, None, "")))
         );
+    }
+
+    fn phase(phase: &str) -> String {
+        format!(r#"{{"type":"state","phase":"{phase}","elapsed_ms":4000,"actions":["stop"]}}"#)
+    }
+
+    #[test]
+    fn the_toolbar_is_up_in_every_phase_but_idle_selecting_and_unknown_ones() {
+        let cases = [
+            ("idle", false),
+            ("selecting", false),
+            ("recording", true),
+            ("paused", true),
+            ("processing", true),
+            ("done", true),
+            ("error", true),
+            ("counting_down", false),
+        ];
+        for (name, up) in cases {
+            assert_eq!(toolbar(&phase(name)), Some(up), "{name}");
+        }
+        for line in [
+            r#"{"type":"reply","id":1,"ok":true}"#,
+            r#"{"type":"reply","phase":"recording"}"#,
+            r#"{"type":"state"}"#,
+            "not json",
+        ] {
+            assert_eq!(toolbar(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_toolbar_that_comes_or_goes_wakes_the_island() {
+        let mut changes = toolbar_changes();
+        let up = Some(Input::Toolbar { up: true });
+        let down = Some(Input::Toolbar { up: false });
+        let steps = [
+            (Some(phase("idle")), None),
+            (Some(phase("selecting")), None),
+            (Some(phase("recording")), up.clone()),
+            (Some(phase("recording")), None),
+            (Some("not json".into()), None),
+            (Some(phase("paused")), None),
+            (Some(phase("counting_down")), down.clone()),
+            (Some(phase("done")), up),
+            (None, down),
+            (None, None),
+        ];
+        for (step, (line, expected)) in steps.into_iter().enumerate() {
+            assert_eq!(changes(line.as_deref()), expected, "step {step}");
+        }
+    }
+
+    /// The capture service may start after the island, crash in the middle of
+    /// a recording and come back.
+    #[test]
+    fn the_toolbar_goes_with_the_capture_service_and_comes_back_with_it() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.sock");
+        let next = |feed: &Feed| {
+            for _ in 0..200 {
+                if let Some((_, input)) = feed.drain().pop() {
+                    return Some(input);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            None
+        };
+
+        let feed = Feed::default();
+        feed.follow_capture(path.clone());
+        for _ in 0..2 {
+            let listener = UnixListener::bind(&path).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            writeln!(stream, "{}", phase("recording")).unwrap();
+            assert_eq!(next(&feed), Some(Input::Toolbar { up: true }));
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            assert!(stream.read(&mut [0; 16]).is_err(), "sent something");
+            drop((stream, listener));
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(next(&feed), Some(Input::Toolbar { up: false }));
+        }
     }
 
     #[test]

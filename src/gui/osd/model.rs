@@ -1,6 +1,7 @@
 //! What the island shows, decided from the OSD stream alone: a state machine
-//! over the daemon's events and the level history the dot scope reads. Times
-//! are seconds on the OSD's own clock.
+//! over the daemon's events and the level history the dot scope reads. The
+//! capture service only says whether its toolbar is in the island's place.
+//! Times are seconds on the OSD's own clock.
 
 use std::collections::VecDeque;
 
@@ -25,9 +26,17 @@ const GATE_SILENCE_RMS: f32 = 0.003_162;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Input {
     State(StateEvent),
-    Meter { rms: f32, peak: f32 },
+    Meter {
+        rms: f32,
+        peak: f32,
+    },
     Preview(PreviewEvent),
     Disconnected,
+    /// A screen recording's toolbar came up at the bottom of the screen, or
+    /// went.
+    Toolbar {
+        up: bool,
+    },
 }
 
 /// The newest live preview of a recording: the words two previews agreed
@@ -47,7 +56,6 @@ pub(super) enum Mode {
     Recording {
         since: f64,
         base_ms: i64,
-        provider: Option<String>,
         preview: Option<PreviewText>,
     },
     /// The recording looked like one the gate drops: the island leaves at
@@ -79,6 +87,7 @@ pub(super) struct Model {
     daemon: StateValue,
     loudest: f32,
     recording_id: u64,
+    pub(super) toolbar: bool,
     pub(super) levels: Levels,
 }
 
@@ -89,6 +98,7 @@ impl Default for Model {
             daemon: StateValue::Idle,
             loudest: 0.0,
             recording_id: 0,
+            toolbar: false,
             levels: Levels::default(),
         }
     }
@@ -152,6 +162,7 @@ impl Model {
                     self.mode = Mode::Leaving;
                 }
             }
+            Input::Toolbar { up } => self.toolbar = up,
             Input::State(event) => self.state(event, at),
             Input::Preview(event) => self.update_preview(event),
         }
@@ -194,7 +205,7 @@ impl Model {
             value,
             recording_duration_ms: duration_ms,
             message,
-            provider,
+            provider: _,
             text,
         } = event;
         self.daemon = value;
@@ -205,7 +216,6 @@ impl Model {
                     self.mode = Mode::Recording {
                         since: at,
                         base_ms: duration_ms.unwrap_or(0).max(0),
-                        provider: non_blank(provider),
                         preview: None,
                     };
                     self.loudest = 0.0;
@@ -437,10 +447,7 @@ mod tests {
             ),
             0.1,
         );
-        assert!(matches!(
-            &model.mode,
-            Mode::Recording { provider: Some(name), .. } if name == "openai"
-        ));
+        assert!(model.recording());
         speak(&mut model, 0.1, 3.0);
         assert_eq!(model.elapsed_ms(2.1), 2000);
         model.apply(state(StateValue::Transcribing, Some(3000)), 3.1);
@@ -466,13 +473,9 @@ mod tests {
     }
 
     #[test]
-    fn a_daemon_without_provider_or_text_shows_neither() {
+    fn a_daemon_without_text_shows_none() {
         let mut model = Model::default();
         model.apply(state(StateValue::Recording, Some(0)), 0.0);
-        assert!(matches!(
-            &model.mode,
-            Mode::Recording { provider: None, .. }
-        ));
         model.apply(state(StateValue::Typing, None), 1.0);
         assert!(matches!(
             model.mode,
@@ -662,6 +665,29 @@ mod tests {
         model.retracted();
         model.apply(state(StateValue::Idle, None), 2.0);
         assert_eq!(model.mode, Mode::Hidden);
+    }
+
+    #[test]
+    fn a_recording_looks_the_same_whatever_provider_it_names() {
+        let recording = |provider: &str| {
+            let mut model = Model::default();
+            let started = new_state_event(StateValue::Recording, Some(Duration::ZERO), "");
+            model.apply(Input::State(started.with_provider(provider)), 0.0);
+            model.mode
+        };
+        assert_eq!(recording("openai"), recording(""));
+    }
+
+    #[test]
+    fn the_toolbar_outlasts_dictations_and_the_daemon() {
+        let mut model = Model::default();
+        model.apply(Input::Toolbar { up: true }, 0.0);
+        assert_eq!(model.mode, Mode::Hidden, "nothing to show for it");
+        model.apply(state(StateValue::Recording, Some(0)), 1.0);
+        model.apply(Input::Disconnected, 2.0);
+        assert!(model.toolbar);
+        model.apply(Input::Toolbar { up: false }, 3.0);
+        assert!(!model.toolbar);
     }
 
     #[test]
