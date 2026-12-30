@@ -5,8 +5,9 @@
 //! its own spring instead of cross-fading. A live preview never changes the
 //! island: its words are written on the slate, a separate component that
 //! undocks from behind the island once it is open and docks back before the
-//! island goes. Stepped once per display frame on closed-form springs, so the
-//! motion is the same at any frame rate.
+//! island goes. A screen recording's toolbar lifts them both. Stepped once
+//! per display frame on closed-form springs, so the motion is the same at any
+//! frame rate.
 
 use rune::Spring;
 
@@ -73,7 +74,7 @@ impl Track {
 /// the model as it draws; this names only what fixes its size.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Content {
-    Recording { provider: Option<String> },
+    Recording,
     Transcribing { duration_ms: i64 },
     Pasted { transcript: Option<String> },
     Failed { message: String },
@@ -82,17 +83,12 @@ pub(super) enum Content {
 impl Content {
     /// Whether this content shows the dot scope.
     pub(super) fn scoped(&self) -> bool {
-        matches!(
-            self,
-            Content::Recording { .. } | Content::Transcribing { .. }
-        )
+        matches!(self, Content::Recording | Content::Transcribing { .. })
     }
 
     fn of(mode: &Mode) -> Option<Self> {
         Some(match mode {
-            Mode::Recording { provider, .. } => Content::Recording {
-                provider: provider.clone(),
-            },
+            Mode::Recording { .. } => Content::Recording,
             Mode::Transcribing { duration_ms, .. } => Content::Transcribing {
                 duration_ms: *duration_ms,
             },
@@ -144,6 +140,10 @@ impl Layer {
 
 pub(super) struct Motion {
     placement: Placement,
+    /// How it comes and goes: as its placement does, or as a floating island
+    /// while it is lifted off its edge. One that is leaving keeps the way it
+    /// started to.
+    pub(super) stance: Placement,
     pub(super) width: Track,
     pub(super) height: Track,
     /// 0 neutral, 1 the error's danger tint.
@@ -154,6 +154,9 @@ pub(super) struct Motion {
     /// Points away from the edge past its resting place: a floating island
     /// rises into place and sinks away.
     pub(super) rise: Track,
+    /// Points away from the edge to stand clear of a screen recording's
+    /// toolbar.
+    pub(super) lift: Track,
     /// The dot scope's presence, 0 to 1, like a layer's.
     pub(super) scope: Track,
     /// The dot scope's left edge from the island's centre.
@@ -166,15 +169,23 @@ pub(super) struct Motion {
 
 impl Motion {
     pub(super) fn new(placement: Placement) -> Self {
-        let (width, height) = placement.seed();
-        let attached = placement.attached();
+        Self::standing(placement, false)
+    }
+
+    /// An island yet to appear, already in the place `toolbar` leaves it.
+    fn standing(placement: Placement, toolbar: bool) -> Self {
+        let (stance, lift) = placement.stand(toolbar);
+        let (width, height) = stance.seed();
+        let attached = stance.attached();
         Self {
             placement,
+            stance,
             width: Track::at(width),
             height: Track::at(height),
             tint: Track::at(0.0),
             fade: Track::at(if attached { 1.0 } else { 0.0 }),
             rise: Track::at(if attached { 0.0 } else { -SINK }),
+            lift: Track::at(lift),
             scope: Track::at(0.0),
             scope_x: Track::at(0.0),
             slate: Slate::default(),
@@ -186,12 +197,17 @@ impl Motion {
     /// Whether the island is back in its edge, or gone, and the slate has
     /// docked, with nothing left to draw.
     pub(super) fn retracted(&self) -> bool {
-        let away = if self.placement.attached() {
+        let away = if self.stance.attached() {
             self.height.target == 0.0 && self.height.x < 0.25
         } else {
             self.fade.target == 0.0 && self.fade.x < 0.02
         };
         away && self.layers.is_empty() && self.scope.x < 0.02 && self.slate.docked()
+    }
+
+    /// How far the island is from its usual place, away from the edge.
+    pub(super) fn raised(&self) -> f32 {
+        self.rise.x + self.lift.x
     }
 
     /// Whether the scope is on its way out rather than in.
@@ -211,6 +227,9 @@ impl Motion {
         column: &Column,
     ) -> bool {
         let wanted = Content::of(&model.mode);
+        if wanted.is_some() {
+            (self.stance, self.lift.target) = self.placement.stand(model.toolbar);
+        }
         let current = self.layers.last().filter(|layer| !layer.leaving());
         if wanted.as_ref() != current.map(|layer| &layer.content) {
             self.change(wanted.clone(), now);
@@ -219,9 +238,9 @@ impl Motion {
 
         let tabbing = wanted.is_some() && now < self.tab_until;
         let target = match fitted {
-            Some(_) if tabbing => self.placement.tab(),
+            Some(_) if tabbing => self.stance.tab(),
             Some(fitted) => fitted.size,
-            None => self.placement.seed(),
+            None => self.stance.seed(),
         };
         self.width.target = target.0;
         self.height.target = target.1;
@@ -240,6 +259,7 @@ impl Motion {
         self.height.x = self.height.x.max(0.0);
         self.tint.step(TINT, dt);
         self.step_float(wanted.is_some(), dt);
+        self.step_lift(dt);
 
         let opened = self.width.x >= self.width.target * OPENED
             && self.height.x >= self.height.target * OPENED;
@@ -284,6 +304,7 @@ impl Motion {
             || !self.tint.settled(1e-3)
             || !self.fade.settled(1e-3)
             || !self.rise.settled(0.05)
+            || !self.lift.settled(0.05)
             || !self.scope.settled(1e-3)
             || !self.scope_x.settled(0.05)
             || self
@@ -293,13 +314,11 @@ impl Motion {
     }
 
     /// A floating island fades in as it rises, and fades as it sinks once
-    /// it has closed back into its dot.
+    /// it has closed back into its dot. An attached one does neither, but
+    /// may have been lifted, and floating, a moment ago.
     fn step_float(&mut self, shown: bool, dt: f32) {
-        if self.placement.attached() {
-            return;
-        }
-        let closed = self.width.x < self.placement.seed().0 + CLOSING;
-        if shown {
+        let closed = self.width.x < self.stance.seed().0 + CLOSING;
+        if shown || self.stance.attached() {
             self.fade.target = 1.0;
             self.rise.target = 0.0;
         } else if closed {
@@ -309,6 +328,14 @@ impl Motion {
         let fade = if shown { FADE_IN } else { FADE_OUT };
         self.fade.step(fade, dt);
         self.rise.step(RISE, dt);
+    }
+
+    /// An attached island lands on its edge instead of springing past it.
+    fn step_lift(&mut self, dt: f32) {
+        self.lift.step(RISE, dt);
+        if self.placement.attached() {
+            self.lift.x = self.lift.x.max(0.0);
+        }
     }
 
     /// The scope arrives with the first content that shows it, slides
@@ -351,9 +378,9 @@ impl Motion {
         }
         let Some(content) = wanted else { return };
         let mut starts = now + if showing { HANDOFF } else { 0.0 };
-        let seed = self.placement.seed();
+        let seed = self.stance.seed();
         if self.height.x < seed.1 + 1.0 {
-            let hold = self.placement.tab_hold();
+            let hold = self.stance.tab_hold();
             self.tab_until = now + hold;
             starts = now + hold + 0.08;
         }
@@ -373,9 +400,9 @@ impl Motion {
     }
 
     /// Drops all motion, for a reveal that starts from inside the edge or
-    /// from a dot.
-    pub(super) fn reset(&mut self) {
-        *self = Self::new(self.placement);
+    /// from a dot, in the place `toolbar` leaves the island.
+    pub(super) fn reset(&mut self, toolbar: bool) {
+        *self = Self::standing(self.placement, toolbar);
     }
 }
 
@@ -385,6 +412,8 @@ mod tests {
     use crate::gui::osd::model::Input;
     use crate::visual::{PreviewEvent, StateValue, new_state_event};
 
+    use crate::gui::osd::view::OVERSHOOT_ROOM;
+
     const FRAME: f32 = 1.0 / 120.0;
 
     const RECORDING_SCOPE: f32 = 50.0;
@@ -392,7 +421,7 @@ mod tests {
 
     fn fit(content: &Content) -> Fit {
         let (size, scope) = match content {
-            Content::Recording { .. } => ((240.0, 40.0), Some(RECORDING_SCOPE)),
+            Content::Recording => ((240.0, 40.0), Some(RECORDING_SCOPE)),
             Content::Transcribing { .. } => ((190.0, 40.0), Some(TRANSCRIBING_SCOPE)),
             Content::Pasted { .. } => ((420.0, 64.0), None),
             Content::Failed { .. } => ((360.0, 40.0), None),
@@ -737,7 +766,7 @@ mod tests {
         run(&mut motion, &model, 4.3, 1.5);
         assert!(motion.retracted());
 
-        motion.reset();
+        motion.reset(false);
         state(&mut model, StateValue::Recording, 6.0);
         speaking(&mut model, 6.5);
         preview(&mut model, 1, "Short", 6.5);
@@ -765,6 +794,121 @@ mod tests {
         assert_eq!(motion.slate.lines[0].text, "Fresh batch");
         assert_eq!(motion.slate.rows.x, 1.0);
         assert!((motion.slate.presence.x - 1.0).abs() < 1e-3);
+    }
+
+    fn toolbar(model: &mut Model, up: bool) {
+        model.apply(Input::Toolbar { up }, 0.0);
+    }
+
+    #[test]
+    fn a_toolbar_lifts_a_visible_island_on_its_spring_and_lets_it_back() {
+        for placement in [Placement::Floating, Placement::Bottom] {
+            let mut motion = Motion::new(placement);
+            let mut model = Model::default();
+            state(&mut model, StateValue::Recording, 0.0);
+            speaking(&mut model, 0.5);
+            preview(&mut model, 1, "Okay so the plan for tomorrow", 1.0);
+            run(&mut motion, &model, 0.0, 2.5);
+            assert_eq!(motion.raised(), 0.0, "{placement:?}");
+
+            let lift = placement.lift();
+            toolbar(&mut model, true);
+            let mut t = 2.5;
+            let (mut highest, mut last) = (0.0_f32, 0.0);
+            while t < 4.0 {
+                let moving = motion.step(&model, t, FRAME, fit, &column());
+                let there = (motion.raised() - lift).abs() < 0.05;
+                assert!(moving || there, "{placement:?} at {t}");
+                assert!(
+                    (motion.raised() - last).abs() < 12.0,
+                    "{placement:?}: jumps"
+                );
+                last = motion.raised();
+                highest = highest.max(last);
+                assert!(motion.fade.x == 1.0 && motion.slate.presence.x > 0.97);
+                assert!((motion.width.x - 240.0).abs() < 0.05 && motion.height.x == 40.0);
+                t += f64::from(FRAME);
+            }
+            assert_eq!(last, lift, "{placement:?}");
+            assert!(highest > lift + 1.0, "{placement:?}: no spring: {highest}");
+            assert!(
+                highest < lift + OVERSHOOT_ROOM,
+                "{placement:?}: past the surface's room: {highest}"
+            );
+
+            toolbar(&mut model, false);
+            let mut lowest = f32::MAX;
+            while t < 5.5 {
+                motion.step(&model, t, FRAME, fit, &column());
+                lowest = lowest.min(motion.raised());
+                t += f64::from(FRAME);
+            }
+            assert_eq!(motion.raised(), 0.0, "{placement:?}");
+            assert_eq!(
+                lowest < 0.0,
+                placement == Placement::Floating,
+                "{placement:?}: an attached island lands on its edge: {lowest}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_island_that_appears_under_a_toolbar_starts_lifted() {
+        for placement in [Placement::Floating, Placement::Bottom] {
+            let mut motion = Motion::new(placement);
+            let mut model = Model::default();
+            toolbar(&mut model, true);
+            state(&mut model, StateValue::Recording, 0.0);
+            motion.reset(model.toolbar);
+            let mut t = 0.0;
+            while t < 1.5 {
+                motion.step(&model, t, FRAME, fit, &column());
+                assert_eq!(motion.lift.x, placement.lift(), "{placement:?} at {t}");
+                assert!(motion.height.x >= Placement::Floating.seed().1);
+                t += f64::from(FRAME);
+            }
+            assert_eq!(motion.fade.x, 1.0);
+
+            // Off its edge it closes into a dot there, whatever becomes of
+            // the toolbar by then.
+            state(&mut model, StateValue::Idle, t);
+            toolbar(&mut model, false);
+            while !motion.retracted() {
+                motion.step(&model, t, FRAME, fit, &column());
+                assert_eq!(motion.lift.x, placement.lift(), "{placement:?} at {t}");
+                assert!(motion.height.x > 13.0, "{placement:?}: {}", motion.height.x);
+                t += f64::from(FRAME);
+                assert!(t < 3.0, "{placement:?}: never left");
+            }
+
+            motion.reset(model.toolbar);
+            assert_eq!(motion.lift.x, 0.0, "{placement:?}: back for the next one");
+        }
+    }
+
+    #[test]
+    fn a_toolbar_that_goes_as_an_attached_island_appears_leaves_it_solid() {
+        let mut motion = Motion::new(Placement::Bottom);
+        let mut model = Model::default();
+        toolbar(&mut model, true);
+        state(&mut model, StateValue::Recording, 0.0);
+        motion.reset(model.toolbar);
+        run(&mut motion, &model, 0.0, 0.05);
+        assert!(motion.fade.x < 0.9);
+        toolbar(&mut model, false);
+        run(&mut motion, &model, 0.05, 1.5);
+        assert_eq!((motion.fade.x, motion.raised()), (1.0, 0.0));
+    }
+
+    #[test]
+    fn a_toolbar_leaves_an_island_at_the_top_alone() {
+        let mut motion = Motion::new(Placement::Top);
+        let mut model = Model::default();
+        state(&mut model, StateValue::Recording, 0.0);
+        run(&mut motion, &model, 0.0, 1.5);
+        toolbar(&mut model, true);
+        assert!(!motion.step(&model, 1.5, FRAME, fit, &column()));
+        assert_eq!(motion.raised(), 0.0);
     }
 
     #[test]
