@@ -214,6 +214,8 @@ pub struct OverlaySetup {
     /// Whether the pen is offered.
     pub can_draw: bool,
     pub drawing_keys: DrawingKeys,
+    /// The draw key's name in the settings.
+    pub draw_key: String,
     /// Pointer, buttons, draw key and shown keys. Silent for a meeting.
     pub feed: LiveFeed,
 }

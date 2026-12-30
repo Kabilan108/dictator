@@ -77,6 +77,8 @@ pub struct Setup {
     /// Whether the pen and the draw key do anything.
     pub can_draw: bool,
     pub drawing_keys: DrawingKeys,
+    /// The draw key as it is called on a keyboard, such as "Left Alt".
+    pub draw_key: String,
 }
 
 /// What the overlay is told.

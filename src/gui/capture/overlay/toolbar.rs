@@ -4,8 +4,11 @@
 //!
 //! It is a surface of its own, so that niri can leave it out of recordings.
 //! That surface has one size and is click-through except over the toolbar.
+//!
+//! Once a bar is there no button in it moves or changes its size, whatever is
+//! pressed or happens. What depends on words has room for the longest of them.
 
-use rune::{Color, El, Icon, Spring, TextStyle, Tx, el, icon, row, text};
+use rune::{Color, El, Icon, Spring, Tx, el, icon, row, text};
 
 use crate::capture::drawing_keys::{DrawingAction, DrawingKeys};
 use crate::capture::model::{InkColor, Tool};
@@ -19,9 +22,9 @@ use super::marks::ink_color;
 use super::spring::{MAX_STEP, OPACITY, Track};
 use super::stage::{Shared, Stage};
 use super::strip::{
-    ARROW, Act, BUTTON, Click, GAP, GLYPH, KEYBOARD, KEYBOARD_OFF, Look, NUMBER, PAD_BUTTON,
-    PAD_TEXT, PEN, POINTER, Press, RECTANGLE, STOP, Strip, clock, icon_button, label_button,
-    label_style, ring, rule, warning_ink,
+    ARROW, Act, BUTTON, BUTTON_GAP, CHECK, Click, GAP, GLYPH, KEYBOARD, KEYBOARD_OFF, Look, NUMBER,
+    PAD, PAD_END, PEN, Press, RECTANGLE, SKIP, STOP, Strip, UNAVAILABLE, clock, icon_button,
+    label_style, pressable, ring, widest,
 };
 
 /// The layer-shell namespace that niri's layer rule names.
@@ -30,22 +33,20 @@ pub(super) const NAMESPACE: &str = "dictator-capture-toolbar";
 /// moves out of the way by this contract, so neither number changes alone.
 pub(super) const EDGE_GAP: f32 = 28.0;
 pub(super) const TALLEST: f32 = 64.0;
-/// Room for the widest toolbar and its shadow.
-pub(super) const SURFACE: (f32, f32) = (1040.0, EDGE_GAP + TALLEST + 28.0);
+/// Room for the widest toolbar, its shadow and a hover label above it.
+pub(super) const SURFACE: (f32, f32) = (1040.0, EDGE_GAP + TALLEST + 48.0);
 /// Kept free of the toolbar at both sides of a narrow screen.
 const MARGIN: f32 = 12.0;
 
-const HEIGHT: f32 = 52.0;
+pub(super) const HEIGHT: f32 = 40.0;
 const SEED: f32 = 24.0;
-const RADIUS: f32 = 22.0;
+const RADIUS: f32 = HEIGHT / 2.0;
+/// Between the bar and the tools beside it.
+const PART_GAP: f32 = 8.0;
 const DOT: f32 = 9.0;
-const TOOL_W: f32 = 36.0;
-const SWATCH_W: f32 = 26.0;
+const DOT_GAP: f32 = 8.0;
+const SWATCH_W: f32 = 22.0;
 const SWATCH_DOT: f32 = 13.0;
-const TOOL_RADIUS: f32 = 11.0;
-const TOOL_GLYPH: f32 = 16.0;
-const LETTER: f32 = 9.5;
-const LETTER_H: f32 = 11.0;
 
 const SHAPE: Spring = Spring::new(0.42, 0.2);
 const CONTENT_IN: Spring = Spring::new(0.36, 0.1);
@@ -55,7 +56,7 @@ const HIDE: Spring = Spring::new(0.26, 0.0);
 /// How far it rises into place.
 const SINK: f32 = 8.0;
 
-/// How long "Discard?" waits for the second press.
+/// How long a question waits for the second press.
 const ASKS: f64 = 3.0;
 /// How long the card stays after the last thing that happened to it.
 const STAYS: f64 = 10.0;
@@ -79,15 +80,15 @@ pub(super) const COLORS: [(InkColor, &str); 5] = [
     (InkColor::White, "White"),
 ];
 
-/// What gives way on a narrow output, more with each. Stop, the bin and the
-/// warning that typing is shown go last.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-enum Squeeze {
-    Nothing,
-    Colors,
-    Tools,
-    Words,
-}
+/// Every step the service and the analysis name. A longer one is cut.
+const STEPS: [&str; 6] = [
+    "Saving the recording",
+    "Reading the recording",
+    "Transcribing",
+    "Choosing frames",
+    "Rendering frames",
+    "Saving",
+];
 
 /// What the toolbar is about.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,11 +116,12 @@ pub(super) struct Reading {
     pub(super) paused: bool,
     /// The overlay has the pointer, by the pen or the held key.
     pub(super) drawing: bool,
-    pub(super) pen: bool,
     pub(super) can_draw: bool,
     pub(super) tool: Tool,
     pub(super) color: InkColor,
     pub(super) keys: DrawingKeys,
+    /// The draw key as it is called on a keyboard.
+    pub(super) draw_key: String,
     /// Which pressed keys are on screen and in the movie.
     pub(super) shows: KeyDisplay,
     pub(super) can_change_shows: bool,
@@ -154,19 +156,44 @@ impl Layer {
     }
 }
 
+/// A face laid out: its row, which stands on the bar's bottom, what is over
+/// that, and how tall both are.
+pub(super) struct Content {
+    pub(super) strip: Strip,
+    pub(super) above: Option<El>,
+    pub(super) height: f32,
+}
+
+impl From<Strip> for Content {
+    fn from(strip: Strip) -> Self {
+        Self {
+            strip,
+            above: None,
+            height: HEIGHT,
+        }
+    }
+}
+
 pub(super) struct Toolbar {
     /// The recording it belongs to for as long as it is there.
     run: u64,
     layers: Vec<Layer>,
     width: Track,
     height: Track,
+    /// How far the tools are out beside the bar.
+    tools: Track,
     /// 0 gone, 1 in place.
     show: Track,
     now: Option<f64>,
-    /// When "Discard?" was asked, while it is.
+    /// When "Discard?" or "Skip?" was asked, while it is.
     asked: Option<f64>,
-    /// When the bin was last pressed.
+    /// When that button was last pressed.
     binned: f64,
+    /// The recording's bar is this wide. Its progress is no narrower, so the
+    /// first button stays where it was.
+    bar: f32,
+    /// There was an annotation to give up on.
+    skips: bool,
     over: bool,
     /// When the pointer last did something here, or left.
     stirred: f64,
@@ -181,10 +208,13 @@ impl Toolbar {
             layers: Vec::new(),
             width: Track::new(SEED, 1.0),
             height: Track::new(SEED, 1.0),
+            tools: Track::new(0.0, tools_width(true)),
             show,
             now: None,
             asked: None,
             binned: f64::NEG_INFINITY,
+            bar: 0.0,
+            skips: false,
             over: false,
             stirred: f64::NEG_INFINITY,
         }
@@ -235,9 +265,10 @@ impl Toolbar {
         self.over && now < self.stirred + PARKED
     }
 
-    /// A press on the bin. The second one is an answer if it comes in time and
-    /// is not the rest of a double click. Rune does not count one as such when
-    /// the pointer slipped in between, so the time alone is enough as well.
+    /// A press on the bin, or on what gives up the annotation in its place. The
+    /// second one is an answer if it comes in time and is not the rest of a
+    /// double click. Rune does not count one as such when the pointer slipped in
+    /// between, so the time alone is enough as well.
     pub(super) fn press_bin(&mut self, click: Click) -> bool {
         let now = seconds(click.now_ns);
         let repeats = click.count > 1 || now <= self.binned + click.double;
@@ -268,7 +299,10 @@ impl Toolbar {
         let dt = self.now.map_or(0.0, |last| (now - last) as f32);
         let dt = dt.clamp(0.0, MAX_STEP);
         self.now = Some(now);
-        if wanted != Face::Recording || self.asked.is_some_and(|at| now >= at + ASKS) {
+        let same = self.face().is_some_and(|face| face.is_like(&wanted));
+        let over = self.asked.is_some_and(|at| now >= at + ASKS);
+        let answered = wanted == Face::Processing && !reading.can_give_up;
+        if !same || over || answered {
             self.asked = None;
         }
         // What it leaves with is what it showed.
@@ -279,6 +313,7 @@ impl Toolbar {
         let mut moving = self.show.step(show, dt);
         moving |= self.width.step(SHAPE, dt);
         moving |= self.height.step(SHAPE, dt);
+        moving |= self.tools.step(SHAPE, dt);
         for layer in &mut self.layers {
             let spring = if layer.leaving() {
                 CONTENT_OUT
@@ -298,14 +333,26 @@ impl Toolbar {
         moving || turning
     }
 
-    fn turn_to(&mut self, wanted: Face, reading: &Reading, now: f64) {
-        let size = self.fit(&wanted, reading);
-        [self.width.target, self.height.target] = size;
-        if let Some(layer) = self.layers.last_mut()
-            && !layer.leaving()
-            && layer.face.is_like(&wanted)
+    fn turn_to(&mut self, mut wanted: Face, reading: &Reading, now: f64) {
+        self.skips |= reading.can_give_up;
+        let last = self.layers.last_mut().filter(|layer| !layer.leaving());
+        let last = last.filter(|layer| layer.face.is_like(&wanted));
+        if let (Some(layer), Face::Ended(card)) = (&last, &mut wanted)
+            && let Face::Ended(before) = &layer.face
         {
-            layer.face = wanted;
+            card.keep_buttons(before);
+        }
+        let turns = last.is_none();
+        if let Some(layer) = last {
+            layer.face = wanted.clone();
+        }
+        [self.width.target, self.height.target] = self.fit(&wanted, reading);
+        if wanted == Face::Recording {
+            self.bar = self.width.target;
+        }
+        let out = wanted == Face::Recording && reading.drawing && self.tools_fit(reading).is_some();
+        self.tools.target = if out { 1.0 } else { 0.0 };
+        if !turns {
             return;
         }
         let first = self.layers.is_empty();
@@ -339,8 +386,8 @@ impl Toolbar {
             .reduce(f64::min)
     }
 
-    /// `[x, y, width, height]` on something `size` large whose bottom edge is
-    /// the screen's: its own surface, or the whole screen.
+    /// `[x, y, width, height]` of the bar on something `size` large whose bottom
+    /// edge is the screen's: its own surface, or the whole screen.
     pub(super) fn rect(&self, size: [f32; 2]) -> [f32; 4] {
         let height = self.height.x.clamp(1.0, TALLEST);
         let width = self.width.x.max(height);
@@ -352,12 +399,29 @@ impl Toolbar {
         ]
     }
 
+    /// Whether the bar or the tools beside it are at this point of it.
+    pub(super) fn covers(&self, size: [f32; 2], reading: &Reading, [x, y]: [f32; 2]) -> bool {
+        let [left, top, width, height] = self.rect(size);
+        let tools = self.tools_fit(reading).map_or(0.0, tools_width) * self.tools.x;
+        let right = left + width + if tools > 0.0 { PART_GAP + tools } else { 0.0 };
+        (left..=right).contains(&x) && (top..=top + height).contains(&y)
+    }
+
+    /// Whether there is room for the tools to the right of the bar, and for the
+    /// colours as well.
+    fn tools_fit(&self, reading: &Reading) -> Option<bool> {
+        let room = (reading.room() - self.bar) / 2.0 - PART_GAP;
+        [true, false]
+            .into_iter()
+            .find(|colors| tools_width(*colors) <= room)
+    }
+
     fn fit(&self, face: &Face, reading: &Reading) -> [f32; 2] {
         // Measuring reads only the type scale, which both appearances share.
         let p = Paint::new(true, 1.0);
-        let (strip, height) = self.content(p, face, reading, 0.0, 0.0, None);
-        let width = strip.width.min(reading.room());
-        [width.ceil(), height.max(HEIGHT).ceil()]
+        let content = self.content(p, face, reading, 0.0, 0.0, None);
+        let width = content.strip.width.min(reading.room());
+        [width.ceil(), content.height.ceil()]
     }
 
     fn content(
@@ -368,20 +432,19 @@ impl Toolbar {
         now: f64,
         since: f64,
         live: Option<u64>,
-    ) -> (Strip, f32) {
-        let build = |squeeze: Squeeze| match face {
-            Face::Recording => (recording(p, reading, self.asks(), squeeze, live), HEIGHT),
-            Face::Processing => (processing(p, reading, now, live), HEIGHT),
-            Face::Ended(card) => card.strip(p, now, since, squeeze > Squeeze::Nothing, live),
-        };
-        let more = [Squeeze::Colors, Squeeze::Tools, Squeeze::Words];
-        let mut content = build(Squeeze::Nothing);
-        for squeeze in more {
-            if content.0.width > reading.room() {
-                content = build(squeeze);
+    ) -> Content {
+        match face {
+            Face::Recording => recording(p, reading, self.asks(), live).into(),
+            Face::Processing => self.processing(p, reading, now, live).into(),
+            Face::Ended(card) => {
+                let full = card.content(p, now, since, false, live);
+                if full.strip.width <= reading.room() {
+                    full
+                } else {
+                    card.content(p, now, since, true, live)
+                }
             }
         }
-        content
     }
 
     pub(super) fn view(&self, p: Paint, size: [f32; 2], reading: &Reading, now: f64) -> Option<El> {
@@ -390,60 +453,147 @@ impl Toolbar {
             return None;
         }
         let [x, y, width, height] = self.rect(size);
-        let radius = (height / 2.0).min(RADIUS);
         let live = (!self.leaving()).then_some(self.run);
         let failed = matches!(self.face(), Some(Face::Ended(card)) if card.failed());
-        let mut body = el()
-            .key("toolbar")
-            .pin(Some(x), Some(y + (1.0 - self.show.x) * SINK), None, None)
-            .size(width, height)
-            .radius(radius)
-            .clip_corners([radius; 4])
-            .fill(surface(p, failed))
-            .border(p.hair, edge(p, failed))
+        let bar = part(p, "bar", [0.0, 0.0, width, height], failed, live)
             .role("toolbar")
-            .label("Screen recording");
-        for shadow in &p.k.elevation.floating {
-            body = body.box_shadow(*shadow);
-        }
+            .label("Screen recording")
+            .children(
+                self.layers
+                    .iter()
+                    .map(|layer| self.layer(p, layer, reading, now, [width, height], live)),
+            );
+        let colors = self.tools_fit(reading).unwrap_or_default();
+        let wide = tools_width(colors);
+        let out = self.tools.x.clamp(0.0, 1.0);
+        let beside = (out > 0.01).then(|| {
+            let rect = [width + PART_GAP, 0.0, wide * self.tools.x, HEIGHT];
+            let live = live.filter(|_| self.tools.target > 0.0);
+            part(p, "tools", rect, false, live)
+                .role("toolbar")
+                .label("Drawing tools")
+                .opacity(out)
+                .child(
+                    tools(p, reading, colors, live)
+                        .view()
+                        .pin(Some(0.0), Some(0.0), None, None)
+                        .size(wide, HEIGHT),
+                )
+        });
+        let reach = beside
+            .as_ref()
+            .map_or(0.0, |_| PART_GAP + wide * self.tools.x);
+        let mut both = el()
+            .key("both")
+            .pin(Some(x), Some(y + (1.0 - self.show.x) * SINK), None, None)
+            .size(width + reach, height)
+            .child(bar)
+            .children(beside);
         if shown < 1.0 {
-            body = body.opacity(shown);
+            both = both.opacity(shown);
         }
-        if live.is_some() {
-            body = body
-                .hit()
-                .on_hover_change(|shared: &mut Shared, over: bool, tx: &mut Tx| {
-                    shared.act(|stage, now| stage.hover_toolbar(over, now));
-                    tx.instant();
-                })
-                .on_pointer_move_local(|shared: &mut Shared, _, tx: &mut Tx| {
-                    shared.act(Stage::pointer_on_toolbar);
-                    tx.instant();
-                });
+        if live.is_none() {
+            return Some(both);
         }
-        Some(body.children(self.layers.iter().map(|layer| {
-            let live = live.filter(|_| !layer.leaving());
-            let (strip, tall) = self.content(p, &layer.face, reading, now, now - layer.since, live);
-            let (wide, tall) = (strip.width, tall.max(HEIGHT));
-            // Stop is at the end, so that is what stays on the screen.
-            let room = reading.room();
-            let left = if wide > room {
-                room - wide
-            } else {
-                (width - wide) / 2.0
-            };
-            let content = strip
-                .view()
-                .key(name(&layer.face))
-                .pin(Some(left), Some((height - tall) / 2.0), None, None)
-                .size(wide, tall);
-            let presence = layer.presence.x.clamp(0.0, 1.0);
-            if presence < 1.0 {
-                content.opacity(presence)
-            } else {
+        Some(
+            both.on_hover_change(|shared: &mut Shared, over: bool, tx: &mut Tx| {
+                shared.act(|stage, now| stage.hover_toolbar(over, now));
+                tx.instant();
+            })
+            .on_pointer_move_local(|shared: &mut Shared, _, tx: &mut Tx| {
+                shared.act(Stage::pointer_on_toolbar);
+                tx.instant();
+            }),
+        )
+    }
+
+    fn layer(
+        &self,
+        p: Paint,
+        layer: &Layer,
+        reading: &Reading,
+        now: f64,
+        [width, height]: [f32; 2],
+        live: Option<u64>,
+    ) -> El {
+        let live = live.filter(|_| !layer.leaving());
+        let content = self.content(p, &layer.face, reading, now, now - layer.since, live);
+        let wide = content.strip.width;
+        // Stop is at the end, so that is what stays on the screen.
+        let room = reading.room();
+        let left = if wide > room {
+            room - wide
+        } else {
+            (width - wide) / 2.0
+        };
+        let line = content.height - HEIGHT;
+        let above = content
+            .above
+            .map(|above| above.pin(Some(0.0), Some(0.0), None, None).size(wide, line));
+        // A card without a second line has its words in the middle of its row.
+        let row = if above.is_some() {
+            HEIGHT
+        } else {
+            content.height
+        };
+        let presence = layer.presence.x.clamp(0.0, 1.0);
+        el().key(name(&layer.face))
+            .pin(Some(left), Some(height - content.height), None, None)
+            .size(wide, content.height)
+            .opacity(presence)
+            .children(above)
+            .child(
                 content
-            }
-        })))
+                    .strip
+                    .view()
+                    .key("row")
+                    .pin(Some(0.0), Some(content.height - row), None, None)
+                    .size(wide, row),
+            )
+    }
+
+    /// The way out is where the bin was, asks the same way and stays there once
+    /// it was taken.
+    fn processing(&self, p: Paint, reading: &Reading, now: f64, live: Option<u64>) -> Strip {
+        let style = label_style(p);
+        let around = PAD_END + BUTTON + GAP + GLYPH + DOT_GAP + PAD;
+        let words = widest(&STEPS, style).max(self.bar - around);
+        let strip = if self.skips {
+            let look = Look {
+                key: "bin",
+                glyph: &SKIP,
+                label: "Skip annotation, keep the movie",
+                ink: p.muted(),
+                fill: None,
+            };
+            let act = live.filter(|_| reading.can_give_up).map(|run| Press {
+                run,
+                act: Stage::bin_pressed,
+            });
+            Strip::default()
+                .gap(PAD_END)
+                .part(asking(p, look, self.asks(), "Press again to skip", act))
+                .gap(GAP)
+        } else {
+            Strip::default().gap(PAD)
+        };
+        let (step, ink) = if self.asks() {
+            ("Skip?", p.danger())
+        } else {
+            (&*reading.step, p.text())
+        };
+        strip
+            .add(GLYPH, row().center().child(ring(p, reading.fraction, now)))
+            .gap(DOT_GAP)
+            .add(
+                words,
+                text(step.to_owned())
+                    .font(style)
+                    .color(ink)
+                    .role("status")
+                    .truncate(),
+            )
+            .gap(PAD)
     }
 }
 
@@ -453,6 +603,24 @@ fn name(face: &Face) -> &'static str {
         Face::Processing => "processing",
         Face::Ended(_) => "ended",
     }
+}
+
+/// One of the two pieces the toolbar is made of.
+fn part(p: Paint, key: &str, rect: [f32; 4], failed: bool, live: Option<u64>) -> El {
+    let [x, y, width, height] = rect;
+    let radius = (height / 2.0).min(RADIUS);
+    let mut part = el()
+        .key(key.to_owned())
+        .pin(Some(x), Some(y), None, None)
+        .size(width, height)
+        .radius(radius)
+        .clip_corners([radius; 4])
+        .fill(surface(p, failed))
+        .border(p.hair, edge(p, failed));
+    for shadow in &p.k.elevation.floating {
+        part = part.box_shadow(*shadow);
+    }
+    if live.is_some() { part.hit() } else { part }
 }
 
 fn surface(p: Paint, failed: bool) -> Color {
@@ -482,7 +650,7 @@ fn light(p: Paint, reading: &Reading) -> El {
     } else {
         el().size(DOT, DOT).radius(DOT / 2.0).fill(p.danger())
     };
-    row().center().a11y_hidden().child(mark)
+    row().w(DOT).center().a11y_hidden().child(mark)
 }
 
 /// An ink colour as it reads on the toolbar.
@@ -494,159 +662,192 @@ fn readable(p: Paint, color: InkColor) -> Color {
     }
 }
 
-fn time_style(p: Paint) -> TextStyle {
-    p.numeric(label_style(p))
+/// A button that asks before it does something for good: the first press turns
+/// it into a red check in the same place.
+fn asking(p: Paint, look: Look, asks: bool, again: &str, press: Option<Press>) -> (f32, El) {
+    if !asks {
+        return icon_button(p, look, press);
+    }
+    let look = Look {
+        glyph: &CHECK,
+        label: again,
+        ink: p.danger(),
+        fill: Some(p.danger().alpha(0.22)),
+        ..look
+    };
+    icon_button(p, look, press)
 }
 
-fn recording(
-    p: Paint,
-    reading: &Reading,
-    asks: bool,
-    squeeze: Squeeze,
-    live: Option<u64>,
-) -> Strip {
+fn recording(p: Paint, reading: &Reading, asks: bool, live: Option<u64>) -> Strip {
     let act = |act: Act| live.map(|run| Press { run, act });
-    let bin = if asks {
-        let look = Look {
-            key: "bin",
-            glyph: None,
-            label: "Discard?",
-            ink: p.danger(),
-            fill: Some(p.danger().alpha(0.2)),
-        };
-        label_button(p, look, false, act(Stage::bin_pressed))
-    } else {
-        let look = Look {
-            key: "bin",
-            glyph: Some(&TRASH),
-            label: "Discard the recording",
-            ink: p.muted(),
-            fill: None,
-        };
-        icon_button(p, look, act(Stage::bin_pressed))
-    };
-    let ink = if reading.paused {
-        p.muted()
-    } else {
-        p.strong()
-    };
-    let (glyph, label): (&'static Icon, _) = if reading.paused {
-        (&PLAY, "Resume")
-    } else {
-        (&PAUSE, "Pause")
-    };
-    let pause = Look {
-        key: "pause",
-        glyph: Some(glyph),
+    let plain = |key, glyph, label| Look {
+        key,
+        glyph,
         label,
         ink: p.text(),
         fill: None,
     };
+    let bin = Look {
+        ink: p.muted(),
+        ..plain("bin", &TRASH, "Discard recording")
+    };
+    let pause = if reading.paused {
+        plain("pause", &PLAY, "Resume")
+    } else {
+        plain("pause", &PAUSE, "Pause")
+    };
     let stop = Look {
-        key: "stop",
-        glyph: Some(&STOP),
-        label: "Stop recording",
         ink: p.danger(),
         fill: Some(p.danger().alpha(0.16)),
+        ..plain("stop", &STOP, "Stop recording")
     };
-    let add = |strip: Strip, (width, part): (f32, El)| strip.add(width, part);
-    Strip::default()
-        .gap(PAD_BUTTON)
-        .then(|strip| add(strip, bin))
-        .gap(GAP)
-        .add(DOT, light(p, reading))
-        .gap(8.0)
-        .text(&clock(reading.elapsed_ms), time_style(p), ink)
-        .then(|strip| {
-            if !reading.can_draw || squeeze >= Squeeze::Tools {
-                return strip.gap(GAP);
-            }
-            let live = live.filter(|_| !reading.paused);
-            let faded = if reading.paused { 0.4 } else { 1.0 };
-            let colors = squeeze < Squeeze::Colors;
-            let strip = tools(p, add(strip, rule(p)), reading, colors, live, faded);
-            add(strip, rule(p))
-        })
-        .then(
-            |strip| match shown_keys(p, reading, squeeze == Squeeze::Words, live) {
-                Some(keys) => add(strip, keys).gap(4.0),
-                None => strip,
-            },
+    let words = p.numeric(label_style(p));
+    let time = DOT + DOT_GAP + widest(&["0:00:00"], words);
+    let time_w = time.max(widest(&["Discard?"], words));
+    let time = if asks {
+        row().center_y().child(
+            text("Discard?")
+                .font(words)
+                .color(p.danger())
+                .role("status")
+                .max_lines(1),
         )
-        .then(|strip| add(strip, icon_button(p, pause, act(Stage::pause_pressed))))
-        .gap(4.0)
-        .then(|strip| add(strip, icon_button(p, stop, act(Stage::stop_pressed))))
-        .gap(PAD_BUTTON)
+    } else {
+        let ink = if reading.paused {
+            p.muted()
+        } else {
+            p.strong()
+        };
+        let elapsed = text(clock(reading.elapsed_ms));
+        row()
+            .center_y()
+            .gap(DOT_GAP)
+            .child(light(p, reading))
+            .child(elapsed.font(words).color(ink).max_lines(1))
+    };
+    Strip::default()
+        .gap(PAD_END)
+        .part(asking(
+            p,
+            bin,
+            asks,
+            "Press again to discard",
+            act(Stage::bin_pressed),
+        ))
+        .gap(GAP)
+        .add(time_w, time.key("time"))
+        .gap(GAP)
+        .then(|strip| {
+            if !reading.can_draw {
+                return strip;
+            }
+            strip
+                .part(pen(p, reading, act(Stage::pen_pressed)))
+                .gap(BUTTON_GAP)
+                .part(shown_keys(p, reading, act(Stage::shown_keys_pressed)))
+                .gap(BUTTON_GAP)
+        })
+        .part(icon_button(p, pause, act(Stage::pause_pressed)))
+        .gap(BUTTON_GAP)
+        .part(icon_button(p, stop, act(Stage::stop_pressed)))
+        .gap(PAD_END)
+}
+
+/// Lit in the ink's colour while drawing, which the tools beside the bar then
+/// belong to.
+fn pen(p: Paint, reading: &Reading, press: Option<Press>) -> (f32, El) {
+    let ink = readable(p, reading.color);
+    let label = if reading.drawing {
+        "Stop drawing (Esc)".to_owned()
+    } else {
+        format!("Draw ({})", reading.draw_key)
+    };
+    let look = Look {
+        key: "pen",
+        glyph: &PEN,
+        label: &label,
+        ink: if reading.drawing { ink } else { p.text() },
+        fill: reading.drawing.then(|| ink.alpha(0.2)),
+    };
+    let (width, button) = icon_button(p, look, press.filter(|_| !reading.paused));
+    let there = if reading.paused { UNAVAILABLE } else { 1.0 };
+    (width, button.opacity(there))
 }
 
 /// Turns shown shortcuts on and off. Typed text can be a password, so while
-/// that is shown the button says so in words, and is there even if it can do
-/// nothing.
-fn shown_keys(p: Paint, reading: &Reading, compact: bool, live: Option<u64>) -> Option<(f32, El)> {
+/// that is shown the button has the warning's colour. It keeps its place while
+/// the keyboard cannot be read.
+fn shown_keys(p: Paint, reading: &Reading, press: Option<Press>) -> (f32, El) {
     let typing = reading.shows == KeyDisplay::All;
-    if !reading.can_change_shows && !typing {
-        return None;
-    }
     let (glyph, label, ink, fill): (&'static Icon, _, _, _) = match reading.shows {
+        _ if !reading.can_change_shows && !typing => {
+            (&KEYBOARD_OFF, "Shortcuts cannot be shown", p.muted(), None)
+        }
         KeyDisplay::Off => (&KEYBOARD_OFF, "Show shortcuts", p.muted(), None),
         KeyDisplay::Shortcuts => (&KEYBOARD, "Hide shortcuts", p.strong(), Some(p.k.c.pressed)),
         KeyDisplay::All => (
             &KEYBOARD,
             "Stop showing typing",
-            warning_ink(p),
-            Some(p.warning().alpha(0.16)),
+            p.warning(),
+            Some(p.warning().alpha(0.2)),
         ),
     };
     let look = Look {
         key: "shown-keys",
-        glyph: Some(glyph),
+        glyph,
         label,
         ink,
         fill,
     };
-    let press = live.filter(|_| reading.can_change_shows).map(|run| Press {
-        run,
-        act: Stage::shown_keys_pressed,
-    });
-    Some(label_button(p, look, compact || !typing, press))
+    let (width, button) = icon_button(p, look, press.filter(|_| reading.can_change_shows));
+    let there = if reading.can_change_shows || typing {
+        1.0
+    } else {
+        UNAVAILABLE
+    };
+    (width, button.opacity(there))
 }
 
-/// The pointer, the tools and the colours, each with its key under it.
-fn tools(
-    p: Paint,
-    strip: Strip,
-    reading: &Reading,
-    colors: bool,
-    live: Option<u64>,
-    faded: f32,
-) -> Strip {
+fn tools_width(colors: bool) -> f32 {
+    let tools = TOOLS.len() as f32 * (BUTTON + BUTTON_GAP) - BUTTON_GAP;
+    let colors = if colors {
+        GAP + COLORS.len() as f32 * SWATCH_W
+    } else {
+        0.0
+    };
+    PAD_END * 2.0 + tools + colors
+}
+
+/// The tools and, where there is room, the colours.
+fn tools(p: Paint, reading: &Reading, colors: bool, live: Option<u64>) -> Strip {
     let ink = readable(p, reading.color);
     let press = |act: Act| live.map(|run| Press { run, act });
-    let pointer = tool(
-        p,
-        &POINTER,
-        ("Stop drawing", "Esc"),
-        (!reading.drawing).then_some(p.strong()),
-        press(Stage::pointer_pressed),
-    );
-    let mut strip = strip.add(TOOL_W, pointer.opacity(faded));
-    for (kind, label, glyph) in TOOLS {
+    let named = |label: &str, action: DrawingAction| {
+        format!(
+            "{label} ({})",
+            reading.keys.key(action).to_ascii_uppercase()
+        )
+    };
+    let mut strip = Strip::default().gap(PAD_END);
+    for (index, (kind, label, glyph)) in TOOLS.into_iter().enumerate() {
         let act: Act = match kind {
-            Tool::Pen => |stage, click| stage.tool_pressed(Tool::Pen, click),
-            Tool::Pin => |stage, click| stage.tool_pressed(Tool::Pin, click),
-            Tool::Arrow => |stage, click| stage.tool_pressed(Tool::Arrow, click),
-            Tool::Rectangle => |stage, click| stage.tool_pressed(Tool::Rectangle, click),
+            Tool::Pen => |stage, _| stage.set_tool(Tool::Pen),
+            Tool::Pin => |stage, _| stage.set_tool(Tool::Pin),
+            Tool::Arrow => |stage, _| stage.set_tool(Tool::Arrow),
+            Tool::Rectangle => |stage, _| stage.set_tool(Tool::Rectangle),
         };
-        let key = reading.keys.key(DrawingAction::Tool(kind));
-        let on = reading.drawing && kind == reading.tool;
-        let button = tool(
-            p,
+        let on = kind == reading.tool;
+        let look = Look {
+            key: label,
             glyph,
-            (label, &shown(key)),
-            on.then_some(ink),
-            press(act),
-        );
-        strip = strip.add(TOOL_W, button.opacity(faded));
+            label: &named(label, DrawingAction::Tool(kind)),
+            ink: if on { ink } else { p.text() },
+            fill: on.then(|| ink.alpha(0.2)),
+        };
+        if index > 0 {
+            strip = strip.gap(BUTTON_GAP);
+        }
+        strip = strip.part(icon_button(p, look, press(act)));
     }
     if !colors {
         return strip;
@@ -660,87 +861,14 @@ fn tools(
             InkColor::Blue => |stage, _| stage.set_color(InkColor::Blue),
             InkColor::White => |stage, _| stage.set_color(InkColor::White),
         };
-        let key = reading.keys.key(DrawingAction::Color(color));
+        let label = named(label, DrawingAction::Color(color));
         let on = color == reading.color;
-        let button = swatch(p, color, (label, &shown(key)), on, press(act));
-        strip = strip.add(SWATCH_W, button.opacity(faded));
+        strip = strip.add(SWATCH_W, swatch(p, color, &label, on, press(act)));
     }
     strip
 }
 
-fn shown(key: char) -> String {
-    key.to_ascii_uppercase().to_string()
-}
-
-/// Something to choose, over the key that chooses it.
-fn choice(
-    p: Paint,
-    width: f32,
-    (label, key): (&str, &str),
-    ink: Color,
-    mark: El,
-    press: Option<Press>,
-) -> El {
-    let mut letter = p.k.ty.small_medium.lh(LETTER_H);
-    letter.size = LETTER;
-    let mark_h = BUTTON - LETTER_H - 7.0;
-    let choice = el()
-        .key(label.to_owned())
-        .size(width, BUTTON)
-        .radius(TOOL_RADIUS)
-        .role("button")
-        .label(format!("{label} ({key})"))
-        .child(
-            row()
-                .pin(Some(0.0), Some(3.0), None, None)
-                .size(width, mark_h)
-                .center()
-                .child(mark),
-        )
-        .child(
-            row()
-                .pin(Some(0.0), Some(3.0 + mark_h), None, None)
-                .size(width, LETTER_H)
-                .center()
-                .child(text(key.to_owned()).font(letter).color(ink).max_lines(1)),
-        );
-    let Some(press) = press else {
-        return choice;
-    };
-    choice
-        .hover_fill(p.k.c.hover)
-        .press_fill(p.k.c.pressed)
-        .cursor(rune::Cursor::Pointer)
-        .on_pressing_change(|shared: &mut Shared, _, tx: &mut Tx| {
-            shared.act(Stage::pointer_on_toolbar);
-            tx.instant();
-        })
-        .on_press(move |shared: &mut Shared, tx: &mut Tx| {
-            shared.press(press, tx);
-            tx.instant();
-        })
-}
-
-/// `on` is the colour it lights up in while it is the one in use.
-fn tool(
-    p: Paint,
-    glyph: &'static Icon,
-    label: (&str, &str),
-    on: Option<Color>,
-    press: Option<Press>,
-) -> El {
-    let mark = icon(glyph, TOOL_GLYPH).color(on.unwrap_or(p.text()));
-    let button = choice(p, TOOL_W, label, on.unwrap_or(p.muted()), mark, press);
-    match on {
-        Some(ink) => button
-            .fill(ink.alpha(0.2))
-            .hover_fill(ink.alpha(0.28))
-            .press_fill(ink.alpha(0.34)),
-        None => button,
-    }
-}
-
-fn swatch(p: Paint, color: InkColor, label: (&str, &str), on: bool, press: Option<Press>) -> El {
+fn swatch(p: Paint, color: InkColor, label: &str, on: bool, press: Option<Press>) -> El {
     let mut dot = el()
         .size(SWATCH_DOT, SWATCH_DOT)
         .radius(SWATCH_DOT / 2.0)
@@ -759,42 +887,16 @@ fn swatch(p: Paint, color: InkColor, label: (&str, &str), on: bool, press: Optio
     } else {
         dot
     };
-    let ink = if on { p.text() } else { p.muted() };
-    choice(p, SWATCH_W, label, ink, mark, press)
-}
-
-/// The way out is where the bin was, and says what is left after it.
-fn processing(p: Paint, reading: &Reading, now: f64, live: Option<u64>) -> Strip {
-    let strip = if reading.can_give_up {
-        let look = Look {
-            key: "give-up",
-            glyph: None,
-            label: "Skip annotation, keep the movie",
-            ink: p.text(),
-            fill: Some(p.k.c.hover),
-        };
-        let (width, button) = label_button(
-            p,
-            look,
-            false,
-            live.map(|run| Press {
-                run,
-                act: Stage::give_up_pressed,
-            }),
-        );
-        let (rule_w, line) = rule(p);
-        Strip::default()
-            .gap(PAD_BUTTON)
-            .add(width, button)
-            .add(rule_w, line)
-    } else {
-        Strip::default().gap(PAD_TEXT)
-    };
-    strip
-        .add(GLYPH, row().center().child(ring(p, reading.fraction, now)))
-        .gap(GAP)
-        .text(&reading.step, label_style(p), p.text())
-        .gap(PAD_TEXT + 2.0)
+    let swatch = row()
+        .key(label.to_owned())
+        .size(SWATCH_W, BUTTON)
+        .center()
+        .role("button")
+        .label(label.to_owned())
+        .help(label.to_owned())
+        .help_above()
+        .child(mark);
+    pressable(swatch, press)
 }
 
 #[cfg(test)]
@@ -834,13 +936,12 @@ mod tests {
         let mut full = Reading {
             elapsed_ms: 35_999_000,
             drawing: true,
-            pen: true,
             shows: KeyDisplay::All,
             screen: Some(1_280.0),
             ..reading()
         };
         let wide = width(&Face::Recording, &full);
-        assert!(wide < 860.0, "{wide} of 1280");
+        assert!(wide < 300.0, "{wide} of 1280");
 
         let job =
             serde_json::json!({"kind": "meeting", "phase": "error", "error": "no ".repeat(90)});

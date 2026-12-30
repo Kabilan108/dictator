@@ -7,15 +7,18 @@ use super::super::super::controls::Paint;
 use super::stage::{Shared, Stage};
 
 pub(super) const GAP: f32 = 10.0;
-/// Around a button at either end, so its corners sit in the toolbar's.
-pub(super) const PAD_BUTTON: f32 = 6.0;
-pub(super) const PAD_TEXT: f32 = 16.0;
-pub(super) const BUTTON: f32 = 40.0;
-pub(super) const GLYPH: f32 = 17.0;
-const RADIUS: f32 = 16.0;
-const LABEL_PAD: f32 = 12.0;
-const LABEL_GAP: f32 = 7.0;
-const LABEL_GLYPH: f32 = 15.0;
+/// At an end with words.
+pub(super) const PAD: f32 = 14.0;
+/// At an end with a button, so its round end sits in the toolbar's.
+pub(super) const PAD_END: f32 = 6.0;
+pub(super) const BUTTON: f32 = 28.0;
+pub(super) const BUTTON_GAP: f32 = 2.0;
+pub(super) const GLYPH: f32 = 16.0;
+const LABEL_PAD: f32 = 9.0;
+const LABEL_GAP: f32 = 6.0;
+const LABEL_GLYPH: f32 = 14.0;
+/// How much is left of a button that keeps its place and can do nothing now.
+pub(super) const UNAVAILABLE: f32 = 0.35;
 
 /// What a button does.
 pub(super) type Act = fn(&mut Stage, Click);
@@ -85,9 +88,9 @@ line_icon!(
     "<path d=\"M12 21a9 9 0 1 0 0-18a9 9 0 1 0 0 18z\"/><path d=\"M10 9.4 12.4 8v8\"/>"
 );
 line_icon!(
-    POINTER,
-    "capture-pointer",
-    "<path d=\"M5 4l5.6 15.4 2.5-6.3 6.3-2.5z\"/>"
+    SKIP,
+    "capture-skip",
+    "<path d=\"M6 5.5v13l10-6.5z\"/><path d=\"M19 5.5v13\"/>"
 );
 line_icon!(
     KEYBOARD,
@@ -153,16 +156,17 @@ impl Strip {
         self
     }
 
+    pub(super) fn part(self, (width, part): (f32, El)) -> Self {
+        self.add(width, part)
+    }
+
     pub(super) fn gap(self, width: f32) -> Self {
         self.add(width, el())
     }
 
     pub(super) fn text(self, value: &str, style: TextStyle, color: Color) -> Self {
-        let width = measure(value, style, None).0.ceil() + 1.0;
-        self.add(
-            width,
-            text(value.to_owned()).font(style).color(color).max_lines(1),
-        )
+        let words = text(value.to_owned()).font(style).color(color).max_lines(1);
+        self.add(widest(&[value], style), words)
     }
 
     pub(super) fn then(self, more: impl FnOnce(Self) -> Self) -> Self {
@@ -174,40 +178,30 @@ impl Strip {
     }
 }
 
+/// Room for any one of these.
+pub(super) fn widest(all: &[&str], style: TextStyle) -> f32 {
+    let widths = all.iter().map(|words| measure(words, style, None).0);
+    widths.fold(0.0, f32::max).ceil() + 1.0
+}
+
 /// How a button looks and what it is called.
 #[derive(Clone, Copy)]
 pub(super) struct Look<'a> {
     pub(super) key: &'a str,
-    pub(super) glyph: Option<&'static Icon>,
-    /// Read out, and shown on a button with a label.
+    pub(super) glyph: &'static Icon,
+    /// Says what a press does: over the button when the pointer rests on it,
+    /// and to a screen reader.
     pub(super) label: &'a str,
     pub(super) ink: Color,
     pub(super) fill: Option<Color>,
 }
 
-fn button(p: Paint, look: Look, width: f32, press: Option<Press>) -> El {
-    let mut button = row()
-        .key(look.key.to_owned())
-        .size(width, BUTTON)
-        .radius(RADIUS)
-        .center()
-        .role("button")
-        .label(look.label.to_owned());
-    if let Some(fill) = look.fill {
-        button = button.fill(fill);
-    }
+/// Lets a press through to the stage.
+pub(super) fn pressable(button: El, press: Option<Press>) -> El {
     let Some(press) = press else {
         return button;
     };
     button
-        .hover_fill(
-            look.fill
-                .map_or(p.k.c.hover, |fill| fill.mix(p.strong(), 0.12)),
-        )
-        .press_fill(
-            look.fill
-                .map_or(p.k.c.pressed, |fill| fill.mix(p.strong(), 0.2)),
-        )
         .cursor(rune::Cursor::Pointer)
         .on_pressing_change(|shared: &mut Shared, _, tx: &mut Tx| {
             shared.act(Stage::pointer_on_toolbar);
@@ -219,58 +213,85 @@ fn button(p: Paint, look: Look, width: f32, press: Option<Press>) -> El {
         })
 }
 
-/// A square button with only its icon.
-pub(super) fn icon_button(p: Paint, look: Look, press: Option<Press>) -> (f32, El) {
-    let glyph = look.glyph.map(|glyph| icon(glyph, GLYPH).color(look.ink));
-    (BUTTON, button(p, look, BUTTON, press).children(glyph))
+fn button(p: Paint, look: Look, width: f32, press: Option<Press>) -> El {
+    let mut button = row()
+        .key(look.key.to_owned())
+        .size(width, BUTTON)
+        .radius(BUTTON / 2.0)
+        .role("button")
+        .label(look.label.to_owned());
+    if let Some(fill) = look.fill {
+        button = button.fill(fill);
+    }
+    if press.is_some() {
+        let on =
+            |plain: Color, more: f32| look.fill.map_or(plain, |fill| fill.mix(p.strong(), more));
+        button = button
+            .hover_fill(on(p.k.c.hover, 0.12))
+            .press_fill(on(p.k.c.pressed, 0.2));
+    }
+    pressable(button, press)
 }
 
-/// A button that says what it does. `compact` leaves only its icon.
-pub(super) fn label_button(p: Paint, look: Look, compact: bool, press: Option<Press>) -> (f32, El) {
-    if compact && look.glyph.is_some() {
+/// A round button with only its icon. What it does is said over it.
+pub(super) fn icon_button(p: Paint, look: Look, press: Option<Press>) -> (f32, El) {
+    let button = button(p, look, BUTTON, press)
+        .center()
+        .help(look.label.to_owned())
+        .help_above()
+        .child(icon(look.glyph, GLYPH).color(look.ink));
+    (BUTTON, button)
+}
+
+/// A button that says what it does, with room for everything it ever says.
+/// `compact` leaves only its icon.
+pub(super) fn label_button(
+    p: Paint,
+    look: Look,
+    room: &[&str],
+    compact: bool,
+    press: Option<Press>,
+) -> (f32, El) {
+    if compact {
         return icon_button(p, look, press);
     }
-    let style = label_style(p);
-    let words = measure(look.label, style, None).0.ceil() + 1.0;
-    let glyph = look.glyph.map_or(0.0, |_| LABEL_GLYPH + LABEL_GAP);
-    let width = LABEL_PAD * 2.0 + glyph + words;
-    let content = button(p, look, width, press)
-        .gap(LABEL_GAP)
-        .children(
-            look.glyph
-                .map(|glyph| icon(glyph, LABEL_GLYPH).color(look.ink)),
-        )
-        .child(
-            text(look.label.to_owned())
-                .font(style)
-                .color(look.ink)
-                .max_lines(1),
-        );
-    (width, content)
+    let mark = icon(look.glyph, LABEL_GLYPH).color(look.ink);
+    labelled(
+        button(p, look, label_width(p, room), press),
+        p,
+        mark,
+        look,
+        room,
+    )
 }
 
-/// Work that goes on, or that is done: a label beside what stands for it.
-pub(super) fn status(p: Paint, key: &str, mark: El, label: &str, ink: Color) -> (f32, El) {
-    let style = label_style(p);
-    let words = measure(label, style, None).0.ceil() + 1.0;
-    let width = LABEL_PAD * 2.0 + GLYPH + LABEL_GAP + words;
-    let content = row()
-        .key(key.to_owned())
-        .size(width, BUTTON)
-        .center()
-        .gap(LABEL_GAP)
-        .role("status")
-        .label(label.to_owned())
-        .child(mark)
-        .child(text(label.to_owned()).font(style).color(ink).max_lines(1));
-    (width, content)
+/// Work that goes on, in the place of the button that began it.
+pub(super) fn status(p: Paint, look: Look, mark: El, room: &[&str], compact: bool) -> (f32, El) {
+    if compact {
+        let status = button(p, look, BUTTON, None);
+        let status = status.role("status").help(look.label.to_owned());
+        return (BUTTON, status.help_above().center().child(mark));
+    }
+    let status = button(p, look, label_width(p, room), None).role("status");
+    labelled(status, p, mark, look, room)
 }
 
-/// A hairline between groups, with its room on both sides.
-pub(super) fn rule(p: Paint) -> (f32, El) {
-    const TALL: f32 = 20.0;
-    let line = el().size(1.0, TALL).fill(p.k.c.border_base).a11y_hidden();
-    (GAP * 2.0 + 1.0, row().center().child(line))
+fn label_width(p: Paint, room: &[&str]) -> f32 {
+    LABEL_PAD * 2.0 + LABEL_GLYPH + LABEL_GAP + widest(room, label_style(p))
+}
+
+fn labelled(button: El, p: Paint, mark: El, look: Look, room: &[&str]) -> (f32, El) {
+    let words = text(look.label.to_owned())
+        .font(label_style(p))
+        .color(look.ink)
+        .max_lines(1);
+    let button = button
+        .pl(LABEL_PAD)
+        .gap(LABEL_GAP)
+        .center_y()
+        .child(row().w(LABEL_GLYPH).center().child(mark))
+        .child(words);
+    (label_width(p, room), button)
 }
 
 /// A ring filled as far as the work has come, or an arc that turns while

@@ -14,7 +14,7 @@ use tokio::sync::{Notify, oneshot};
 
 use super::overlay::{self, CaptureOverlay, KeyLabel, Output, Setup};
 use super::picker::{self, Choice, Picker};
-use crate::capture::input::{self, Desktop, DesktopWindow, Live, LiveFeed};
+use crate::capture::input::{self, Desktop, DesktopWindow, DrawKey, Live, LiveFeed};
 use crate::capture::model::{Rect, Stroke};
 use crate::capture::parts::{Bundles, ScreenRecorder};
 use crate::capture::protocol::TargetKind;
@@ -218,6 +218,8 @@ impl Bridge {
                         keys: setup.keys,
                         can_draw: setup.can_draw,
                         drawing_keys: setup.drawing_keys,
+                        draw_key: DrawKey::parse(&setup.draw_key)
+                            .map_or(setup.draw_key, DrawKey::label),
                     },
                     move |opened| reply.send(opened),
                 );

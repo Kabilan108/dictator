@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rune::{
-    Color, Cx, Drag, El, Key, KeyEvent, LineCap, Phase as Touch, PhysicalKeyCode, PointerEvent,
-    Shape, Tx, canvas, el,
+    Color, Cx, Drag, El, HelpLook, Key, KeyEvent, LineCap, Phase as Touch, PhysicalKeyCode,
+    PointerEvent, Shape, Tx, canvas, el,
 };
+use rune_kit::{TooltipAppearance, TooltipStyle};
 
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::drawing_keys::{DrawingAction, DrawingKeys};
@@ -691,10 +692,9 @@ impl Stage {
         ];
         // The press can come here before the toolbar hears of the pointer, and
         // something at the screen's edge can have moved the toolbar up.
+        let screen = session.area.screen;
         if self.toolbar.as_ref().is_some_and(|toolbar| {
-            let [x, y, width, height] = toolbar.rect(session.area.screen);
-            let on_it = (x..=x + width).contains(&on[0]) && (y..=y + height).contains(&on[1]);
-            on_it || toolbar.is_pointed_at()
+            toolbar.covers(screen, &self.reading(now_ns), on) || toolbar.is_pointed_at()
         }) {
             return false;
         }
@@ -779,6 +779,7 @@ impl Stage {
         self.sync(now_ns);
     }
 
+    /// Discards the recording, or later gives up on its annotation.
     pub(super) fn bin_pressed(&mut self, click: Click) {
         let toolbar = self.toolbar.as_mut();
         if toolbar.is_some_and(|toolbar| toolbar.press_bin(click)) {
@@ -786,22 +787,14 @@ impl Stage {
         }
     }
 
-    pub(super) fn give_up_pressed(&mut self, _: Click) {
-        self.command(Command::Cancel);
-    }
-
     pub(super) fn close_pressed(&mut self, _: Click) {
         self.close();
     }
 
-    pub(super) fn pointer_pressed(&mut self, click: Click) {
-        self.stop_drawing(click.now_ns);
-    }
-
-    /// Takes the tool up, and starts to draw unless something draws already.
-    pub(super) fn tool_pressed(&mut self, tool: Tool, click: Click) {
-        self.set_tool(tool);
-        if self.armed() && !self.drawing.active(click.now_ns) {
+    pub(super) fn pen_pressed(&mut self, click: Click) {
+        if self.drawing.active(click.now_ns) {
+            self.stop_drawing(click.now_ns);
+        } else if self.armed() {
             self.drawing.set_pen(true);
         }
     }
@@ -1093,7 +1086,6 @@ impl Stage {
         let step = progress.map(|progress| progress.step.clone());
         let reading = Reading {
             drawing: self.drawing.active(now_ns),
-            pen: self.drawing.pen_is_on(),
             tool: self.board.tool,
             color: self.board.color,
             step: step
@@ -1118,6 +1110,7 @@ impl Stage {
             paused: session.paused(),
             can_draw: session.setup.can_draw,
             keys: session.setup.drawing_keys.clone(),
+            draw_key: session.setup.draw_key.clone(),
             shows: self.shows(),
             can_change_shows: self
                 .state
@@ -1134,7 +1127,8 @@ impl Stage {
         let at = self.pen_at?;
         let area = self.session.as_ref()?.area.size;
         let centre = marks::pin_centre(at, area);
-        let wanted = reading.pen && reading.tool == Tool::Pin && self.board.live().is_none();
+        let wanted =
+            self.drawing.pen_is_on() && reading.tool == Tool::Pin && self.board.live().is_none();
         let clear = self
             .board
             .visible(self.now)
@@ -1219,7 +1213,13 @@ pub(super) fn toolbar_view(shared: &Shared, cx: &mut Cx<Shared>) -> El {
     let stage = shared.0.borrow();
     let root = el().key("toolbar").w_full().h_full().instant_changes();
     let (width, height) = cx.window_size();
-    root.children(toolbar(&stage, paint(&stage, cx), [width, height]))
+    let p = paint(&stage, cx);
+    cx.help_look(hover_labels(p));
+    root.children(toolbar(&stage, p, [width, height]))
+}
+
+fn hover_labels(p: Paint) -> HelpLook {
+    TooltipStyle::from_kit(p.k, TooltipAppearance::Compact).help_look()
 }
 
 fn toolbar(stage: &Stage, p: Paint, size: [f32; 2]) -> Option<El> {
@@ -1232,6 +1232,7 @@ fn toolbar(stage: &Stage, p: Paint, size: [f32; 2]) -> Option<El> {
 pub(super) fn whole_view(shared: &Shared, cx: &mut Cx<Shared>) -> El {
     let stage = shared.0.borrow();
     let p = paint(&stage, cx);
+    cx.help_look(hover_labels(p));
     let (width, height) = cx.window_size();
     let area = stage.session.as_ref().map(|session| &session.area);
     let behind = stage
@@ -1439,7 +1440,8 @@ mod tests {
     use super::super::keys::KeyLabel;
     use super::*;
     use crate::capture::model::{Rect, Target};
-    use crate::capture::protocol::{CaptureResult, Preset};
+    use crate::capture::protocol::{CaptureResult, Preset, Progress};
+    use std::collections::BTreeMap;
 
     const MS: u64 = 1_000_000;
     const START: u64 = 50_000 * MS;
@@ -1484,6 +1486,7 @@ mod tests {
             keys: KeyDisplay::Shortcuts,
             can_draw: true,
             drawing_keys: DrawingKeys::default(),
+            draw_key: "Left Alt".to_owned(),
         }
     }
 
@@ -1632,19 +1635,194 @@ mod tests {
             click_on(&shared, label);
             assert_eq!(commands(&mut shared.borrow_mut()), [command]);
         }
-        click_on(&shared, "Arrow (A)");
+        click_on(&shared, "Draw (Left Alt)");
         {
             let mut stage = shared.borrow_mut();
-            assert_eq!(stage.board.tool, Tool::Arrow);
-            assert!(stage.drawing.pen_is_on(), "a tool starts to draw");
+            assert!(stage.drawing.pen_is_on());
             assert_eq!(stage.surface, [Surface::TakeKeys]);
             assert!(std::mem::take(&mut stage.stir_ink));
+            rest(&mut stage, 1_000, 2_000);
         }
+        click_on(&shared, "Arrow (A)");
         click_on(&shared, "Yellow (2)");
         click_on(&shared, "Stop drawing (Esc)");
         let stage = shared.borrow_mut();
+        assert_eq!(stage.board.tool, Tool::Arrow);
         assert_eq!(stage.board.color, InkColor::Yellow);
         assert!(!stage.drawing.pen_is_on());
+    }
+
+    /// Where every button is on the toolbar's surface, by its key.
+    fn places(shared: &Shared) -> BTreeMap<String, [i32; 4]> {
+        let whole = |rect: [f32; 4]| rect.map(|side| (side * 4.0).round() as i32);
+        let parts = toolbar_surface(shared).elements();
+        parts
+            .into_iter()
+            // The link's button is only words while it is being made.
+            .filter(|part| part.role == "button" || part.key.as_deref() == Some("share"))
+            .filter_map(|part| Some((part.key?, whole(part.rect))))
+            .collect()
+    }
+
+    /// Goes through `states` and says where the buttons were from the first
+    /// one on, also while things still move.
+    fn same_places(mut stage: Stage, states: Vec<(&str, State)>, act: fn(&mut Stage, u64)) {
+        let mut first = BTreeMap::new();
+        // The last face has gone by then.
+        say(&mut stage, states[0].1.clone(), 4_000);
+        rest(&mut stage, 4_000, 5_000);
+        let mut ms = 5_000;
+        for (name, state) in states {
+            say(&mut stage, state, ms);
+            act(&mut stage, START + ms * MS);
+            for wait in [30, 100, 900] {
+                rest(&mut stage, ms, ms + wait);
+                ms += wait;
+                let shared = Shared::new(std::mem::take(&mut stage));
+                let mut now = places(&shared);
+                stage = std::mem::take(&mut *shared.borrow_mut());
+                for (button, place) in &first {
+                    let is_there = now.remove(button);
+                    // Only the tools come and go.
+                    let is_tool = |button: &String| button.starts_with(char::is_uppercase);
+                    if is_there.is_some() || !is_tool(button) {
+                        assert_eq!(is_there, Some(*place), "{button} while {name}");
+                    }
+                }
+                first.extend(now);
+            }
+        }
+    }
+
+    /// What the user asked for: once a bar is there, nothing in it moves.
+    #[test]
+    fn no_button_moves_whatever_happens() {
+        let recording_as = |keys: KeyDisplay, actions: &[Action], elapsed_ms: u64| State {
+            keys,
+            elapsed_ms,
+            actions: actions.to_vec(),
+            ..in_phase(Phase::Recording)
+        };
+        let keys = [Action::ShowKeys];
+        let mut paused = recording_as(KeyDisplay::Shortcuts, &keys, 0);
+        paused.phase = Phase::Paused;
+        let running = vec![
+            ("at rest", recording_as(KeyDisplay::Shortcuts, &keys, 0)),
+            ("keys are off", recording_as(KeyDisplay::Off, &keys, 0)),
+            ("typing is shown", recording_as(KeyDisplay::All, &keys, 0)),
+            ("no keys", recording_as(KeyDisplay::Shortcuts, &[], 0)),
+            ("paused", paused),
+        ];
+        let at_rest = recording(REGION);
+        same_places(at_rest, running.clone(), |_, _| {});
+        same_places(recording(REGION), running.clone(), |stage, now_ns| {
+            stage.input(Input::Draw(None), now_ns);
+        });
+        same_places(recording(REGION), running, |stage, now_ns| {
+            stage.bin_pressed(Click::single(now_ns));
+        });
+        let mut late = recording(REGION);
+        rest(&mut late, 35_998_000, 35_999_000);
+        let early = places(&Shared::new(recording(REGION)));
+        assert_eq!(places(&Shared::new(late)), early, "after hours");
+
+        let step = |step: &str, actions: &[Action]| State {
+            progress: Some(Progress {
+                step: step.to_owned(),
+                fraction: None,
+            }),
+            actions: actions.to_vec(),
+            ..in_phase(Phase::Processing)
+        };
+        let mut stage = recording(REGION);
+        stage.finish(START + 4_000 * MS);
+        let skip = [Action::Cancel];
+        let steps = vec![
+            ("saving", step("Saving the recording", &skip)),
+            ("rendering", step("Rendering frames", &skip)),
+            ("a longer step", step(&"very long ".repeat(9), &skip)),
+            ("skipped", step("Transcribing", &[])),
+        ];
+        same_places(stage, steps, |stage, now_ns| {
+            stage.bin_pressed(Click::single(now_ns));
+        });
+
+        let all = [
+            Action::Copy,
+            Action::Open,
+            Action::OpenFolder,
+            Action::Publish,
+            Action::Dismiss,
+        ];
+        let card = |copied: bool, job: Option<(&str, &str)>, actions: &[Action]| State {
+            result: Some(CaptureResult {
+                copied,
+                ..CaptureResult::default()
+            }),
+            job: job.map(|(kind, phase)| {
+                let job = serde_json::json!({"kind": kind, "phase": phase, "error": "no"});
+                serde_json::from_value(job).unwrap()
+            }),
+            actions: actions.to_vec(),
+            ..in_phase(Phase::Done)
+        };
+        let mut stage = recording(REGION);
+        stage.finish(START + 4_000 * MS);
+        let busy = &all[..3];
+        let cards = vec![
+            (
+                "handing over",
+                card(false, Some(("meeting", "running")), &all[..3]),
+            ),
+            (
+                "not handed over",
+                card(false, Some(("meeting", "error")), &all),
+            ),
+            ("copied", card(true, None, &all)),
+            ("sharing", card(true, Some(("publish", "running")), busy)),
+            ("not shared", card(false, Some(("publish", "error")), &all)),
+            ("shared", card(true, Some(("publish", "done")), &all)),
+            ("moved away", card(true, None, &[Action::Dismiss])),
+        ];
+        same_places(stage, cards, |_, _| {});
+    }
+
+    #[test]
+    fn every_button_says_what_it_does_over_it_and_to_a_screen_reader() {
+        let mut stage = recording(REGION);
+        let mut state = in_phase(Phase::Recording);
+        state.actions = vec![Action::ShowKeys];
+        say(&mut stage, state, 1_000);
+        stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+        rest(&mut stage, 1_000, 2_000);
+        let parts = toolbar_surface(&Shared::new(stage)).elements();
+        let labels: Vec<_> = parts
+            .into_iter()
+            .filter(|part| part.role == "button")
+            .map(|part| {
+                assert_eq!(part.help, part.label);
+                part.label.unwrap()
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Discard recording",
+                "Stop drawing (Esc)",
+                "Hide shortcuts",
+                "Pause",
+                "Stop recording",
+                "Pen (Q)",
+                "Numbered pin (W)",
+                "Arrow (A)",
+                "Rectangle (R)",
+                "Red (1)",
+                "Yellow (2)",
+                "Green (3)",
+                "Blue (4)",
+                "White (5)",
+            ]
+        );
     }
 
     #[test]
@@ -1672,7 +1850,7 @@ mod tests {
     fn a_double_click_on_the_bin_never_discards() {
         let shared = Shared::new(recording(REGION));
         let mut runtime = toolbar_surface(&shared);
-        let bin = runtime.find_by_role("button", "Discard the recording");
+        let bin = runtime.find_by_role("button", "Discard recording");
         let [x, y, width, height] = bin.unwrap().rect;
         let at = [x + width / 2.0, y + height / 2.0];
         for wait in [0.0, 0.4] {
@@ -1723,16 +1901,15 @@ mod tests {
         assert!(commands(&mut shared.borrow_mut()).is_empty());
     }
 
-    /// Typed text is shown, which takes the most room and has to be said.
     #[test]
     fn stop_stays_on_a_narrow_screen_and_the_tools_give_way() {
         for (screen, wanted) in [
             (
                 1_280.0,
-                &["Discard the", "Red", "Arrow", "Stop showing", "Pause"][..],
+                &["Discard", "Stop showing", "Pause", "Arrow", "Red"][..],
             ),
-            (640.0, &["Discard the", "Stop showing", "Pause"]),
-            (300.0, &["Discard the", "Stop showing", "Pause"]),
+            (640.0, &["Discard", "Stop showing", "Pause", "Arrow"]),
+            (300.0, &["Discard", "Stop showing", "Pause"]),
             (150.0, &[]),
         ] {
             let mut setup = setup([0.0, 0.0, screen, 720.0]);
@@ -1745,8 +1922,8 @@ mod tests {
             state.keys = KeyDisplay::All;
             state.actions = vec![Action::ShowKeys];
             say(&mut stage, state, 0);
-            rest(&mut stage, 3_600_000, 3_602_000);
-            stage.now = seconds(START + 3_602_000 * MS);
+            stage.input(Input::Draw(Some(true)), START);
+            rest(&mut stage, 0, 2_000);
             let runtime = toolbar_surface(&Shared::new(stage));
             let edge = (screen as f32 / 2.0).min(SURFACE.0 / 2.0);
             let on_screen = |label: &str| {
@@ -1763,6 +1940,13 @@ mod tests {
             for label in wanted.iter().chain(&["Stop recording"]) {
                 assert!(on_screen(label), "{label} on {screen}");
             }
+            let cut = |part: &rune::ElementInfo| {
+                part.role == "button" && {
+                    let [x, _, width, _] = part.rect;
+                    x + width - SURFACE.0 / 2.0 > edge
+                }
+            };
+            assert!(!runtime.elements().iter().any(cut), "cut off on {screen}");
         }
     }
 
@@ -1779,6 +1963,10 @@ mod tests {
         rest(&mut stage, 2_000, 3_000);
         let shared = Shared::new(stage);
         click_on(&shared, "Skip annotation, keep the movie");
+        assert!(commands(&mut shared.borrow_mut()).is_empty());
+        std::thread::sleep(Duration::from_millis(550));
+        shared.act(Stage::step_toolbar);
+        click_on(&shared, "Press again to skip");
         assert_eq!(commands(&mut shared.borrow_mut()), [Command::Cancel]);
     }
 
@@ -2099,7 +2287,7 @@ mod tests {
             if held {
                 key(&mut stage, true, 1_000);
             } else {
-                stage.tool_pressed(Tool::Pen, Click::single(START + 1_000 * MS));
+                stage.pen_pressed(Click::single(START + 1_000 * MS));
             }
             rest(&mut stage, 1_000, 1_256);
             assert!(matches!(&stage.out[..], [first] if on(first)), "{held}");

@@ -112,6 +112,7 @@ fn obey(overlay: &CaptureOverlay, picker: Option<&Picker>, line: &str) -> Result
                 keys: KeyDisplay::Shortcuts,
                 can_draw: true,
                 drawing_keys: DrawingKeys::default(),
+                draw_key: "Left Alt".to_owned(),
             };
             overlay.show(setup, move |opened| {
                 let after = (monotonic_ns() - at_ns) / MS;
@@ -238,6 +239,7 @@ impl<'a> Play<'a> {
             keys,
             can_draw: true,
             drawing_keys: DrawingKeys::default(),
+            draw_key: "Left Alt".to_owned(),
         };
         let show = stage.open(&setup, Opened::new(|_| {}), Ledger::default());
         stage.presented(show);
@@ -621,6 +623,14 @@ fn drawing(stage: &Shared, frame: [f64; 4], backdrop: Backdrop) {
     play.wait(300);
 }
 
+fn skip(stage: &Shared, backdrop: Backdrop) {
+    let mut play = Play::new(stage, REGION, backdrop);
+    play.end(working("Transcribing", None));
+    let at = play.now_ns;
+    play.stage.bin_pressed(Click::single(at));
+    play.wait(700);
+}
+
 fn discard(stage: &Shared, backdrop: Backdrop) {
     let mut play = Play::new(stage, REGION, backdrop);
     let at = play.now_ns;
@@ -702,16 +712,16 @@ const SCENES: &[Scene] = &[
     ("typing-light", |s| {
         shown_keys(s, WHOLE, Backdrop::Light, KeyDisplay::All);
     }),
-    ("recording", |s| {
+    ("at-rest", |s| {
         Play::new(s, REGION, Backdrop::Dark);
     }),
-    ("recording-light", |s| {
+    ("at-rest-light", |s| {
         Play::new(s, REGION, Backdrop::Light);
     }),
-    ("recording-whole", |s| {
+    ("at-rest-whole", |s| {
         Play::new(s, WHOLE, Backdrop::Dark);
     }),
-    ("recording-small", |s| {
+    ("at-rest-small", |s| {
         Play::new(s, SMALL, Backdrop::Light);
     }),
     ("drawing", |s| drawing(s, REGION, Backdrop::Dark)),
@@ -727,6 +737,7 @@ const SCENES: &[Scene] = &[
     ("processing", |s| {
         in_phase(s, REGION, Backdrop::Dark, working("Transcribing", None));
     }),
+    ("skip-asked", |s| skip(s, Backdrop::Dark)),
     ("processing-part", |s| {
         let state = working("Finding marks", Some(0.6));
         in_phase(s, WHOLE, Backdrop::Light, state);
