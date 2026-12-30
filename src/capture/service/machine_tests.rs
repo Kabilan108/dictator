@@ -830,6 +830,60 @@ fn copying_and_opening_the_last_recording_say_what_became_of_it() {
 }
 
 #[test]
+fn only_a_meeting_keeps_the_bottom_of_the_screen_free() {
+    for preset in [Preset::Annotate, Preset::Record] {
+        for (machine, expected) in [
+            (machine(), false),
+            (selecting(preset), false),
+            (starting(preset), false),
+            (recording(preset), true),
+            (paused(preset), true),
+            (stopping(preset), true),
+            (done(preset), true),
+            (dismissed(preset), false),
+        ] {
+            assert_eq!(machine.state(0).toolbar, expected, "{preset:?} {machine:?}");
+        }
+    }
+    assert!(analysing().state(0).toolbar);
+
+    for machine in [
+        selecting(Preset::Meeting),
+        recording(Preset::Meeting),
+        paused(Preset::Meeting),
+        stopping(Preset::Meeting),
+        done(Preset::Meeting),
+    ] {
+        assert!(!machine.state(0).toolbar, "{machine:?}");
+    }
+}
+
+#[test]
+fn a_meeting_shows_what_went_wrong() {
+    let mut failed = stopping(Preset::Meeting);
+    failed.stopped(1, Err("the disk is full".into()));
+    assert_eq!(failed.phase(), Phase::Error);
+    assert!(failed.state(0).toolbar);
+
+    let mut machine = stopping(Preset::Meeting);
+    machine.stopped(1, movie());
+    assert!(!machine.state(0).toolbar, "it is being handed over");
+    machine.job_finished(1, Err("inbox is full".into()), true);
+    assert!(machine.state(0).toolbar);
+    machine.command(Command::Meeting, at(9000)).unwrap();
+    machine.job_finished(2, Ok(JobOutput::default()), true);
+    assert!(!machine.state(0).toolbar, "the second try worked");
+
+    let mut machine = recording(Preset::Meeting);
+    machine.warn("The microphone went away".into());
+    machine.command(STOP, at(5000)).unwrap();
+    machine.stopped(1, movie());
+    assert!(machine.state(0).toolbar);
+    machine.command(Command::Dismiss, at(9000)).unwrap();
+    assert!(!machine.state(0).toolbar);
+}
+
+#[test]
 fn a_target_kind_reaches_the_picker() {
     let mut machine = machine();
     let request = StartRequest {

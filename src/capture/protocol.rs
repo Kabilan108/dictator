@@ -211,6 +211,9 @@ pub struct State {
     pub keys: KeyDisplay,
     #[serde(default)]
     pub drawing: bool,
+    /// Whether something of capture is at the bottom of the screen.
+    #[serde(default)]
+    pub toolbar: bool,
     pub actions: Vec<Action>,
     #[serde(default)]
     pub defaults: Defaults,

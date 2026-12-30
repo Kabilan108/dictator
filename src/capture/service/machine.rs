@@ -197,6 +197,11 @@ impl Outcome {
         matches!(&self.job, Some((_, job)) if job.phase == JobPhase::Running)
     }
 
+    fn hand_off_failed(&self) -> bool {
+        let failed = |job: &Job| job.kind == JobKind::Meeting && job.phase == JobPhase::Error;
+        matches!(&self.job, Some((_, job)) if failed(job))
+    }
+
     fn runs(&self, id: JobId) -> bool {
         matches!(&self.job, Some((job, _)) if *job == id)
     }
@@ -610,6 +615,22 @@ impl Machine {
                 vec![Effect::SkipBundle, Effect::Interrupt]
             }
             Stage::Idle | Stage::Done(_) | Stage::Failed(_) => Vec::new(),
+        }
+    }
+
+    /// Whether the toolbar, the progress or the finished card is on screen. A
+    /// meeting only shows what someone has to know.
+    fn toolbar(&self) -> bool {
+        let is_meeting = self.info.preset == Preset::Meeting;
+        match &self.stage {
+            Stage::Idle | Stage::Selecting | Stage::Starting => false,
+            Stage::Recording { .. } | Stage::Stopping { .. } | Stage::Analysing { .. } => {
+                !is_meeting
+            }
+            Stage::Done(outcome) => {
+                !is_meeting || outcome.hand_off_failed() || !outcome.warnings.is_empty()
+            }
+            Stage::Failed(_) => true,
         }
     }
 
@@ -1093,6 +1114,7 @@ impl Machine {
             desktop_audio: self.info.desktop_audio,
             keys: self.info.keys,
             drawing: self.drawing(),
+            toolbar: self.toolbar(),
             actions: self.actions(),
             defaults: self.defaults(),
             ..State::default()
