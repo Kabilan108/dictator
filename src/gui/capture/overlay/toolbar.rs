@@ -678,7 +678,11 @@ fn asking(p: Paint, look: Look, asks: bool, again: &str, press: Option<Press>) -
         fill: Some(p.danger().alpha(0.22)),
         ..look
     };
-    icon_button(p, look, press)
+    // The press that asked would hide the label for as long as the pointer
+    // stays, which is when it is needed.
+    let open = press.is_some();
+    let (width, button) = icon_button(p, look, press);
+    (width, button.help_open(open))
 }
 
 fn recording(p: Paint, reading: &Reading, asks: bool, live: Option<u64>) -> Strip {
