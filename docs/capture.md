@@ -36,6 +36,11 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
 - The mode can change during a recording (`show_keys`). A key counts only under
   the mode in force from its press to the moment it is decided: one that was
   down or undecided at the change never shows, in either direction.
+- Shown keys are at the bottom left of the recorded area, whatever it is. They
+  keep clear of the toolbar and of the dictation island with its transcript,
+  whether or not those are there: long text is cut short of them, and where not
+  even a shortcut fits beside them the keys move up over them. They stay in one
+  place for a whole recording.
 - Key events the mode does not show are dropped in memory. They are never
   logged or written to a bundle. `Event` and `Session` can hold shown text, so
   never print them with `{:?}`.

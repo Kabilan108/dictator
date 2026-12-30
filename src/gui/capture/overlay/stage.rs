@@ -27,13 +27,13 @@ use super::card::Card;
 use super::clicks::Clicks;
 use super::drawing::Drawing;
 use super::geometry::Area;
-use super::keys::{Fit, Keys};
+use super::keys::{Fit, Keys, Neighbour};
 use super::marks;
 use super::opening::{Opened, Opening};
 use super::raised::Raised;
 use super::spring::MAX_STEP;
 use super::strip::{Click, Press};
-use super::toolbar::{COLORS, EDGE_GAP, Face, Reading, SURFACE, TALLEST, Toolbar};
+use super::toolbar::{COLORS, EDGE_GAP, Face, HEIGHT, REACH, Reading, Toolbar};
 use super::{Input, Link, Output, Setup};
 
 const NS: f64 = 1e9;
@@ -1173,11 +1173,19 @@ impl Session {
         self.phase == Phase::Paused || self.clock.is_paused()
     }
 
+    /// Whoever records should see the keys as well, so they keep clear of the
+    /// toolbar and of the dictation island over it, whether or not that is
+    /// there. The island's numbers are those of its transcript (`gui/osd`).
     fn fit(&self) -> Fit {
-        Fit {
-            area: self.area.size,
-            scale: self.area.type_scale(),
-        }
+        const ISLAND: Neighbour = Neighbour {
+            reach: [220.0, 220.0],
+            top: 216.0,
+        };
+        const TOOLBAR: Neighbour = Neighbour {
+            reach: REACH,
+            top: EDGE_GAP + HEIGHT,
+        };
+        Fit::new(&self.area, &[ISLAND, TOOLBAR])
     }
 }
 
@@ -1313,27 +1321,10 @@ fn recorded(stage: &Stage, session: &Session, p: Paint, reading: &Reading) -> El
             .clip_corners([0.0; 4])
             .children(marks)
     });
-    let lift = lift(session);
     surface
         .children(marks)
         .children(stage.clicks.view(now))
-        .children(stage.keys.view(p, session.fit(), lift))
-}
-
-/// How far the key labels move up so the toolbar does not hide them from
-/// whoever records. They are in the movie, so they stay where they are for all
-/// of it, whatever the toolbar shows.
-fn lift(session: &Session) -> f32 {
-    const CLEAR: f32 = 8.0;
-    let (area, fit) = (&session.area, session.fit());
-    let middle = |from: f32, length: f32| from + length / 2.0;
-    let apart = middle(area.origin[0], area.size[0]) - middle(0.0, area.screen[0]);
-    if apart.abs() > (fit.widest() + SURFACE.0) / 2.0 {
-        return 0.0;
-    }
-    let bottom = area.origin[1] + area.size[1] - fit.lowest();
-    let top = area.screen[1] - EDGE_GAP - TALLEST - CLEAR;
-    (bottom - top).clamp(0.0, fit.headroom())
+        .children(stage.keys.view(p, session.fit()))
 }
 
 fn border(p: Paint, area: &Area, reading: &Reading) -> El {
@@ -1438,6 +1429,7 @@ mod tests {
     use super::super::CaptureOverlay;
     use super::super::drawing::DRAW_HOLD_NS;
     use super::super::keys::KeyLabel;
+    use super::super::toolbar::SURFACE;
     use super::*;
     use crate::capture::model::{Rect, Target};
     use crate::capture::protocol::{CaptureResult, Preset, Progress};
@@ -1995,6 +1987,44 @@ mod tests {
         }
     }
 
+    /// The labels' left edge, the right edge of the widest one and the bottom of
+    /// the lowest, on the screen.
+    fn labels(frame: [f64; 4], screen: [f64; 2]) -> [f32; 3] {
+        let mut setup = setup(frame);
+        [setup.output.width, setup.output.height] = screen;
+        let session = Session::new(&setup);
+        let (area, fit) = (session.area, session.fit());
+        let margin = 30.0 * fit.scale;
+        let left = area.origin[0] + margin;
+        let bottom = area.origin[1] + area.size[1] - margin - fit.lift;
+        assert!(fit.lift >= 0.0 && bottom - 46.0 * fit.scale > area.origin[1]);
+        assert!(left + fit.widest <= area.origin[0] + area.size[0], "inside");
+        [left, left + fit.widest, bottom]
+    }
+
+    #[test]
+    fn keys_are_at_the_bottom_left_and_clear_of_what_else_is_there() {
+        let screen = [1_920.0, 1_080.0];
+        let over_island = 1_080.0 - 216.0 - 8.0;
+        // The whole output: beside the island, however long the text.
+        let [left, right, bottom] = labels([0.0, 0.0, 1_920.0, 1_080.0], screen);
+        assert_eq!((left, bottom), (40.5, 1_080.0 - 40.5));
+        assert_eq!(right, 960.0 - 220.0 - 8.0);
+        // Too narrow for that, so over it.
+        let [_, _, bottom] = labels([700.0, 500.0, 500.0, 580.0], screen);
+        assert!((bottom - over_island).abs() < 0.01, "{bottom}");
+        // Under the tools only.
+        let [left, _, bottom] = labels([1_200.0, 500.0, 500.0, 580.0], screen);
+        assert!(left > 1_180.0 && (bottom - (1_080.0 - 68.0 - 8.0)).abs() < 0.01);
+        // Clear of everything: on the right, and higher up.
+        let [_, right, bottom] = labels([1_400.0, 500.0, 500.0, 580.0], screen);
+        assert!(bottom > 1_050.0 && right > 1_690.0);
+        let [_, right, bottom] = labels([700.0, 100.0, 500.0, 580.0], screen);
+        assert!(bottom > 650.0 && right > 1_000.0);
+        // Short: one label still stays inside.
+        labels([700.0, 960.0, 500.0, 120.0], screen);
+    }
+
     /// Turning shortcuts off takes nothing away at once, and the labels keep
     /// their place in the movie whatever is shown.
     #[test]
@@ -2009,8 +2039,8 @@ mod tests {
         };
         stage.input(label(1), START + 1_000 * MS);
         rest(&mut stage, 1_000, 1_200);
-        let place = lift(stage.session.as_ref().unwrap());
-        assert!(place > 0.0, "clear of the toolbar");
+        let place = |stage: &Stage| stage.session.as_ref().unwrap().fit();
+        let before = place(&stage);
         let mut state = in_phase(Phase::Recording);
         state.keys = KeyDisplay::Off;
         say(&mut stage, state.clone(), 1_200);
@@ -2018,7 +2048,7 @@ mod tests {
         assert!(stage.keys.deadline().is_some(), "still up");
         rest(&mut stage, 2_000, 4_000);
         assert!(stage.keys.deadline().is_none());
-        assert_eq!(lift(stage.session.as_ref().unwrap()), place);
+        assert_eq!(place(&stage), before);
         state.keys = KeyDisplay::Shortcuts;
         say(&mut stage, state, 4_000);
         stage.input(label(2), START + 4_100 * MS);

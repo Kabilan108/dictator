@@ -1,5 +1,5 @@
-//! The pressed keys, near the bottom centre of the recorded area. The newest
-//! is lowest; older ones move up, and each goes a moment after it was last
+//! The pressed keys, at the bottom left of the recorded area. The newest is
+//! lowest; older ones move up, and each goes a moment after it was last
 //! pressed.
 //!
 //! The labels are white on a dark plate in either appearance: they are in the
@@ -10,6 +10,7 @@ use std::fmt;
 use rune::{Color, El, Shadow, Spring, TextStyle, el, row, text};
 
 use super::super::super::controls::Paint;
+use super::geometry::Area;
 use super::spring::{OPACITY, Track};
 
 /// How many labels show at once.
@@ -21,8 +22,10 @@ const FONT: f32 = 23.0;
 const PAD: f32 = 17.0;
 const GAP: f32 = 8.0;
 const COUNT_GAP: f32 = 9.0;
-/// Between the lowest label and the recorded area's edge.
-const BOTTOM: f32 = 30.0;
+/// Between the labels and the recorded area's edges, below and to the left.
+const MARGIN: f32 = 30.0;
+/// The least room beside something else on the screen that a shortcut needs.
+const LEAST: f32 = 190.0;
 /// The widest a label gets, as a fraction of the recorded area.
 const WIDEST: f32 = 0.56;
 
@@ -69,31 +72,60 @@ impl Plate {
     }
 }
 
-/// How large the labels are drawn in this recorded area.
+/// Something else at the bottom of the screen, by its reach to the left and to
+/// the right of the middle and its top's height over the edge.
+pub(super) struct Neighbour {
+    pub(super) reach: [f32; 2],
+    pub(super) top: f32,
+}
+
+/// How large the labels are drawn in this recorded area, and where. They are in
+/// the movie, so they stay there for all of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Fit {
     pub(super) area: [f32; 2],
     pub(super) scale: f32,
+    /// The widest a label gets.
+    pub(super) widest: f32,
+    /// How far they move up from their usual place.
+    pub(super) lift: f32,
 }
 
 impl Fit {
-    /// The widest a label gets.
-    pub(super) fn widest(self) -> f32 {
-        self.area[0] * WIDEST
-    }
-
-    /// Between the area's bottom edge and the lowest label.
-    pub(super) fn lowest(self) -> f32 {
-        BOTTOM * self.scale
-    }
-
-    /// How far one label can move up before it leaves the area.
-    pub(super) fn headroom(self) -> f32 {
-        (self.area[1] - (BOTTOM * 2.0 + PLATE_H) * self.scale).max(0.0)
+    /// Beside the `neighbours`, the tallest first, or over them when there is
+    /// no room for a shortcut beside them.
+    pub(super) fn new(area: &Area, neighbours: &[Neighbour]) -> Self {
+        const CLEAR: f32 = 8.0;
+        let scale = area.type_scale();
+        let margin = MARGIN * scale;
+        let left = area.origin[0] + margin;
+        let mut low = area.origin[1] + area.size[1] - margin;
+        let lowest = low;
+        let highest = area.origin[1] + margin + PLATE_H * scale;
+        let mut widest = area.size[0] * WIDEST;
+        let middle = area.screen[0] / 2.0;
+        for Neighbour { reach, top } in neighbours {
+            let top = area.screen[1] - top - CLEAR;
+            if low <= top || left >= middle + reach[1] + CLEAR {
+                continue;
+            }
+            let beside = middle - reach[0] - CLEAR - left;
+            if beside >= LEAST * scale {
+                widest = widest.min(beside);
+            } else {
+                low = top.max(highest).min(low);
+            }
+        }
+        Self {
+            area: area.size,
+            scale,
+            widest,
+            lift: lowest - low,
+        }
     }
 
     fn text_max(self) -> f32 {
-        self.widest() - PAD * 2.0 * self.scale
+        self.widest - PAD * 2.0 * self.scale
     }
 }
 
@@ -224,8 +256,7 @@ impl Keys {
             .reduce(f64::min)
     }
 
-    /// `lift` moves the stack up, out of the way of the toolbar.
-    pub(super) fn view(&self, p: Paint, fit: Fit, lift: f32) -> impl Iterator<Item = El> + '_ {
+    pub(super) fn view(&self, p: Paint, fit: Fit) -> impl Iterator<Item = El> + '_ {
         let k = fit.scale;
         self.plates.iter().map(move |plate| {
             let shown = plate.presence.x.clamp(0.0, 1.0);
@@ -235,13 +266,13 @@ impl Keys {
                 (1.0 - plate.presence.x) * 12.0 * k
             };
             let width = plate.width.x;
-            let from_bottom = BOTTOM * k + lift + plate.row.x * (PLATE_H + GAP) * k - sink;
+            let from_bottom = MARGIN * k + fit.lift + plate.row.x * (PLATE_H + GAP) * k - sink;
             // Older labels step back, so the newest reads first.
             let age = 1.0 - 0.16 * plate.row.x.clamp(0.0, 2.0);
             plate_view(p, plate, k)
                 .key(format!("keys{}", plate.label.id))
                 .pin(
-                    Some((fit.area[0] - width) / 2.0),
+                    Some(MARGIN * k),
                     Some(fit.area[1] - from_bottom - PLATE_H * k),
                     None,
                     None,
@@ -297,6 +328,8 @@ mod tests {
     const FIT: Fit = Fit {
         area: [1280.0, 720.0],
         scale: 1.0,
+        widest: 1280.0 * WIDEST,
+        lift: 0.0,
     };
 
     fn label(id: u64, text: &str, count: u32) -> KeyLabel {

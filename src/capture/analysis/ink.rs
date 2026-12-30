@@ -39,16 +39,18 @@ impl Default for OverlayLook {
 
 /// How many key labels show at once.
 const MOST_LABELS: usize = 3;
-const RAISED: f32 = 40.0;
+/// How high over the area's bottom edge the lowest one can be: over the dictation island and the
+/// toolbar when there is no room beside them. Where on the screen the area was is not known here.
+const RAISED: f32 = 224.0;
 
-/// The part of the area that this many key labels can appear in, `[x0, y0, x1, y1]`: rows above
-/// the bottom centre, which the overlay scales with the area. They sit up to `RAISED` points
-/// higher when the toolbar would cover them.
+/// The part of the area that this many key labels can appear in, `[x0, y0, x1, y1]`: rows from
+/// the bottom left, which the overlay scales with the area.
 fn keys_area([width, height]: [f32; 2], labels: usize) -> [f32; 4] {
     let scale = (width.min(1.6 * height) / 1_280.0).clamp(0.7, 1.5);
-    let rows = 22.0 + 54.0 * labels.min(MOST_LABELS) as f32;
-    let top = 1.0 - (rows * scale + 40.0 + RAISED) / height;
-    [0.2, top.max(0.0), 0.8, 1.0]
+    let rows = 54.0 * labels.min(MOST_LABELS) as f32;
+    let top = 1.0 - (RAISED + rows * scale) / height;
+    let right = 0.57 + 30.0 * scale / width;
+    [0.0, top.max(0.0), right.min(1.0), 1.0]
 }
 
 /// Capture time with the pauses put back in. Ink fades in this time: it is gone after a pause.
@@ -574,10 +576,10 @@ mod tests {
     #[test]
     fn key_labels_cover_more_of_a_short_area() {
         let top = |width, height| keys_area([width, height], 3)[1];
-        // 184 units of labels at the overlay's scale (1.35, 1.5, 0.7) and 80 to spare.
-        assert!((top(1_920.0, 1_080.0) - (1.0 - 328.4 / 1_080.0)).abs() < 1e-4);
-        assert!((top(3_840.0, 2_160.0) - (1.0 - 356.0 / 2_160.0)).abs() < 1e-4);
-        assert!((top(800.0, 400.0) - (1.0 - 208.8 / 400.0)).abs() < 1e-4);
+        // 162 units of labels at the overlay's scale (1.35, 1.5, 0.7), over the island.
+        assert!((top(1_920.0, 1_080.0) - (1.0 - 442.7 / 1_080.0)).abs() < 1e-4);
+        assert!((top(3_840.0, 2_160.0) - (1.0 - 467.0 / 2_160.0)).abs() < 1e-4);
+        assert!((top(800.0, 400.0) - (1.0 - 337.4 / 400.0)).abs() < 1e-4);
         assert_eq!(top(300.0, 100.0), 0.0);
 
         let press = |t| Event::Keys {
@@ -587,18 +589,18 @@ mod tests {
         };
         let look = OverlayLook::default();
         // One label covers a row, and only as many as show at once count.
-        for (labels, top) in [(1, 83), (2, 76), (3, 69), (5, 69)] {
+        for (labels, top) in [(1, 72), (2, 65), (3, 59), (5, 59)] {
             let events: Vec<_> = (0..labels).map(|i| press(1_000 + 100 * i)).collect();
             let overlay = Overlay::new(&[], &[], &events, &[], &look, [1_920.0, 1_080.0]);
-            assert!(covered(&overlay, 1_500, 50, top), "{labels}");
-            assert!(!covered(&overlay, 1_500, 50, top - 1), "{labels}");
-            assert!(!covered(&overlay, 1_500, 15, 90));
+            assert!(covered(&overlay, 1_500, 2, top), "{labels}");
+            assert!(!covered(&overlay, 1_500, 2, top - 1), "{labels}");
+            assert!(covered(&overlay, 1_500, 57, 97) && !covered(&overlay, 1_500, 62, 97));
         }
         // Two pictures with a label each still have only one row of them.
         let events = [press(1_000), press(4_000)];
         let overlay = Overlay::new(&[], &[], &events, &[], &look, [1_920.0, 1_080.0]);
         let mask = overlay.mask(&[1_200, 4_200], 100, 100).unwrap();
-        assert!(mask.covered[83 * 100 + 50] && !mask.covered[82 * 100 + 50]);
+        assert!(mask.covered[72 * 100 + 50] && !mask.covered[71 * 100 + 50]);
     }
 
     #[test]
