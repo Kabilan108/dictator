@@ -1,5 +1,6 @@
 //! The files an agent gets, for a chat to upload to wherever its agent runs:
-//! `summary.md`, the contact sheet, and a zip with everything else.
+//! `summary.md`, `transcript.md`, the contact sheet, and a zip with everything
+//! else.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,8 @@ use anyhow::{Context, Result};
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
 
-use super::store::{Bundle, SUMMARY, inside, open_plain, stage_with, sync_folder};
+use super::said::{TRANSCRIPT, transcript_markdown};
+use super::store::{Bundle, SUMMARY, inside, open_plain, stage_with, sync_folder, write_private};
 use crate::capture::model::Annotation;
 
 pub const DETAILS: &str = "details.zip";
@@ -51,14 +53,26 @@ pub(super) fn pack(dir: &Path, annotation: &Annotation) -> Result<()> {
     sync_folder(dir)
 }
 
+/// Writes what was said on its own, unless nothing was.
+pub(super) fn write_transcript(dir: &Path, annotation: &Annotation) -> Result<()> {
+    transcript_markdown(annotation).map_or(Ok(()), |text| {
+        write_private(&dir.join(TRANSCRIPT), text.as_bytes())
+    })
+}
+
 impl Bundle {
-    /// The files to hand over. The zip is made for a bundle that has none,
-    /// from before there was one.
+    /// The files to hand over. A bundle from before there was a zip or a
+    /// transcript gets them now.
     pub fn attachments(&self) -> Result<Vec<PathBuf>> {
         if self.file(DETAILS).is_err() {
             pack(&self.dir, &self.annotation)?;
         }
-        let named = [SUMMARY, &self.annotation.contact_sheet, DETAILS];
+        let said = transcript_markdown(&self.annotation).is_some();
+        if said && self.file(TRANSCRIPT).is_err() {
+            write_transcript(&self.dir, &self.annotation)?;
+        }
+        let transcript = if said { TRANSCRIPT } else { "" };
+        let named = [SUMMARY, transcript, &self.annotation.contact_sheet, DETAILS];
         Ok(named
             .into_iter()
             .filter(|name| !name.is_empty())
@@ -75,6 +89,8 @@ mod tests {
 
     use super::super::fixture;
     use super::*;
+
+    const ALL: [&str; 4] = [SUMMARY, TRANSCRIPT, "contact-sheet.png", DETAILS];
 
     fn contents(path: &Path) -> Vec<(String, Vec<u8>)> {
         let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
@@ -97,8 +113,8 @@ mod tests {
     fn the_zip_has_every_keyframe_and_a_movie_that_is_not_too_large() {
         let (_root, bundle) = fixture::on_disk();
         let files = bundle.attachments().unwrap();
-        assert_eq!(names(&files), [SUMMARY, "contact-sheet.png", DETAILS]);
-        let packed = contents(&files[2]);
+        assert_eq!(names(&files), ALL);
+        let packed = contents(&files[3]);
         let mut expected: Vec<String> = (1..=5)
             .map(|index| format!("frames/frame-{index:02}.png"))
             .collect();
@@ -119,23 +135,27 @@ mod tests {
             assert_eq!(shared.is_some(), included, "{length}");
         }
         pack(&bundle.dir, &bundle.annotation).unwrap();
-        assert_eq!(contents(&files[2]).len(), 5);
+        assert_eq!(contents(&files[3]).len(), 5);
         let bundle = Bundle::open(&bundle.dir).unwrap();
         let summary = std::fs::read_to_string(bundle.dir.join(SUMMARY)).unwrap();
         assert!(!summary.contains("recording.mp4"), "{summary}");
     }
 
     #[test]
-    fn a_bundle_from_before_the_zip_gets_one_and_a_summary_without_paths() {
+    fn an_old_bundle_gets_the_files_it_lacks_and_a_summary_without_paths() {
         let (_root, bundle) = fixture::on_disk();
-        std::fs::remove_file(bundle.dir.join(DETAILS)).unwrap();
+        for made in [DETAILS, TRANSCRIPT] {
+            std::fs::remove_file(bundle.dir.join(made)).unwrap();
+        }
         let old = format!("[dictator-capture 0:12 · {}]\n", bundle.dir.display());
         std::fs::write(bundle.dir.join(SUMMARY), old).unwrap();
 
         let files = Bundle::open(&bundle.dir).unwrap().attachments().unwrap();
-        assert_eq!(names(&files), [SUMMARY, "contact-sheet.png", DETAILS]);
-        let mode = files[2].metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(names(&files), ALL);
+        for made in &files[1..] {
+            let mode = made.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let summary = std::fs::read_to_string(&files[0]).unwrap();
         assert!(!summary.contains(bundle.dir.to_str().unwrap()), "{summary}");
     }
@@ -148,11 +168,12 @@ mod tests {
             .update(|annotation| {
                 annotation.keyframes.clear();
                 annotation.contact_sheet.clear();
+                annotation.transcript = Default::default();
                 annotation.video = None;
             })
             .unwrap();
         assert_eq!(names(&bundle.attachments().unwrap()), [SUMMARY]);
         let summary = std::fs::read_to_string(bundle.dir.join(SUMMARY)).unwrap();
-        assert!(!summary.contains(DETAILS), "{summary}");
+        assert!(!summary.contains(DETAILS) && !summary.contains(TRANSCRIPT));
     }
 }

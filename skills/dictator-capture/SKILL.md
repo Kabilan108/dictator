@@ -16,7 +16,8 @@ already shows. If something is unclear, zoom in first.
 The marks and words only make sense on the images. A message can bring a capture
 in two ways:
 
-- As files: `summary.md`, `contact-sheet.png` with every keyframe, and
+- As files: `summary.md`, `transcript.md` with only what was said,
+  `contact-sheet.png` with every keyframe, and
   `details.zip` with the keyframes at full size in `frames/`, and the movie if it
   is small enough. Open the contact sheet, then unpack the zip for whatever is
   too small to read. The capture may be from another machine, so don't look for

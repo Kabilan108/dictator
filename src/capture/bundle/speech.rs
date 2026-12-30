@@ -40,8 +40,7 @@ pub struct Narration {
 
 impl Narration {
     pub fn read(path: &Path) -> Result<Self> {
-        let file =
-            File::open(path).with_context(|| format!("could not read {}", path.display()))?;
+        let file = File::open(path).context("could not read the narration")?;
         let length = file.metadata()?.len();
         let mut reader = BufReader::with_capacity(1 << 16, &file);
         let mut riff = [0; 12];
@@ -243,6 +242,14 @@ pub(crate) mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), bytes).unwrap();
         Narration::read(file.path())
+    }
+
+    /// The reason goes into the summary, which leaves this machine.
+    #[test]
+    fn a_narration_that_is_gone_does_not_say_where_it_was() {
+        let error = Narration::read(Path::new("/home/someone/audio.wav"));
+        let error = format!("{:#}", error.err().unwrap());
+        assert!(!error.contains("someone"), "{error}");
     }
 
     fn peak_memory_kb() -> u64 {

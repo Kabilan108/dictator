@@ -16,7 +16,7 @@ use tracing::{error, warn};
 use super::canvas::{Canvas, encode_png, resized};
 use super::marks::numbered;
 use super::render::{Badges, MarkBadge, Sheet, in_corner, stamp_frame};
-use super::share::{pack, shared_movie};
+use super::share::{pack, shared_movie, write_transcript};
 use super::source::Movie;
 use super::store::{CONTACT_SHEET, SUMMARY, adopt, private_subdir, publish, write_private};
 use super::summary::summary_markdown;
@@ -228,7 +228,7 @@ pub(super) fn save(
         summary_markdown(&annotation, shared_movie(&dir, &annotation)).as_bytes(),
     )?;
     // Whoever hands the files over tries again, and says why there is none.
-    if let Err(error) = pack(&dir, &annotation) {
+    if let Err(error) = write_transcript(&dir, &annotation).and_then(|()| pack(&dir, &annotation)) {
         warn!(err = %format!("{error:#}"), "the capture's files were not packed");
     }
     ensure!(!cancel.is_cancelled(), "cancelled");
@@ -549,6 +549,7 @@ mod tests {
             "details.zip",
             "recording.mp4",
             "summary.md",
+            "transcript.md",
         ]
         .map(String::from)
         .to_vec();

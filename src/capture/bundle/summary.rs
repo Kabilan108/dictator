@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use super::marks::{mark_label, numbered};
+use super::said::{TRANSCRIPT, transcript_markdown};
 use super::share::DETAILS;
 use super::text::{
     CLAUSE_GAP_MS, ends_clause, format_clock, join_words, name, normalized, one_line, quoted,
@@ -68,6 +69,11 @@ pub fn summary_markdown(annotation: &Annotation, movie: Option<&str>) -> String 
     }
     if let Some(movie) = movie {
         pictures.push_str(&format!("The recording is {movie} in {DETAILS}.\n"));
+    }
+    if transcript_markdown(annotation).is_some() {
+        pictures.push_str(&format!(
+            "What was said, without the marks: {TRANSCRIPT}.\n"
+        ));
     }
     summary(annotation, &annotation.id, &pictures)
 }
@@ -184,6 +190,9 @@ pub fn agent_text(annotation: &Annotation, dir: &Path) -> String {
     }
     if let Some(video) = &annotation.video {
         out.push_str(&format!("Video: {}\n", path(video)));
+    }
+    if dir.join(TRANSCRIPT).is_file() {
+        out.push_str(&format!("What was said: {}\n", path(TRANSCRIPT)));
     }
     // A time inside this capture, so the command works as it stands.
     let example = annotation.keyframes.last().map_or(0, |keyframe| keyframe.t);
@@ -856,14 +865,24 @@ mod tests {
                 "Open contact-sheet.png and the full-size frames/ in details.zip before"
             )
         );
-        assert_eq!(lines[2], "The recording is recording.mp4 in details.zip.");
+        assert_eq!(
+            lines[2..4],
+            [
+                "The recording is recording.mp4 in details.zip.",
+                "What was said, without the marks: transcript.md.",
+            ]
+        );
 
         let without_movie = head(&annotation, None).join("\n");
         assert!(!without_movie.contains("recording"), "{without_movie}");
         annotation.keyframes.clear();
         annotation.contact_sheet.clear();
+        annotation.transcript = Default::default();
         let bare = head(&annotation, None).join("\n");
-        assert!(!bare.contains("details.zip") && !bare.contains("contact-sheet"));
+        assert_eq!(
+            bare.matches(".md").count() + bare.matches(".zip").count(),
+            0
+        );
     }
 
     #[test]
