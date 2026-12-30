@@ -35,7 +35,9 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
   chosen per recording, never remembered, and the capsule says it is on.
 - The mode can change during a recording (`show_keys`). A key counts only under
   the mode in force from its press to the moment it is decided: one that was
-  down or undecided at the change never shows, in either direction.
+  down or undecided at the change never shows, in either direction. A change
+  counts from when `show_keys` arrives, and until it is made or refused no key
+  shows at all.
 - Key events the mode does not show are dropped in memory. They are never
   logged or written to a bundle. `Event` and `Session` can hold shown text, so
   never print them with `{:?}`.

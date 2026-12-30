@@ -317,34 +317,135 @@ fn off_and_on_again_at_once_forgets_what_was_held_and_what_waited() {
     assert!(bench.live_keys().is_empty());
 }
 
-/// The change is asked for at 200 ms and made at 400 ms.
+/// Pressed at 190 ms, `off` arrives at 200 ms and is made at 240 ms.
 #[test]
-fn a_change_that_is_made_late_takes_back_what_showed_since_it_was_asked_for() {
-    for display in [KeyDisplay::All, KeyDisplay::Shortcuts] {
-        for read_before in [false, true] {
+fn a_key_undecided_when_a_change_is_asked_for_never_shows() {
+    for display in [KeyDisplay::Shortcuts, KeyDisplay::All] {
+        for refused in [false, true] {
             let mut bench = Bench::new(display);
+            let keys = lock(&bench.core).keys.clone();
             bench.key(CTRL, Motion::Press, 10);
             bench.tap(C, 100);
-            bench.tap(A, 250);
-            bench.look(400);
-            if read_before {
-                assert!(bench.live_keys().concat().contains("Ctrl+A"));
+            bench.look(180);
+            bench.live_keys();
+            bench.read(
+                Input::Key(KeyInput {
+                    device: 1,
+                    code: A,
+                    motion: Motion::Press,
+                    at_ns: 190 * MS,
+                }),
+                190 * MS,
+            );
+            keys.close();
+            bench.tap(E, 210);
+            bench.look(238);
+            assert!(bench.live_keys().is_empty(), "{display:?}");
+            if !refused {
+                bench.show_keys(KeyDisplay::Off, 200);
             }
-            let switches = Switches(Arc::clone(&bench.core));
-            switches.show_keys(KeyDisplay::Off, 200 * MS).unwrap();
-            let live = bench.live_keys();
-            assert!(!live.concat().contains('A'), "{display:?} {}", live.len());
-            let texts = key_texts(&bench.finish(&CaptureClock::new(0)));
-            assert_eq!(texts, ["Ctrl+C"], "{display:?}");
+            keys.reopen(240 * MS);
+            bench.look(400);
+            assert!(!bench.live_keys().concat().contains(['A', 'E']));
+            bench.key(CTRL, Motion::Release, 410);
+            bench.key(CTRL, Motion::Press, 420);
+            bench.tap(E, 500);
+            let after = refused.then_some("Ctrl+E");
+            let shown = key_texts(&bench.finish(&CaptureClock::new(0)));
+            let expected: Vec<_> = std::iter::once("Ctrl+C").chain(after).collect();
+            assert_eq!(shown, expected, "{display:?} {refused}");
         }
     }
 }
 
+/// The real collector without its devices, for tests of the service, and what
+/// types on it. Its times are real.
+pub(crate) fn typed_on(display: KeyDisplay) -> (Collector, Keyboard) {
+    let bench = Bench::closed(display);
+    let collector = Collector {
+        core: Arc::clone(&bench.core),
+        feed: bench.feed.clone(),
+        threads: Threads::default(),
+    };
+    let mut keyboard = Keyboard(bench);
+    keyboard.look();
+    (collector, keyboard)
+}
+
+pub(crate) struct Keyboard(Bench);
+
+impl Keyboard {
+    pub(crate) const CTRL: u16 = CTRL;
+    pub(crate) const A: u16 = A;
+    pub(crate) const C: u16 = C;
+    pub(crate) const E: u16 = E;
+    pub(crate) const DRAW: u16 = RIGHT_CTRL;
+
+    fn take(&mut self, input: Option<Input>) {
+        std::thread::sleep(Duration::from_nanos(2 * MARGIN_NS));
+        let mut batch = Batch {
+            inputs: input.into_iter().collect(),
+            keyboard: true,
+            ..Batch::default()
+        };
+        self.0.reader.take(&mut batch, monotonic_ns(), &Calm);
+    }
+
+    fn strike(&mut self, code: u16, motion: Motion) {
+        std::thread::sleep(Duration::from_nanos(6 * CLEAR_ENOUGH_NS));
+        let key = KeyInput {
+            device: 1,
+            code,
+            motion,
+            at_ns: monotonic_ns(),
+        };
+        self.take(Some(Input::Key(key)));
+    }
+
+    pub(crate) fn press(&mut self, code: u16) {
+        self.strike(code, Motion::Press);
+    }
+
+    pub(crate) fn release(&mut self, code: u16) {
+        self.strike(code, Motion::Release);
+    }
+
+    pub(crate) fn tap(&mut self, code: u16) {
+        self.press(code);
+        self.release(code);
+    }
+
+    /// Lets the reader decide on everything so far.
+    pub(crate) fn look(&mut self) {
+        std::thread::sleep(Duration::from_millis(45));
+        self.take(None);
+    }
+
+    /// What the overlay finds in its feed: the keys, and `draw key`s.
+    pub(crate) fn heard(&self) -> Vec<String> {
+        let live = self.0.feed.drain().into_iter();
+        live.filter_map(|live| match live {
+            Live::Keys(item) if !item.closed => Some(item.text),
+            Live::DrawKey { pressed, .. } => Some(format!("draw key {pressed}")),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// Nobody else gets to the core while `during` runs.
+    pub(crate) fn hang<T>(&self, during: impl FnOnce() -> T) -> T {
+        let _held = lock(&self.0.core);
+        during()
+    }
+}
+
+const CLEAR_ENOUGH_NS: u64 = MS;
+
 #[test]
 fn a_reader_that_hangs_leaves_the_shown_keys_as_they_were() {
     let bench = Bench::new(KeyDisplay::Shortcuts);
-    let switches = Switches(Arc::clone(&bench.core));
-    let mode = lock(&bench.core).mode.clone();
+    let keys = lock(&bench.core).keys.clone();
+    let switches = Switches(Arc::clone(&bench.core), keys.clone());
     let held = lock(&bench.core);
     let changed = std::thread::scope(|scope| {
         let change = scope.spawn(|| switches.show_keys(KeyDisplay::Off, 10));
@@ -352,7 +453,7 @@ fn a_reader_that_hangs_leaves_the_shown_keys_as_they_were() {
     });
     assert!(changed.unwrap_err().contains("does not answer"));
     drop(held);
-    assert_eq!(mode.get(), KeyDisplay::Shortcuts);
+    assert_eq!(keys.display(), KeyDisplay::Shortcuts);
     assert_eq!(lock(&bench.core).display, KeyDisplay::Shortcuts);
 }
 
@@ -1700,6 +1801,9 @@ struct World<'a> {
     /// since when.
     switches: bool,
     shows: Vec<(u64, KeyDisplay)>,
+    /// A change that was asked for and is not made: to what, when, and what
+    /// was shown by then.
+    asked: Option<(KeyDisplay, u64, Vec<Event>)>,
     niri: Compositor,
     boards: [Board; 2],
     /// A keyboard that only niri hears, with what it holds.
@@ -1858,13 +1962,36 @@ impl World<'_> {
         self.shows.last().map_or(self.display, |(_, mode)| *mode)
     }
 
-    fn switch(&mut self) {
-        let mode = match self.mode() {
-            KeyDisplay::Off => KeyDisplay::Shortcuts,
-            _ => KeyDisplay::Off,
-        };
-        self.shows.push((self.now, mode));
-        self.bench.act(|core| core.show_keys(mode, self.now));
+    /// Asks for a change, which shuts the keys at once, or makes the one that
+    /// was asked for. Sometimes it is refused.
+    fn switch(&mut self, refused: bool) {
+        let mut core = lock(&self.bench.core);
+        let shown = |core: &Core| core.shown.events(&|at_ns| Some(at_ns));
+        match self.asked.take() {
+            None => {
+                let mode = match core.display {
+                    KeyDisplay::Off => KeyDisplay::Shortcuts,
+                    _ => KeyDisplay::Off,
+                };
+                core.keys.close();
+                self.asked = Some((mode, self.now, shown(&core)));
+                self.shows.push((self.now, KeyDisplay::Off));
+            }
+            Some((mode, at_ns, before)) => {
+                // Pauses may take back, but nothing can have been added.
+                let now = shown(&core);
+                let is_new = now.iter().any(|event| {
+                    let same = |old: &Event| old.time() == event.time();
+                    !before.iter().any(same)
+                });
+                assert!(!is_new, "a key was added while they were shut");
+                if !refused {
+                    core.show_keys(mode, at_ns);
+                }
+                core.keys.reopen(self.now);
+                self.shows.push((self.now, core.display));
+            }
+        }
     }
 
     fn held(&self) -> Vec<u16> {
@@ -2009,6 +2136,7 @@ fn interleave(
             display,
             switches,
             shows: vec![(0, display)],
+            asked: None,
             niri: Compositor::new(&keymaps[0]),
             boards: [Board::new(1), Board::new(2)],
             unread: None,
@@ -2071,11 +2199,12 @@ fn run(random: &mut Random, world: &mut World<'_>, keymaps: &[String; 4]) {
             world.press_again_in_a_stall(random);
             continue;
         }
-        if world.switches && random.one_in(80) {
-            world.switch();
-            // Sometimes on again before anyone has looked.
+        let likely = if world.asked.is_some() { 20 } else { 200 };
+        if world.switches && random.one_in(likely) {
+            world.switch(random.one_in(4));
+            // Sometimes before anyone has looked.
             if random.one_in(3) {
-                world.switch();
+                world.switch(false);
             }
         }
         if random.one_in(200) {

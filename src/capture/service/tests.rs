@@ -12,6 +12,8 @@ use super::engine::REVIEW;
 use super::fakes::{Act, Fakes, Script, quick_dir, stroke};
 use super::*;
 use crate::capture::clock::monotonic_ns;
+use crate::capture::input::{Keyboard, typed_on};
+use crate::capture::model::Event;
 use crate::capture::protocol::{
     Action, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest, State,
 };
@@ -580,6 +582,258 @@ fn a_change_of_the_shown_keys_counts_from_when_it_was_asked_for() {
         panic!("two changes");
     };
     assert!(second - first < takes.as_nanos() as u64, "{first} {second}");
+}
+
+/// A recording that a real key reader listens to.
+struct Typing {
+    fakes: Fakes,
+    rig: Rig,
+    _service: Service,
+    client: Client,
+    keyboard: Keyboard,
+    overlay: ServiceHandle,
+}
+
+impl Typing {
+    fn new(keys: KeyDisplay) -> Self {
+        let (collector, keyboard) = typed_on(keys);
+        let fakes = scripted(|script| script.collector = Some(Box::new(collector)));
+        let rig = Rig::new();
+        let service = rig.serve(&fakes);
+        let mut client = rig.client();
+        let start = StartRequest {
+            title: Some("demo".into()),
+            keys: Some(keys),
+            ..StartRequest::default()
+        };
+        client.send(Command::Start(start)).unwrap();
+        wait_for(&mut client, "the keyboard is read", |state| {
+            state.actions.contains(&Action::ShowKeys)
+        });
+        eventually("the overlay is up", || fakes.called("show"));
+        let overlay = fakes.script().overlay_handle.clone().unwrap();
+        let mut typing = Self {
+            fakes,
+            rig,
+            _service: service,
+            client,
+            keyboard,
+            overlay,
+        };
+        // Input opens on a lane of its own.
+        eventually("a key is heard", || {
+            typing.keyboard.tap(Keyboard::DRAW);
+            typing.keyboard.look();
+            !typing.keyboard.heard().is_empty()
+        });
+        typing
+    }
+
+    /// The engine deals with nothing while `during` runs: it waits for its
+    /// settings, which come from a pipe that nobody writes to.
+    fn with_the_engine_still<T>(&mut self, during: impl FnOnce(&mut Self) -> T) -> T {
+        let config = self.rig.path("config.json");
+        let settings = std::fs::read(&config).unwrap();
+        std::fs::remove_file(&config).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&config).status();
+        assert!(made.unwrap().success());
+        // Refused, but it reads the settings first.
+        self.overlay.send(start(Preset::Record));
+        let open = |config: &Path| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).custom_flags(libc::O_NONBLOCK);
+            options.open(config)
+        };
+        // Opening for writing works only once someone reads.
+        let mut pipe = None;
+        eventually("the engine reads its settings", || {
+            pipe = open(&config).ok();
+            pipe.is_some()
+        });
+        let result = during(self);
+        std::fs::remove_file(&config).unwrap();
+        std::fs::write(&config, &settings).unwrap();
+        pipe.unwrap().write_all(&settings).unwrap();
+        result
+    }
+
+    fn show(&self, keys: KeyDisplay) {
+        self.overlay.send(Command::ShowKeys { keys });
+    }
+
+    fn chord(&mut self, code: u16) -> Vec<String> {
+        self.keyboard.press(Keyboard::CTRL);
+        self.keyboard.tap(code);
+        self.keyboard.look();
+        self.keyboard.release(Keyboard::CTRL);
+        self.keyboard.heard()
+    }
+
+    fn shows(&self) -> KeyDisplay {
+        self.rig.client().state().unwrap().keys
+    }
+
+    fn wait_until_shown(&self, keys: KeyDisplay) {
+        eventually("the state follows", || self.shows() == keys);
+    }
+
+    /// What the bundle has of the keys.
+    fn kept(mut self) -> Vec<String> {
+        self.client.send(STOP).unwrap();
+        wait_phase(&mut self.client, Phase::Done);
+        let script = self.fakes.script();
+        let events = &script.session.as_ref().unwrap().events;
+        let texts = events.iter().filter_map(|event| match event {
+            Event::Keys { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        texts.collect()
+    }
+}
+
+const NOTHING: [&str; 0] = [];
+
+#[test]
+fn from_the_moment_keys_are_turned_off_none_is_in_the_feed_or_the_bundle() {
+    let mut typing = Typing::new(KeyDisplay::Shortcuts);
+    assert_eq!(typing.chord(Keyboard::C), ["Ctrl+C"]);
+    typing.with_the_engine_still(|typing| {
+        // Pressed before, and not decided yet.
+        typing.keyboard.press(Keyboard::CTRL);
+        typing.keyboard.press(Keyboard::A);
+        typing.show(KeyDisplay::Off);
+        typing.keyboard.look();
+        assert_eq!(typing.keyboard.heard(), NOTHING);
+        typing.keyboard.release(Keyboard::CTRL);
+        assert_eq!(typing.chord(Keyboard::E), NOTHING);
+    });
+    typing.wait_until_shown(KeyDisplay::Off);
+    assert_eq!(typing.chord(Keyboard::E), NOTHING);
+    assert_eq!(typing.kept(), ["Ctrl+C"]);
+}
+
+#[test]
+fn a_word_that_is_being_typed_ends_where_keys_are_turned_off() {
+    for next in [KeyDisplay::Off, KeyDisplay::Shortcuts] {
+        let mut typing = Typing::new(KeyDisplay::All);
+        typing.keyboard.tap(Keyboard::C);
+        typing.keyboard.tap(Keyboard::A);
+        typing.keyboard.look();
+        assert_eq!(typing.keyboard.heard().last().unwrap(), "ca");
+        typing.with_the_engine_still(|typing| {
+            typing.show(next);
+            typing.keyboard.tap(Keyboard::E);
+            typing.keyboard.look();
+            assert_eq!(typing.keyboard.heard(), NOTHING);
+        });
+        typing.wait_until_shown(next);
+        assert_eq!(typing.kept(), ["ca"], "{next:?}");
+    }
+}
+
+#[test]
+fn a_change_that_is_refused_shows_nothing_meanwhile_and_keys_again_after() {
+    let mut typing = Typing::new(KeyDisplay::Shortcuts);
+    typing.with_the_engine_still(|typing| {
+        typing.show(KeyDisplay::All);
+        assert_eq!(typing.chord(Keyboard::A), NOTHING);
+    });
+    eventually("keys show again", || !typing.chord(Keyboard::C).is_empty());
+    assert_eq!(typing.shows(), KeyDisplay::Shortcuts);
+
+    // The core cannot be had, so nobody can change it.
+    let mut other = typing.rig.client();
+    let error = typing.keyboard.hang(|| {
+        let keys = KeyDisplay::Off;
+        other.send(Command::ShowKeys { keys }).unwrap_err()
+    });
+    assert!(error.to_string().contains("does not answer"), "{error}");
+    assert_eq!(typing.shows(), KeyDisplay::Shortcuts);
+    eventually("keys show again", || !typing.chord(Keyboard::C).is_empty());
+    let kept = typing.kept();
+    assert!(!kept.concat().contains('A'), "{}", kept.len());
+}
+
+#[test]
+fn a_change_shuts_only_the_recording_it_is_for() {
+    let mut typing = Typing::new(KeyDisplay::Shortcuts);
+    let first = typing.overlay.clone();
+    typing.client.send(Command::Cancel).unwrap();
+    wait_phase(&mut typing.client, Phase::Idle);
+    // For the one that has just ended, whoever it comes from.
+    first.send(Command::ShowKeys {
+        keys: KeyDisplay::Off,
+    });
+    let keys = KeyDisplay::Off;
+    assert!(typing.client.send(Command::ShowKeys { keys }).is_err());
+
+    let mut next = Typing::new(KeyDisplay::Shortcuts);
+    let stale = ServiceHandle::for_run(next.overlay.door.clone(), 0);
+    next.with_the_engine_still(|next| {
+        stale.send(Command::ShowKeys { keys });
+        assert_eq!(next.chord(Keyboard::C), ["Ctrl+C"]);
+        next.show(keys);
+        assert_eq!(next.chord(Keyboard::A), NOTHING);
+    });
+    next.wait_until_shown(keys);
+}
+
+#[test]
+fn changes_that_overtake_the_engine_show_nothing_until_the_last_is_made() {
+    use KeyDisplay::{Off, Shortcuts};
+    for (asked, ends) in [
+        (vec![Off, Shortcuts, Off], Off),
+        (vec![Off, Shortcuts], Shortcuts),
+    ] {
+        let mut typing = Typing::new(Shortcuts);
+        typing.with_the_engine_still(|typing| {
+            typing.keyboard.press(Keyboard::CTRL);
+            for keys in asked {
+                typing.show(keys);
+                typing.keyboard.tap(Keyboard::A);
+                typing.keyboard.look();
+                assert_eq!(typing.keyboard.heard(), NOTHING);
+            }
+        });
+        // Refused or made, the engine is through with all of them by then.
+        typing
+            .client
+            .send(Command::Draw { on: Some(false) })
+            .unwrap();
+        assert_eq!(typing.shows(), ends);
+        typing.keyboard.tap(Keyboard::A);
+        typing.keyboard.look();
+        assert_eq!(typing.keyboard.heard(), NOTHING, "Ctrl was down before");
+        typing.keyboard.release(Keyboard::CTRL);
+        let shown = typing.chord(Keyboard::C);
+        assert_eq!(shown.is_empty(), ends == Off);
+        assert_eq!(typing.kept().is_empty(), ends == Off);
+    }
+}
+
+#[test]
+fn pausing_drawing_and_the_draw_key_work_through_a_change() {
+    let mut typing = Typing::new(KeyDisplay::Shortcuts);
+    typing.keyboard.press(Keyboard::DRAW);
+    typing.with_the_engine_still(|typing| {
+        typing.show(KeyDisplay::Off);
+        assert_eq!(typing.chord(Keyboard::A)[1..], NOTHING);
+        typing.keyboard.release(Keyboard::DRAW);
+        typing.keyboard.look();
+        assert_eq!(typing.keyboard.heard(), ["draw key false"]);
+        typing.overlay.set_drawing(true, true);
+        typing.overlay.set_drawing(false, false);
+        typing.overlay.send(Command::Pause);
+        typing.overlay.send(Command::ShowKeys {
+            keys: KeyDisplay::Shortcuts,
+        });
+        typing.overlay.send(Command::Resume);
+        assert_eq!(typing.chord(Keyboard::A), NOTHING);
+    });
+    typing.wait_until_shown(KeyDisplay::Shortcuts);
+    eventually("keys show again", || !typing.chord(Keyboard::C).is_empty());
+    let kept = typing.kept();
+    assert!(!kept.is_empty() && !kept.concat().contains('A'));
 }
 
 #[test]

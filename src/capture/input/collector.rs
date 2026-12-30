@@ -20,7 +20,7 @@ use super::keymap::Keymap;
 use super::keys::{
     Decided, DrawKey, KeyInput, Keys, Motion, RepeatRate, Shortcuts, Typing, Witness,
 };
-use super::live::{Cutoff, Live, LiveFeed, MARGIN_NS, Mode, PointerPosition, Readable};
+use super::live::{Cutoff, KeyGate, Live, LiveFeed, MARGIN_NS, PointerPosition, Readable};
 use super::log::Log;
 use super::niri::{self, Change, Desktop, Follower};
 use super::pointer::PointerLog;
@@ -110,10 +110,8 @@ struct Core {
     unseen: bool,
     readable: Readable,
     display: KeyDisplay,
-    /// What the device reader lets out, which follows `display`.
-    mode: Mode,
-    /// When `display` changed last. A key from before that never shows.
-    display_since: Option<u64>,
+    /// Has `display` as well, and can be shut ahead of a change.
+    keys: KeyGate,
     /// Whether keys were to be shown at any time, for what the recording goes
     /// without.
     wanted_keys: bool,
@@ -164,8 +162,7 @@ impl Core {
             unseen: false,
             readable: Readable::default(),
             display,
-            mode: Mode::new(display),
-            display_since: None,
+            keys: KeyGate::new(display),
             wanted_keys: display != KeyDisplay::Off,
             draw_key: None,
             dwt: false,
@@ -229,19 +226,17 @@ impl Core {
         self.wake.send();
     }
 
-    /// Shows other keys as of `at_ns`, a moment ago. What was shown from after
-    /// that is taken back. One that is down, or that still waits to be decided,
-    /// belongs to neither side, as at a pause. The draw key is heard in every
-    /// mode, so a hold goes on.
+    /// Shows other keys as of `at_ns`. One that is down, or that still waits to
+    /// be decided, belongs to neither side, as at a pause. The draw key is heard
+    /// in every mode, so a hold goes on. Whoever asks for a change shuts `keys`
+    /// at that moment, so nothing has shown since that had to be taken back.
     fn show_keys(&mut self, display: KeyDisplay, at_ns: u64) {
         if self.display == display {
             return;
         }
         self.display = display;
-        self.display_since = Some(at_ns);
+        self.keys.change(display, at_ns);
         self.wanted_keys |= display != KeyDisplay::Off;
-        self.epoch += 1;
-        self.feed.withdraw_keys(at_ns);
         self.cut_shown(at_ns);
         let waiting = std::mem::take(&mut self.waiting);
         self.waiting = waiting
@@ -262,18 +257,15 @@ impl Core {
         let Input::Key(key) = input else {
             return Some(input);
         };
-        if self.display != KeyDisplay::Off || self.draw_key.is_some_and(|draw| draw.0 == key.code) {
+        if self.keys.display() != KeyDisplay::Off
+            || self.draw_key.is_some_and(|draw| draw.0 == key.code)
+        {
             return Some(input);
         }
         (key.motion == Motion::Press).then_some(Input::AnotherKey {
             types: devices::is_typing(key.code),
             at_ns: key.at_ns,
         })
-    }
-
-    /// Whether a key at that time falls under what is shown now.
-    fn is_shown_now(&self, at_ns: u64) -> bool {
-        is_after(self.display_since, at_ns)
     }
 
     /// Lets go of everything that is under way, and takes back what came
@@ -565,7 +557,8 @@ impl Core {
         }
     }
 
-    fn show(&mut self, decided: Decided) {
+    /// `epoch` is that of the key gate when the key was handed in.
+    fn show(&mut self, decided: Decided, epoch: u64) {
         let Decided {
             shown,
             times,
@@ -574,11 +567,13 @@ impl Core {
         if !self.listens(at_ns) {
             return;
         }
-        for _ in 0..times {
-            for item in self.shown.show(shown.clone(), at_ns) {
-                self.tell(item, at_ns);
+        self.keys.clone().pass(epoch, || {
+            for _ in 0..times {
+                for item in self.shown.show(shown.clone(), at_ns) {
+                    self.tell(item, at_ns);
+                }
             }
-        }
+        });
     }
 
     /// Publishes an item with the time of what is in it, so that a pause can
@@ -806,7 +801,8 @@ struct KeyReader {
     /// The keymap that was judged last, or why there is none.
     keymap: Result<String, String>,
     draw_key: DrawKey,
-    epoch: u64,
+    /// The core's and the key gate's when keys were forgotten last.
+    epoch: (u64, u64),
     news: Arc<Mutex<DeviceNews>>,
     core: Arc<Mutex<Core>>,
 }
@@ -819,7 +815,7 @@ impl KeyReader {
             display,
             keymap: Err(String::new()),
             draw_key,
-            epoch: 0,
+            epoch: (0, 0),
             news,
             core,
         };
@@ -889,8 +885,9 @@ impl KeyReader {
                 if let Some((count, active)) = layout {
                     keys.set_layout(count, active);
                 }
-                if *epoch != core.epoch {
-                    *epoch = core.epoch;
+                let now = (core.epoch, core.keys.epoch());
+                if *epoch != now {
+                    *epoch = now;
                     keys.forget();
                 }
             }
@@ -917,7 +914,7 @@ impl KeyReader {
                     (Waiting::Input(Input::Key(key)), Some(keys))
                         if core.listens(key.at_ns)
                             && core.keymap.admits(key.at_ns)
-                            && core.is_shown_now(key.at_ns) =>
+                            && core.keys.admits(key.at_ns) =>
                     {
                         keys.input(key);
                     }
@@ -928,7 +925,7 @@ impl KeyReader {
             let handed_in_ns = looked_ns.saturating_sub(MARGIN_NS);
             let decided = keys.map(|keys| keys.decide(handed_in_ns, core.answered, witness));
             for decided in decided.into_iter().flatten() {
-                core.show(decided);
+                core.show(decided, epoch.1);
             }
             if core.records(handed_in_ns)
                 && let Some(closed) = core.shown.expire(looked_ns)
@@ -1008,12 +1005,17 @@ impl Places {
 /// from any thread, whatever the collector itself is busy with. Every change
 /// counts from `at_ns`, when it was asked for.
 #[derive(Clone)]
-pub struct Switches(Arc<Mutex<Core>>);
+pub struct Switches(Arc<Mutex<Core>>, KeyGate);
 
 /// Nobody holds the lock for long, so only a reader that hangs takes this.
 const LOCK_LIMIT: Duration = Duration::from_secs(1);
 
 impl Switches {
+    /// Shuts the shown keys at once, also while nobody can change them.
+    pub fn key_gate(&self) -> KeyGate {
+        self.1.clone()
+    }
+
     /// Shows other keys, in this recording only. After an error nothing has
     /// changed.
     pub fn show_keys(&self, display: KeyDisplay, at_ns: u64) -> Result<(), String> {
@@ -1031,7 +1033,6 @@ impl Switches {
             }
         };
         core.show_keys(display, at_ns);
-        core.mode.set(display);
         let feed = core.feed.clone();
         drop(core);
         feed.wake();
@@ -1140,7 +1141,7 @@ impl Collector {
         let settings = InputSettings::load(&places.config);
         let setup = devices::Setup {
             seat,
-            keys: lock(&collector.core).mode.clone(),
+            keys: lock(&collector.core).keys.clone(),
             draw_key: options.draw_key,
             settings: settings.unwrap_or_else(|_| InputSettings::of_niri()),
         };
@@ -1336,7 +1337,8 @@ impl Collector {
     }
 
     pub fn switches(&self) -> Switches {
-        Switches(Arc::clone(&self.core))
+        let keys = lock(&self.core).keys.clone();
+        Switches(Arc::clone(&self.core), keys)
     }
 
     /// Whether shortcuts can be shown, which can change at any time.

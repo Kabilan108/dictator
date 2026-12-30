@@ -16,7 +16,7 @@ use super::naming::AudioTrack;
 use super::{ServiceHandle, Watchdog};
 use crate::capture::clock::CaptureClock;
 use crate::capture::drawing_keys::DrawingKeys;
-use crate::capture::input::{Cutoff, LiveFeed, Readable};
+use crate::capture::input::{Cutoff, KeyGate, LiveFeed, Readable};
 use crate::capture::model::{CursorSample, Event, Rect, Session, Stroke, Target, WindowSnapshot};
 use crate::capture::protocol::{KeyDisplay, Preset, Progress, State, TargetKind};
 use crate::utils::Config;
@@ -198,6 +198,8 @@ pub trait Switches: Send + Sync {
     /// Whether buttons and wheel are the overlay's and not the app's. Keys are
     /// still read.
     fn set_pointer_taken(&self, taken: bool, at_ns: u64);
+    /// Shuts the shown keys the moment a change is asked for.
+    fn key_gate(&self) -> KeyGate;
     /// Shows other keys. One that is down or still waits to be shown belongs to
     /// neither side. After an error nothing has changed.
     fn show_keys(&self, keys: KeyDisplay, at_ns: u64) -> Result<(), String>;

@@ -23,7 +23,7 @@ use crate::capture::model::Button;
 use crate::capture::protocol::KeyDisplay;
 
 use super::keys::{DrawKey, KeyInput, Motion};
-use super::live::Mode;
+use super::live::KeyGate;
 use super::pointers::Pointers;
 use super::settings::{InputSettings, Section};
 
@@ -228,7 +228,7 @@ impl MouseSettings {
 #[derive(Clone, Default)]
 struct Scope {
     /// In `Off` no key but the draw key gets past the decoder.
-    keys: Mode,
+    keys: KeyGate,
     draw_key: DrawKey,
     mouse: MouseSettings,
 }
@@ -281,7 +281,7 @@ impl Decoder {
         if !counts && motion != Motion::Release {
             return;
         }
-        if self.scope.keys.get() != KeyDisplay::Off || self.scope.draw_key.0 == code {
+        if self.scope.keys.display() != KeyDisplay::Off || self.scope.draw_key.0 == code {
             batch.inputs.push(Input::Key(KeyInput {
                 device: self.id,
                 code,
@@ -397,7 +397,7 @@ impl Device {
             // Without the right times nothing it says can be placed.
             return Err(io::Error::last_os_error());
         }
-        if decoder.scope.keys.get() == KeyDisplay::All && identity.keyboard {
+        if decoder.scope.keys.display() == KeyDisplay::All && identity.keyboard {
             let (mut has_lights, mut lights) = ([0_u64; 1], [0_u64; 1]);
             read_bits(fd, event_bits(EV_LED), &mut has_lights);
             if has_lights[0] >> LED_CAPSL & 1 == 1 && read_bits(fd, EVIOCGLED_NR, &mut lights) {
@@ -487,7 +487,7 @@ fn is_gone(error: &io::Error) -> bool {
 /// How a recording reads its devices.
 pub(super) struct Setup {
     pub(super) seat: String,
-    pub(super) keys: Mode,
+    pub(super) keys: KeyGate,
     pub(super) draw_key: DrawKey,
     pub(super) settings: InputSettings,
 }

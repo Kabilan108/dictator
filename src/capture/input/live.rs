@@ -1,9 +1,10 @@
 //! What the overlay hears while a recording runs.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::capture::clock::monotonic_ns;
 use crate::capture::model::Button;
 use crate::capture::protocol::KeyDisplay;
 
@@ -100,33 +101,100 @@ impl Readable {
     }
 }
 
-/// Which keys may leave the device reader. It is looked at for every event, so
-/// that turning keys off waits for nobody.
-#[derive(Clone)]
-pub(super) struct Mode(Arc<AtomicU8>);
+/// Which keys are shown, and the way to stop them at once from any thread.
+///
+/// A key counts only under what is shown from its press until it is decided. So
+/// a change shuts this first, and with that everything undecided is void. A key
+/// is published only under the lock that shuts it, which leaves no moment in
+/// which one could still slip through.
+#[derive(Clone, Default)]
+pub struct KeyGate(Arc<Mutex<KeyState>>);
 
-impl Mode {
+#[derive(Default)]
+struct KeyState {
+    display: KeyDisplay,
+    /// How many changes were asked for and are not dealt with.
+    shut: u32,
+    /// Raised by every change. What was pressed in an earlier one is void.
+    epoch: u64,
+    /// A key from before this is void as well, however late it is read.
+    since_ns: Option<u64>,
+}
+
+impl KeyGate {
     pub(super) fn new(display: KeyDisplay) -> Self {
-        Self(Arc::new(AtomicU8::new(display as u8)))
+        let gate = Self::default();
+        gate.lock().display = display;
+        gate
     }
 
-    pub(super) fn get(&self) -> KeyDisplay {
-        let known = [KeyDisplay::Off, KeyDisplay::Shortcuts, KeyDisplay::All];
-        let now = self.0.load(Ordering::SeqCst);
-        known
-            .into_iter()
-            .find(|display| *display as u8 == now)
-            .unwrap_or(KeyDisplay::Off)
+    fn lock(&self) -> MutexGuard<'_, KeyState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn set(&self, display: KeyDisplay) {
-        self.0.store(display as u8, Ordering::SeqCst);
+    /// Shows no key until the answer is dropped. Returns when that began: every
+    /// key published by then was pressed before it.
+    pub fn shut(&self) -> (Shut, u64) {
+        let at_ns = self.close();
+        (Shut(self.clone()), at_ns)
+    }
+
+    pub(super) fn close(&self) -> u64 {
+        let mut state = self.lock();
+        state.shut += 1;
+        state.epoch += 1;
+        monotonic_ns()
+    }
+
+    pub(super) fn reopen(&self, at_ns: u64) {
+        let mut state = self.lock();
+        state.shut -= 1;
+        state.since_ns = state.since_ns.max(Some(at_ns));
+    }
+
+    pub(super) fn change(&self, display: KeyDisplay, at_ns: u64) {
+        let mut state = self.lock();
+        state.display = display;
+        state.epoch += 1;
+        state.since_ns = state.since_ns.max(Some(at_ns));
+    }
+
+    /// What the device reader may let out.
+    pub(super) fn display(&self) -> KeyDisplay {
+        let state = self.lock();
+        if state.shut > 0 {
+            KeyDisplay::Off
+        } else {
+            state.display
+        }
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.lock().epoch
+    }
+
+    pub(super) fn admits(&self, at_ns: u64) -> bool {
+        let state = self.lock();
+        let since = |since_ns| at_ns >= since_ns + MARGIN_NS;
+        state.shut == 0 && state.since_ns.is_none_or(since)
+    }
+
+    /// Runs `publish` for a key that was decided in `epoch`, unless anything
+    /// has changed since.
+    pub(super) fn pass(&self, epoch: u64, publish: impl FnOnce()) {
+        let state = self.lock();
+        if state.shut == 0 && state.epoch == epoch {
+            publish();
+        }
     }
 }
 
-impl Default for Mode {
-    fn default() -> Self {
-        Self::new(KeyDisplay::default())
+/// Keeps a [`KeyGate`] shut until it is dropped.
+pub struct Shut(KeyGate);
+
+impl Drop for Shut {
+    fn drop(&mut self) {
+        self.0.reopen(monotonic_ns());
     }
 }
 
@@ -222,14 +290,6 @@ impl LiveFeed {
         self.lock().queue.retain(passes);
     }
 
-    /// Takes back unread keys from after a change of what is shown.
-    pub(super) fn withdraw_keys(&self, after_ns: u64) {
-        let is_late = |(at_ns, live): &(u64, Live)| {
-            matches!(live, Live::Keys(_)) && at_ns.saturating_add(MARGIN_NS) > after_ns
-        };
-        self.lock().queue.retain(|queued| !is_late(queued));
-    }
-
     /// Unread positions collapse into the newest, and so do unread versions of
     /// one key item, without moving past a button or draw key message. `wake`
     /// has to follow once the caller holds no lock.
@@ -313,6 +373,36 @@ mod tests {
         assert!(!cutoff.open() && !cutoff.passes(5 * MARGIN_NS));
         cutoff.pause(5 * MARGIN_NS);
         assert!(cutoff.open());
+    }
+
+    /// Keys are published as fast as can be while another thread shuts the gate.
+    #[test]
+    fn nothing_is_published_once_the_gate_is_shut_whoever_drains() {
+        const ROUNDS: u64 = 2_000;
+        let (gate, feed) = (KeyGate::default(), LiveFeed::default());
+        let over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(Ordering::SeqCst) {
+                    let epoch = gate.epoch();
+                    gate.pass(epoch, || {
+                        feed.push(0, Live::DrawKeyCancelled { at_ns: epoch });
+                    });
+                }
+            });
+            for _ in 0..ROUNDS {
+                let (shut, _) = gate.shut();
+                feed.drain();
+                std::thread::yield_now();
+                let late = feed.drain().len();
+                drop(shut);
+                if late > 0 {
+                    over.store(true, Ordering::SeqCst);
+                    panic!("{late} published while shut");
+                }
+            }
+            over.store(true, Ordering::SeqCst);
+        });
     }
 
     /// Another thread closes, pauses and opens again while this one drains.
