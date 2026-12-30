@@ -81,6 +81,11 @@ pub enum Command {
     },
     Cancel,
     Dismiss,
+    /// The finished card's time is up. Dismisses as well, but not while a job
+    /// runs or its failure waits to be seen, which the card may not have heard
+    /// of yet. Only the overlay asks this.
+    #[serde(skip)]
+    Expire,
     Draw {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,

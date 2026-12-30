@@ -199,6 +199,11 @@ impl Outcome {
         matches!(&self.job, Some((_, job)) if job.phase == JobPhase::Running)
     }
 
+    /// One that runs, or failed and may be tried again.
+    fn has_open_job(&self) -> bool {
+        matches!(&self.job, Some((_, job)) if job.phase != JobPhase::Done)
+    }
+
     fn hand_off_failed(&self) -> bool {
         let failed = |job: &Job| job.kind == JobKind::Meeting && job.phase == JobPhase::Error;
         matches!(&self.job, Some((_, job)) if failed(job))
@@ -469,7 +474,7 @@ impl Machine {
             Command::TogglePause => Action::Pause,
             Command::Stop { .. } => Action::Stop,
             Command::Cancel => Action::Cancel,
-            Command::Dismiss => Action::Dismiss,
+            Command::Dismiss | Command::Expire => Action::Dismiss,
             Command::Draw { .. } => Action::Draw,
             Command::Rename { .. } => Action::Rename,
             Command::ShowKeys { .. } => Action::ShowKeys,
@@ -499,7 +504,10 @@ impl Machine {
                 self.finish(after, None, at_ns)
             }
             Command::Cancel => self.cancel(),
-            Command::Dismiss => {
+            Command::Expire if self.outcome().is_some_and(Outcome::has_open_job) => {
+                return Err("A job of the recording is not over".to_string());
+            }
+            Command::Dismiss | Command::Expire => {
                 self.reset();
                 vec![Effect::Settle]
             }

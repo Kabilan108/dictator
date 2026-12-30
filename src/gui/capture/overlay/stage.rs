@@ -156,6 +156,9 @@ pub struct Stage {
     pub(super) shown_on: String,
     /// This recording's card is closed, so later news does not bring it back.
     closed: bool,
+    /// The news as of which the card's time was up. The service knows if there
+    /// is newer, and only its answer takes the card away.
+    expired: Option<u64>,
     toolbar_drew: Told,
     toolbar_moved: bool,
     toolbar_due: Option<f64>,
@@ -1021,7 +1024,8 @@ impl Stage {
             .and_then(leaves_at)
             .is_some_and(|at| now >= at)
         {
-            self.close();
+            self.expired = Some(self.news);
+            self.command(Command::Expire);
         }
         let staying = |toolbar: &Toolbar| !toolbar.leaving();
         if self.toolbar.as_ref().is_some_and(staying)
@@ -1099,7 +1103,11 @@ impl Stage {
             can_give_up: self.state.as_ref().is_some_and(|state| {
                 state.phase == Phase::Processing && state.actions.contains(&Action::Cancel)
             }),
-            news_at: self.raised.since().map(|seen| seen.max(self.news_at)),
+            news_at: self
+                .raised
+                .since()
+                .filter(|_| self.expired != Some(self.news))
+                .map(|seen| seen.max(self.news_at)),
             ..Reading::default()
         };
         let Some(session) = &self.session else {
@@ -1830,8 +1838,29 @@ mod tests {
         rest(&mut stage, 30_000, 31_900);
         assert!(commands(&mut stage).is_empty(), "it may have slipped off");
         rest(&mut stage, 31_900, 33_000);
-        assert_eq!(commands(&mut stage), [Command::Dismiss]);
-        assert!(stage.toolbar.is_none());
+        assert_eq!(commands(&mut stage), [Command::Expire]);
+    }
+
+    /// The service knows of a job that began just before the time was up.
+    #[test]
+    fn a_card_whose_time_is_up_goes_only_when_the_service_agrees() {
+        let mut stage = recording(REGION);
+        stage.finish(START + 1_000 * MS);
+        state(&mut stage, Phase::Done, 1_000);
+        rest(&mut stage, 1_000, 11_200);
+        assert_eq!(commands(&mut stage), [Command::Expire]);
+        let sharing = |phase: &str| State {
+            job: serde_json::from_value(serde_json::json!({"kind": "publish", "phase": phase}))
+                .unwrap(),
+            ..in_phase(Phase::Done)
+        };
+        say(&mut stage, sharing("running"), 11_250);
+        rest(&mut stage, 11_250, 30_000);
+        say(&mut stage, sharing("done"), 30_000);
+        rest(&mut stage, 30_000, 39_900);
+        assert!(stage.toolbar.is_some() && commands(&mut stage).is_empty());
+        rest(&mut stage, 39_900, 45_000);
+        assert_eq!(commands(&mut stage), [Command::Expire], "asked once");
     }
 
     #[test]
@@ -1869,7 +1898,7 @@ mod tests {
         }
         assert!(commands(&mut stage).is_empty());
         stage.step_toolbar(START + 40_100 * MS);
-        assert_eq!(commands(&mut stage), [Command::Dismiss]);
+        assert_eq!(commands(&mut stage), [Command::Expire]);
     }
 
     /// Until something changes, and a new phase is such a thing.
@@ -1904,7 +1933,10 @@ mod tests {
         let shared = Shared::new(stage);
         click_on(&shared, "Close");
         let mut stage = shared.borrow_mut();
-        rest(&mut stage, 2_000, 2_100);
+        rest(&mut stage, 2_000, 2_080);
+        // News from before the service heard of it does not bring it back.
+        state(&mut stage, Phase::Done, 2_090);
+        rest(&mut stage, 2_090, 2_100);
         state(&mut stage, Phase::Idle, 2_100);
         rest(&mut stage, 2_100, 15_000);
         assert_eq!(commands(&mut stage), [Command::Dismiss]);
@@ -2313,14 +2345,13 @@ mod tests {
         say(&mut stage, done(true), 9_000);
         rest(&mut stage, 9_000, 18_900);
         assert!(stage.toolbar_rect().is_some() && commands(&mut stage).is_empty());
-        let [_, step] = rest(&mut stage, 18_900, 20_000);
-        assert_eq!(commands(&mut stage), [Command::Dismiss]);
+        rest(&mut stage, 18_900, 20_000);
+        assert_eq!(commands(&mut stage), [Command::Expire]);
+        state(&mut stage, Phase::Idle, 20_000);
+        let [_, step] = rest(&mut stage, 20_000, 21_000);
         assert!(stage.toolbar_rect().is_none());
         assert_eq!(stage.surface, [Surface::Hide, Surface::HideToolbar]);
         assert_eq!(step.wake, None);
-        // News from before the service heard of it must not bring it back.
-        say(&mut stage, done(false), 20_000);
-        assert!(stage.toolbar.is_none());
         assert!(stage.board.strokes().is_empty());
     }
 
@@ -2932,12 +2963,11 @@ mod tests {
                 assert!(told.try_recv().is_err());
 
                 rest(&mut stage, 1_600, 12_000);
+                assert_eq!(commands(&mut stage), [Command::Expire]);
+                state(&mut stage, Phase::Idle, 12_000);
+                rest(&mut stage, 12_000, 13_000);
                 assert!(stage.toolbar.is_none());
                 assert_eq!(stage.surface.last(), Some(&Surface::HideToolbar));
-                assert_eq!(commands(&mut stage), [Command::Dismiss]);
-                // Later work on the same recording does not bring it back.
-                stage.input(ending(Phase::Done), START + 12_100 * MS);
-                assert!(stage.toolbar.is_none());
             }
         }
     }

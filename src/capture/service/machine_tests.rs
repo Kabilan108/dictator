@@ -716,6 +716,31 @@ fn a_recording_without_sound_is_not_handed_over() {
 }
 
 #[test]
+fn a_card_whose_time_is_up_leaves_an_open_job_alone() {
+    let mut machine = publishing();
+    assert!(machine.command(Command::Expire, at(9100)).is_err());
+    machine.job_finished(1, Err("no network".to_string().into()), true);
+    assert!(machine.command(Command::Expire, at(9200)).is_err());
+    assert_eq!(
+        machine.phase(),
+        Phase::Done,
+        "its failure is still to be seen"
+    );
+
+    let mut machine = publishing();
+    machine.job_finished(1, Ok(JobOutput::default()), true);
+    machine.command(Command::Expire, at(9100)).unwrap();
+    assert_eq!(machine.phase(), Phase::Idle);
+    // Whoever closes the card means it.
+    let mut machine = publishing();
+    machine.command(Command::Dismiss, at(9100)).unwrap();
+    assert_eq!(machine.phase(), Phase::Idle);
+    let mut machine = failed();
+    machine.command(Command::Expire, at(9100)).unwrap();
+    assert_eq!(machine.phase(), Phase::Idle);
+}
+
+#[test]
 fn a_published_link_is_copied_even_after_a_dismissal() {
     let link = || JobOutput {
         output: Some("https://x.test/1".into()),
