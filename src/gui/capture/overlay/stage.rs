@@ -827,10 +827,18 @@ impl Stage {
         }
     }
 
-    pub(super) fn bin_confirmed(&mut self, click: Click) {
+    pub(super) fn discard_confirmed(&mut self, click: Click) {
+        self.confirmed(click, Command::Discard);
+    }
+
+    pub(super) fn skip_confirmed(&mut self, click: Click) {
+        self.confirmed(click, Command::SkipBundle);
+    }
+
+    fn confirmed(&mut self, click: Click, command: Command) {
         let answers = |toolbar: &mut Toolbar| toolbar.answer(seconds(click.now_ns));
         if !click.double && self.toolbar.as_mut().is_some_and(answers) {
-            self.command(Command::Cancel);
+            self.command(command);
         }
     }
 
@@ -1908,8 +1916,8 @@ mod tests {
             stage.bin_pressed(Click::single(START + asked * MS));
             assert!(commands(&mut stage).is_empty());
             // No step came between to say that the time is up.
-            stage.bin_confirmed(Click::single(START + answered * MS));
-            assert_eq!(commands(&mut stage) == [Command::Cancel], discards);
+            stage.discard_confirmed(Click::single(START + answered * MS));
+            assert_eq!(commands(&mut stage) == [Command::Discard], discards);
         }
     }
 
@@ -1972,8 +1980,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(150));
             finger.down();
             finger.up();
-            assert_eq!(finger.commands(), [Command::Cancel], "{slip}");
+            assert_eq!(finger.commands(), [Command::Discard], "{slip}");
         }
+    }
+
+    /// Someone else stopped the recording while the bin was held down.
+    #[test]
+    fn a_discard_that_is_let_go_of_after_a_stop_asks_for_no_other_thing() {
+        let shared = Shared::new(recording(REGION));
+        let mut finger = Finger::on(&shared, "Discard recording");
+        finger.down();
+        finger.up();
+        std::thread::sleep(Duration::from_millis(550));
+        finger.down();
+        let mut processing = in_phase(Phase::Processing);
+        processing.actions.push(Action::Cancel);
+        say(&mut shared.borrow_mut(), processing, 1_000);
+        finger.up();
+        let asked = finger.commands();
+        assert!(asked.iter().all(|command| *command == Command::Discard));
     }
 
     /// What the button shows can change while the pointer is down, or after it
@@ -2221,7 +2246,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(550));
         shared.act(Stage::step_toolbar);
         click_on(&shared, "Press again to skip");
-        assert_eq!(commands(&mut shared.borrow_mut()), [Command::Cancel]);
+        assert_eq!(commands(&mut shared.borrow_mut()), [Command::SkipBundle]);
     }
 
     #[test]

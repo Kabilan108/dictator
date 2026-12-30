@@ -359,7 +359,9 @@ impl Door {
     /// for whatever is going on.
     pub fn command(&self, run: Option<Run>, command: Command, answer: Answer) {
         let does = match command {
-            Command::Stop { .. } | Command::Pause | Command::Cancel => Does::Pause(run),
+            Command::Stop { .. } | Command::Pause | Command::Cancel | Command::Discard => {
+                Does::Pause(run)
+            }
             Command::TogglePause => Does::Either(run),
             Command::Resume => Does::Resume,
             Command::ShowKeys { .. } => Does::Show(run),

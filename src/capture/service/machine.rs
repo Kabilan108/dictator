@@ -486,7 +486,7 @@ impl Machine {
             Command::TogglePause if self.phase() == Phase::Paused => Action::Resume,
             Command::TogglePause => Action::Pause,
             Command::Stop { .. } => Action::Stop,
-            Command::Cancel => Action::Cancel,
+            Command::Cancel | Command::Discard | Command::SkipBundle => Action::Cancel,
             Command::Dismiss | Command::Expire => Action::Dismiss,
             Command::Draw { .. } => Action::Draw,
             Command::Rename { .. } => Action::Rename,
@@ -516,7 +516,13 @@ impl Machine {
                 };
                 self.finish(after, None, at_ns)
             }
-            Command::Cancel => self.cancel(),
+            Command::Discard if !matches!(self.stage, Stage::Recording { .. }) => {
+                return Err("The recording was stopped before that, so it is kept".to_string());
+            }
+            Command::SkipBundle if self.phase() != Phase::Processing => {
+                return Err("There is no annotation to skip".to_string());
+            }
+            Command::Cancel | Command::Discard | Command::SkipBundle => self.cancel(),
             Command::Expire if self.outcome().is_some_and(Outcome::has_open_job) => {
                 return Err("A job of the recording is not over".to_string());
             }

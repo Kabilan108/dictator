@@ -80,6 +80,13 @@ pub enum Command {
         meeting: bool,
     },
     Cancel,
+    /// `Cancel`, but only of a recording that is still being made. The toolbar
+    /// asked about that, and it may have been stopped since.
+    #[serde(skip)]
+    Discard,
+    /// `Cancel`, but only of the bundle of a recording that has been stopped.
+    #[serde(skip)]
+    SkipBundle,
     Dismiss,
     /// The finished card's time is up. Dismisses as well, but not while a job
     /// runs or its failure waits to be seen, which the card may not have heard

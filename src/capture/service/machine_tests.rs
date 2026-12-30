@@ -716,6 +716,27 @@ fn a_recording_without_sound_is_not_handed_over() {
 }
 
 #[test]
+fn the_toolbars_discard_and_skip_do_only_what_they_said() {
+    let mut machine = recording(Preset::Annotate);
+    assert!(machine.command(Command::SkipBundle, at(4000)).is_err());
+    assert_eq!(machine.phase(), Phase::Recording);
+    machine.command(STOP, at(5000)).unwrap();
+    assert!(machine.command(Command::Discard, at(5100)).is_err());
+    let state = machine.state(0);
+    assert_eq!(state.phase, Phase::Processing);
+    assert!(
+        state.actions.contains(&Action::Cancel),
+        "nothing was given up"
+    );
+    let effects = machine.command(Command::SkipBundle, at(5200)).unwrap();
+    assert_eq!(effects, [Effect::SkipBundle]);
+
+    let mut machine = recording(Preset::Annotate);
+    let effects = machine.command(Command::Discard, at(5000)).unwrap();
+    assert_eq!(effects, [Effect::Discard]);
+}
+
+#[test]
 fn a_card_whose_time_is_up_leaves_an_open_job_alone() {
     let mut machine = publishing();
     assert!(machine.command(Command::Expire, at(9100)).is_err());

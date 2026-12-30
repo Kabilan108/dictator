@@ -556,7 +556,13 @@ impl Toolbar {
             let live = live.filter(|_| reading.can_give_up);
             Strip::default()
                 .gap(PAD_END)
-                .part(asking(p, look, self.asks(), "Press again to skip", live))
+                .part(asking(
+                    p,
+                    look,
+                    self.asks(),
+                    ("Press again to skip", Stage::skip_confirmed),
+                    live,
+                ))
                 .gap(GAP)
         } else {
             Strip::default().gap(PAD)
@@ -648,7 +654,13 @@ fn readable(p: Paint, color: InkColor) -> Color {
 
 /// A button that asks before it does something for good: the first press turns
 /// it into a red check in the same place.
-fn asking(p: Paint, look: Look, asks: bool, again: &str, live: Option<u64>) -> (f32, El) {
+fn asking(
+    p: Paint,
+    look: Look,
+    asks: bool,
+    (again, confirm): (&str, Act),
+    live: Option<u64>,
+) -> (f32, El) {
     let press = |act: Act| live.map(|run| Press::new(run, act));
     if !asks {
         return icon_button(p, look, press(Stage::bin_pressed));
@@ -662,7 +674,7 @@ fn asking(p: Paint, look: Look, asks: bool, again: &str, live: Option<u64>) -> (
     };
     // The press that asked would hide the label for as long as the pointer
     // stays, which is when it is needed.
-    let (width, button) = icon_button(p, look, press(Stage::bin_confirmed));
+    let (width, button) = icon_button(p, look, press(confirm));
     (width, button.help_open(live.is_some()))
 }
 
@@ -715,7 +727,13 @@ fn recording(p: Paint, reading: &Reading, asks: bool, live: Option<u64>) -> Stri
     };
     Strip::default()
         .gap(PAD_END)
-        .part(asking(p, bin, asks, "Press again to discard", live))
+        .part(asking(
+            p,
+            bin,
+            asks,
+            ("Press again to discard", Stage::discard_confirmed),
+            live,
+        ))
         .gap(GAP)
         .add(time_w, time.key("time"))
         .gap(GAP)
