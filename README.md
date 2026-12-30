@@ -109,8 +109,9 @@ the local acceptance checks and remaining platform limits.
 `dictator-capture`, in the same package as the desktop app, records the screen
 and lets you draw on it while you talk. When you stop, it writes a movie and a
 folder a coding agent can read: what you said, what you clicked, drew and
-switched to, and pictures of each moment. The summary goes to the clipboard,
-ready to paste.
+switched to, and pictures of each moment. These go to the clipboard: paste them
+into a chat, which gets the files, or into a terminal, which gets the summary
+and where the files are.
 
 It needs niri, `/dev/input` access for clicks and keys (the `input` group), and
 a GPU encoder for smooth recording: NVENC or VA-API, with x264 as the fallback.
@@ -126,35 +127,39 @@ dictator-capture stop
 
 | Preset | Microphone | Desktop sound | Afterwards |
 |---|---|---|---|
-| `annotate` | on | off | Movie, agent folder, summary on the clipboard |
+| `annotate` | on | off | Movie, agent folder, its files on the clipboard |
 | `record` | off | off | Movie |
 | `meeting` | on | on | Movie, handed to `meeting_command` |
 
 ### Drawing
 
-Hold Right Ctrl and drag to draw. Tap it to keep the pen on. Ink fades after a
+Hold Left Alt and drag to draw. Tap it to keep the pen on. Ink fades after a
 moment.
 
 | Key, while the pen is on | |
 |---|---|
-| `P` `A` `R` `N` | Pen, arrow, rectangle, numbered pin |
+| `Q` `W` `A` `R` | Pen, numbered pin, arrow, rectangle |
 | `1` to `5` | Colour |
-| `Ctrl+Z`, `C` | Undo, clear |
+| `Z` or `Ctrl+Z`, `C` | Undo, clear |
 | `Escape` | Put the pen away |
+
+The app's Settings change the draw key and each of these but Escape. So do
+`draw_key` and `drawing_keys` under `capture` in `config.json`.
 
 ### Shown keys
 
 Clicks always show. `--keys` decides about the keyboard: `off`, `shortcuts`
 (such as Ctrl+C, and named keys such as Escape), or `all`, which also shows what
 you type, **passwords included**. In `shortcuts`, anything that might be ordinary
-typing is left out, so a very quick shortcut can be missing. Locking the screen
+typing is left out, so a very quick shortcut can be missing. `dictator-capture
+show-keys` turns shortcuts off and on during a recording. Locking the screen
 pauses the recording.
 
 ### For agents
 
-`dictator-capture mcp` serves finished captures over MCP, and `dictator-capture
-skill` prints a guide for agents. `list`, `show`, `zoom` and `frames` do the same
-on the command line. None of them needs the service.
+`dictator-capture skill` prints a guide for agents. `list`, `show`, `zoom` and
+`frames` read finished captures on the command line, and `dictator-capture mcp`
+is an optional MCP server that does the same. None of them needs the service.
 
 ### With Home Manager
 

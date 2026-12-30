@@ -19,21 +19,19 @@ use super::jobs::{self, Failure};
 use super::journal::{Content, Entry, Journals, Reached};
 use super::lane::{Calls, Lane, Watchdog};
 use super::machine::{
-    After, Effect, Info, JobContext, JobId, JobOutput, Machine, NO_SOUND, Now, Recovered, Run,
-    UNFINISHED, sentences, tracks_in,
+    After, Copied, Effect, Info, JobContext, JobId, JobOutput, Machine, NO_SOUND, Now, Recovered,
+    Run, UNFINISHED, sentences, tracks_in,
 };
 use super::naming;
 use super::ports::{
-    Collected, InputSetup, Movie, Overlay, OverlaySetup, Parts, Picked, PipelineInput,
-    PipelineOutput, Recorder, Recording, RecordingSpec, Unrecovered,
+    Clip, Collected, InputSetup, Movie, Overlay, OverlaySetup, Parts, Picked, Pipeline,
+    PipelineInput, PipelineOutput, Recorder, Recording, RecordingSpec, Unrecovered,
 };
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::config::{Sources, Stamp};
-use crate::capture::input::LiveFeed;
+use crate::capture::input::{LiveFeed, Readable};
 use crate::capture::model::{Event, Session, Stroke};
-use crate::capture::protocol::{
-    CaptureResult, Command, ExportFormat, JobKind, Phase, Preset, Progress, State,
-};
+use crate::capture::protocol::{CaptureResult, Command, JobKind, Phase, Preset, Progress, State};
 
 /// How often a running recording's ink and events are saved.
 const CHECKPOINT: Duration = if cfg!(test) {
@@ -49,6 +47,8 @@ const LAST_CALL: Duration = Duration::from_secs(5);
 const SLOW_DISK_BYTES_PER_SECOND: u64 = 20_000_000;
 /// How long the overlay waits to hear about the clipboard.
 pub(super) const COPY_PATIENCE: Duration = Duration::from_secs(2);
+/// How long a bundle's files may take, with a zip to make for an old one.
+const GATHER_LIMIT: Duration = Duration::from_secs(20);
 /// How long a new recording waits for the last one's overlay to go.
 const CLEAR_LIMIT: Duration = Duration::from_secs(3);
 const MAX_RECOVERIES: u32 = 2;
@@ -99,6 +99,8 @@ pub(super) enum Msg {
     /// Whether the overlay has the pointer and keyboard, and whether the pen
     /// is on.
     Drawing(Run, bool, bool),
+    /// Whether the pointer is on the overlay's controls.
+    PointerTaken(Run, bool),
     Strokes(Run, Vec<Stroke>),
     Picked(Run, Result<Option<Picked>, String>),
     Started(Run, Result<Box<dyn Recording>, String>),
@@ -136,6 +138,7 @@ pub(super) enum Msg {
 pub(super) struct Listening {
     warnings: Vec<String>,
     feed: LiveFeed,
+    readable: Readable,
     /// Whether there is a collector.
     listens: bool,
 }
@@ -197,6 +200,7 @@ struct Active {
     /// The overlay is up, and every lock before that was heard of.
     settled: bool,
     listens: bool,
+    readable: Readable,
     /// Fires when the recording is over, for an overlay still opening.
     over: CancellationToken,
     strokes: Vec<Stroke>,
@@ -335,6 +339,7 @@ impl Engine {
 
     /// Sends the state when something changed or another second went by.
     fn announce(&mut self) {
+        self.look_at_keys();
         let state = self.machine.state(monotonic_ns());
         if is_news(self.last.as_ref(), &state) {
             (self.publish)(&state);
@@ -353,6 +358,12 @@ impl Engine {
                 });
             }
         }
+    }
+
+    fn look_at_keys(&mut self) {
+        let active = self.active.as_ref();
+        let readable = active.is_some_and(|active| active.readable.get());
+        self.machine.set_keys_readable(readable);
     }
 
     fn on_the_screen(&self, what: &'static str, task: impl FnOnce(&mut Scene) + Send + 'static) {
@@ -386,7 +397,7 @@ impl Engine {
         }
         match self.machine.phase() {
             Phase::Recording | Phase::Paused => self.checkpoint(),
-            Phase::Done => self.machine.check_movie(|path| path.is_file()),
+            Phase::Done | Phase::Idle => self.machine.check_movie(|path| path.is_file()),
             _ => {}
         }
     }
@@ -455,6 +466,7 @@ impl Engine {
                     let loaded = self.sources.load();
                     self.machine.configure(loaded.settings);
                 }
+                self.look_at_keys();
                 let asks_for_copy = command == Command::Copy;
                 let now = Now {
                     monotonic_ns: arrival.at_ns,
@@ -464,8 +476,8 @@ impl Engine {
                     // Whether it worked is known only once it is done.
                     Ok(effects) if asks_for_copy => {
                         for effect in effects {
-                            if let Effect::Copy { text, current } = effect {
-                                self.copy(text, current, Some(answer));
+                            if let Effect::Copy { what, current } = effect {
+                                self.copy(what, current, Some(answer));
                                 return;
                             }
                         }
@@ -490,6 +502,18 @@ impl Engine {
                 self.machine.set_drawing(pen);
                 Vec::new()
             }
+            Msg::PointerTaken(run, taken) if run == self.machine.run() => {
+                self.input.ears.call(
+                    "Telling the input of the pointer",
+                    self.limits.part,
+                    move |ears| {
+                        if let Some(collector) = ears.collector() {
+                            collector.set_pointer_taken(taken);
+                        }
+                    },
+                );
+                Vec::new()
+            }
             Msg::Strokes(run, strokes) if run == self.machine.run() => {
                 if let Some(active) = &mut self.active {
                     active.strokes = strokes;
@@ -498,7 +522,7 @@ impl Engine {
                 }
                 Vec::new()
             }
-            Msg::Drawing(..) | Msg::Strokes(..) => Vec::new(),
+            Msg::Drawing(..) | Msg::PointerTaken(..) | Msg::Strokes(..) => Vec::new(),
             Msg::Picked(run, picked) => {
                 self.workers -= 1;
                 self.machine.picked(run, picked)
@@ -638,12 +662,25 @@ impl Engine {
         result
     }
 
-    fn copy(&mut self, text: String, current: bool, answer: Option<Answer>) {
+    fn copy(&mut self, what: Copied, current: bool, answer: Option<Answer>) {
         let run = self.machine.run();
         let desktop = Arc::clone(&self.parts.desktop);
+        let pipeline = Arc::clone(&self.parts.pipeline);
         self.work(
             "capture-copy",
-            move || desktop.copy(&text),
+            move || {
+                desktop.copy(match what {
+                    Copied::Link(text) => Clip {
+                        text,
+                        ..Clip::default()
+                    },
+                    Copied::Bundle(folder) => gathered(pipeline, folder)?,
+                    Copied::Movie(movie) => Clip {
+                        text: movie.display().to_string(),
+                        files: vec![movie],
+                    },
+                })
+            },
             move |copied| Msg::Copied(run, current, copied, answer),
         );
     }
@@ -710,6 +747,19 @@ impl Engine {
                 }
                 self.if_presented("Changing the pen", move |scene| scene.overlay.draw(on));
             }
+            Effect::ShowKeys(keys) => {
+                self.input
+                    .ears
+                    .call("Changing the shown keys", self.limits.part, move |ears| {
+                        if let Some(collector) = ears.collector() {
+                            collector.show_keys(keys);
+                        }
+                    });
+                // Saved with the next checkpoint: it only says what was shown.
+                if let Some(entry) = &mut self.entry {
+                    entry.journal.spec.keys = keys;
+                }
+            }
             Effect::Finish {
                 after,
                 at_ns,
@@ -726,18 +776,13 @@ impl Engine {
                 }
             }
             Effect::Settle => self.settle(),
-            Effect::Job {
-                id,
-                kind,
-                format,
-                context,
-            } => self.job(id, kind, format, context),
-            Effect::Copy { text, current } => {
+            Effect::Job { id, kind, context } => self.job(id, kind, context),
+            Effect::Copy { what, current } => {
                 let ending = self.on_screen.as_ref().map(|state| state.phase) != Some(Phase::Done);
                 if current && ending {
                     self.awaits_copy = Some(Instant::now() + COPY_PATIENCE);
                 }
-                self.copy(text, current, None);
+                self.copy(what, current, None);
             }
             Effect::Rename { from, title } => {
                 let renamed = naming::rename_unique(&from, &title)
@@ -894,6 +939,7 @@ impl Engine {
                 pen: None,
                 settled: false,
                 listens: false,
+                readable: Readable::default(),
                 over: CancellationToken::new(),
                 strokes: Vec::new(),
                 checkpoint: Instant::now(),
@@ -980,6 +1026,7 @@ impl Engine {
                 let mut listening = Listening {
                     warnings: Vec::new(),
                     feed: LiveFeed::default(),
+                    readable: Readable::default(),
                     listens: false,
                 };
                 if reads && !over.is_cancelled() {
@@ -987,6 +1034,7 @@ impl Engine {
                         Ok(collector) => {
                             listening.feed = collector.feed();
                             listening.warnings = collector.warnings();
+                            listening.readable = collector.readable();
                             listening.listens = true;
                             ears.put_on(collector, &gate);
                         }
@@ -1013,6 +1061,7 @@ impl Engine {
             return;
         };
         active.listens = listening.listens;
+        active.readable = listening.readable;
         active.presented = true;
         let pen = active.pen.take();
         let over = active.over.clone();
@@ -1335,7 +1384,7 @@ impl Engine {
         Vec::new()
     }
 
-    fn job(&mut self, id: JobId, kind: JobKind, format: Option<ExportFormat>, context: JobContext) {
+    fn job(&mut self, id: JobId, kind: JobKind, context: JobContext) {
         let settings = self.sources.load().settings;
         let mut entry = None;
         if kind == JobKind::Meeting {
@@ -1353,19 +1402,11 @@ impl Engine {
                 }
             }
         }
-        let exporter = Arc::clone(&self.parts.exporter);
-        let cancel = self.closing.clone();
         let recording = context.recording.clone();
         self.work(
             "capture-job",
             move || {
                 let finished = match kind {
-                    JobKind::Export => jobs::export(
-                        exporter.as_ref(),
-                        &context,
-                        format.unwrap_or(ExportFormat::Webm),
-                        &cancel,
-                    ),
                     JobKind::Publish => {
                         jobs::publish(&settings.publish_command, &context, jobs::PUBLISH_LIMIT)
                     }
@@ -1552,6 +1593,7 @@ impl Engine {
                 // journal, because dropping the entry leaves it on disk.
                 Msg::Recovered(_)
                 | Msg::Drawing(..)
+                | Msg::PointerTaken(..)
                 | Msg::Strokes(..)
                 | Msg::Died(..)
                 | Msg::Locked(..)
@@ -1702,6 +1744,17 @@ impl Scene {
     }
 }
 
+/// A bundle's files, unless the disk they are on does not answer.
+fn gathered(pipeline: Arc<dyn Pipeline>, folder: PathBuf) -> Result<Clip, String> {
+    let (tell, told) = channel();
+    std::thread::Builder::new()
+        .name("capture-gather".into())
+        .spawn(move || tell.send(attempt(|| pipeline.clip(&folder))))
+        .map_err(|error| format!("No thread could be started: {error}"))?;
+    told.recv_timeout(GATHER_LIMIT)
+        .unwrap_or_else(|_| Err("its files could not be read in time".to_string()))
+}
+
 /// Runs a part's code; a panic in it is an error like any other.
 fn attempt<T>(step: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(step))
@@ -1726,7 +1779,7 @@ fn located(spec: &RecordingSpec, movie: Movie) -> Result<(Movie, PathBuf, u64), 
 /// Notes the bundle's folder before anything can be built in it.
 fn pipeline_input(
     entry: &mut Entry,
-    pipeline: &dyn super::ports::Pipeline,
+    pipeline: &dyn Pipeline,
     provider: Result<crate::utils::Config, String>,
 ) -> Result<PipelineInput, String> {
     let bundle = match &entry.journal.bundle {
@@ -1890,7 +1943,6 @@ fn recover(
         parts.pipeline.clear_unfinished(folder);
     }
     let mut bundle = None;
-    let mut clipboard = None;
     entry.journal.attempts += 1;
     let counted = entry.save();
     if entry.journal.after == After::Bundle {
@@ -1920,7 +1972,6 @@ fn recover(
         match built {
             Ok(output) => {
                 bundle = Some(output.bundle);
-                clipboard = Some(output.clipboard);
                 warnings.extend(output.warnings);
             }
             Err(_) if cancel.is_cancelled() => {
@@ -1970,7 +2021,6 @@ fn recover(
             url: None,
             warning: Some(sentences(&warnings)),
         },
-        clipboard,
         meeting,
         maybe_handed_off: entry.journal.reached == Reached::HandingOff,
     };

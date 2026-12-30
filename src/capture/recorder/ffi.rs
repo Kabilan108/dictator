@@ -199,11 +199,6 @@ impl Frame {
         unsafe { (*self.0).height as u32 }
     }
 
-    pub fn format(&self) -> c_int {
-        // SAFETY: the frame is valid.
-        unsafe { (*self.0).format }
-    }
-
     pub fn pts(&self) -> i64 {
         // SAFETY: the frame is valid.
         unsafe { (*self.0).pts }
@@ -419,94 +414,6 @@ impl Drop for Scaler {
     fn drop(&mut self) {
         // SAFETY: the context is ours.
         unsafe { ff::sws_free_context(&mut self.0) };
-    }
-}
-
-/// A filter graph with named `buffer@…` sources and one `buffersink@out`.
-pub(super) struct Graph(*mut ff::AVFilterGraph);
-
-impl Graph {
-    pub fn parse(description: &str) -> Result<Self> {
-        // SAFETY: plain allocation.
-        let graph = Self(unsafe { ff::avfilter_graph_alloc() });
-        if graph.0.is_null() {
-            bail!("out of memory for a filter graph");
-        }
-        let c_description = CString::new(description)?;
-        let (mut inputs, mut outputs) = (ptr::null_mut(), ptr::null_mut());
-        // SAFETY: the graph is ours; both lists are freed below.
-        let parsed = unsafe {
-            let code = ff::avfilter_graph_parse2(
-                graph.0,
-                c_description.as_ptr(),
-                &mut inputs,
-                &mut outputs,
-            );
-            ff::avfilter_inout_free(&mut inputs);
-            ff::avfilter_inout_free(&mut outputs);
-            code
-        };
-        check(parsed, "build a filter graph")?;
-        // SAFETY: the graph is ours and parsed.
-        check(
-            unsafe { ff::avfilter_graph_config(graph.0, ptr::null_mut()) },
-            "configure a filter graph",
-        )?;
-        Ok(graph)
-    }
-
-    fn filter(&self, name: &str) -> Result<*mut ff::AVFilterContext> {
-        let c_name = CString::new(name)?;
-        // SAFETY: the graph is valid and the name NUL-terminated.
-        let filter = unsafe { ff::avfilter_graph_get_filter(self.0, c_name.as_ptr()) };
-        if filter.is_null() {
-            bail!("the filter graph has no {name}");
-        }
-        Ok(filter)
-    }
-
-    /// Feeds a frame, or the end of input, to `source`.
-    pub fn push(&mut self, source: &str, frame: Option<&Frame>) -> Result<()> {
-        let source = self.filter(source)?;
-        let frame = frame.map_or(ptr::null_mut(), |frame| frame.0);
-        // SAFETY: KEEP_REF leaves the caller's reference alone.
-        check(
-            unsafe {
-                ff::av_buffersrc_add_frame_flags(
-                    source,
-                    frame,
-                    ff::AV_BUFFERSRC_FLAG_KEEP_REF as c_int,
-                )
-            },
-            "filter a frame",
-        )?;
-        Ok(())
-    }
-
-    /// The next filtered frame, or `None` until more input arrives.
-    pub fn pull(&mut self) -> Result<Option<Frame>> {
-        let sink = self.filter("buffersink@out")?;
-        let frame = Frame::new()?;
-        // SAFETY: the sink belongs to this graph and the frame is empty.
-        match unsafe { ff::av_buffersink_get_frame(sink, frame.0) } {
-            EAGAIN | ff::AVERROR_EOF => Ok(None),
-            code => {
-                check(code, "read a filtered frame")?;
-                Ok(Some(frame))
-            }
-        }
-    }
-
-    pub fn out_time_base(&self) -> Result<ff::AVRational> {
-        // SAFETY: the sink belongs to this graph.
-        Ok(unsafe { ff::av_buffersink_get_time_base(self.filter("buffersink@out")?) })
-    }
-}
-
-impl Drop for Graph {
-    fn drop(&mut self) {
-        // SAFETY: the graph is ours.
-        unsafe { ff::avfilter_graph_free(&mut self.0) };
     }
 }
 

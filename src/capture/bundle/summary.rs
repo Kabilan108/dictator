@@ -8,6 +8,8 @@
 use std::path::Path;
 
 use super::marks::{mark_label, numbered};
+use super::said::{TRANSCRIPT, transcript_markdown};
+use super::share::DETAILS;
 use super::text::{
     CLAUSE_GAP_MS, ends_clause, format_clock, join_words, name, normalized, one_line, quoted,
 };
@@ -57,31 +59,63 @@ impl Item {
     }
 }
 
-/// `summary.md`.
-pub fn summary_markdown(annotation: &Annotation, dir: &Path) -> String {
+/// `summary.md`, which goes to agents on other machines too, so it names what
+/// was sent along and no path on this one. `movie` is what the zip calls it.
+pub fn summary_markdown(annotation: &Annotation, movie: Option<&str>) -> String {
+    let mut pictures = String::new();
+    if !annotation.keyframes.is_empty() {
+        let sheet = with_sheet(annotation);
+        pictures = open_first(&format!("{sheet}the full-size frames/ in {DETAILS}"));
+    }
+    if let Some(movie) = movie {
+        pictures.push_str(&format!("The recording is {movie} in {DETAILS}.\n"));
+    }
+    if transcript_markdown(annotation).is_some() {
+        pictures.push_str(&format!(
+            "What was said, without the marks: {TRANSCRIPT}.\n"
+        ));
+    }
+    summary(annotation, &annotation.id, &pictures)
+}
+
+/// The summary for an agent on this machine, which can read the folder.
+pub fn local_summary(annotation: &Annotation, dir: &Path) -> String {
+    let mut pictures = String::new();
+    if !annotation.keyframes.is_empty() {
+        let sheet = with_sheet(annotation);
+        pictures = open_first(&format!("{sheet}frames/ in that folder"));
+    }
+    summary(annotation, &dir.display().to_string(), &pictures)
+}
+
+fn with_sheet(annotation: &Annotation) -> String {
+    match annotation.contact_sheet.as_str() {
+        "" => String::new(),
+        sheet => format!("{sheet} and "),
+    }
+}
+
+fn open_first(pictures: &str) -> String {
+    format!(
+        "Open {pictures} before changing anything: the marks and words only make sense on the \
+         images, which can show more than the text does.\n"
+    )
+}
+
+fn summary(annotation: &Annotation, place: &str, pictures: &str) -> String {
     let mut out = format!("[dictator-capture {}", format_clock(annotation.duration_ms));
     for part in [
-        quoted(&name(&annotation.title)),
-        header_target(&annotation.target),
-        dir.display().to_string(),
+        &quoted(&name(&annotation.title)),
+        &header_target(&annotation.target),
+        place,
     ] {
         if !part.is_empty() {
             out.push_str(" · ");
-            out.push_str(&part);
+            out.push_str(part);
         }
     }
     out.push_str("]\n");
-    if !annotation.keyframes.is_empty() {
-        let sheet = if annotation.contact_sheet.is_empty() {
-            String::new()
-        } else {
-            format!("{} and ", annotation.contact_sheet)
-        };
-        out.push_str(&format!(
-            "Open {sheet}frames/ in that folder before changing anything: the marks and words \
-             only make sense on the images, which can show more than the text does.\n"
-        ));
-    }
+    out.push_str(pictures);
     if let Some(crop) = &annotation.autocrop {
         out.push_str(&format!("Cropped to: {}\n", one_line(&crop.label, 200)));
     }
@@ -130,9 +164,9 @@ pub fn summary_markdown(annotation: &Annotation, dir: &Path) -> String {
     out
 }
 
-/// What the clipboard gets: the summary, then where to look closer.
+/// What a terminal gets: the summary, then where the files are on this machine.
 pub fn agent_text(annotation: &Annotation, dir: &Path) -> String {
-    let mut out = summary_markdown(annotation, dir);
+    let mut out = local_summary(annotation, dir);
     out.push('\n');
     let path = |name: &str| dir.join(name).display().to_string();
     if !annotation.contact_sheet.is_empty() {
@@ -157,12 +191,14 @@ pub fn agent_text(annotation: &Annotation, dir: &Path) -> String {
     if let Some(video) = &annotation.video {
         out.push_str(&format!("Video: {}\n", path(video)));
     }
+    if dir.join(TRANSCRIPT).is_file() {
+        out.push_str(&format!("What was said: {}\n", path(TRANSCRIPT)));
+    }
     // A time inside this capture, so the command works as it stands.
     let example = annotation.keyframes.last().map_or(0, |keyframe| keyframe.t);
     out.push_str(&format!(
         "Look closer with `dictator capture zoom {id} --at {at}` (a time, a phrase that was said, \
-         or --mark 2), or the dictator-capture MCP tools get_capture, zoom_capture and \
-         get_capture_frames with id {id}.\n",
+         or --mark 2).\n",
         id = annotation.id,
         at = format_clock(example)
     ));
@@ -753,7 +789,7 @@ mod tests {
     use crate::capture::model::{Button, Rect, Session, WindowEntry};
 
     fn bullets(annotation: &Annotation) -> Vec<String> {
-        summary_markdown(annotation, Path::new("/captures/x.capture"))
+        local_summary(annotation, Path::new("/captures/x.capture"))
             .lines()
             .skip_while(|line| !line.starts_with("- "))
             .map(str::to_owned)
@@ -763,7 +799,7 @@ mod tests {
     #[test]
     fn speech_sits_beside_what_was_drawn_and_done_as_it_was_said() {
         let annotation = fixture::annotation();
-        let summary = summary_markdown(&annotation, Path::new("/captures/x.capture"));
+        let summary = local_summary(&annotation, Path::new("/captures/x.capture"));
         assert_eq!(
             summary.lines().next(),
             Some(
@@ -792,17 +828,61 @@ mod tests {
 
     #[test]
     fn the_clipboard_says_where_everything_is() {
-        let text = fixture::clipboard();
-        let id = fixture::annotation().id;
+        let annotation = fixture::annotation();
+        let text = agent_text(&annotation, Path::new("/captures/x.capture"));
+        let id = &annotation.id;
         for part in [
             "/contact-sheet.png\n",
             "/frames/frame-01.png to frame-05.png; uncropped in frames-full/\n",
             "/recording.mp4\n",
             &format!("dictator capture zoom {id} --at 0:11`"),
-            "MCP tools get_capture, zoom_capture and get_capture_frames",
         ] {
             assert!(text.contains(part), "{part:?} is not in:\n{text}");
         }
+        assert!(
+            !text.contains("MCP") && !text.contains("get_capture"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_summary_that_is_sent_along_names_only_what_is_sent_along() {
+        let mut annotation = fixture::annotation();
+        let head = |annotation: &Annotation, movie| -> Vec<String> {
+            let summary = summary_markdown(annotation, movie);
+            assert!(!summary.contains("/captures"), "{summary}");
+            let head = summary.lines().take_while(|line| !line.starts_with("- "));
+            head.map(str::to_owned).collect()
+        };
+        let lines = head(&annotation, Some("recording.mp4"));
+        let id = &annotation.id;
+        assert_eq!(
+            lines[0],
+            format!("[dictator-capture 0:12 · “Settings review” · DP-1 1600×900 · {id}]")
+        );
+        assert!(
+            lines[1].starts_with(
+                "Open contact-sheet.png and the full-size frames/ in details.zip before"
+            )
+        );
+        assert_eq!(
+            lines[2..4],
+            [
+                "The recording is recording.mp4 in details.zip.",
+                "What was said, without the marks: transcript.md.",
+            ]
+        );
+
+        let without_movie = head(&annotation, None).join("\n");
+        assert!(!without_movie.contains("recording"), "{without_movie}");
+        annotation.keyframes.clear();
+        annotation.contact_sheet.clear();
+        annotation.transcript = Default::default();
+        let bare = head(&annotation, None).join("\n");
+        assert_eq!(
+            bare.matches(".md").count() + bare.matches(".zip").count(),
+            0
+        );
     }
 
     #[test]
@@ -826,7 +906,7 @@ mod tests {
         let text = bullets(&annotation).join("\n");
         assert!(text.contains("✎ 0:09 pin 1 at"), "{text}");
         annotation.keyframes.clear();
-        let text = summary_markdown(&annotation, Path::new("/x"));
+        let text = local_summary(&annotation, Path::new("/x"));
         assert_eq!(text.matches('✎').count(), 3, "{text}");
         assert!(text.contains("“move it up here.”"), "{text}");
     }

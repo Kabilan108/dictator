@@ -6,7 +6,7 @@ use super::super::fakes::{Act, Fakes};
 use super::super::{Options, Service};
 use super::*;
 use crate::capture::config::Sources;
-use crate::capture::protocol::CaptureResult;
+use crate::capture::protocol::{Action, CaptureResult};
 
 fn parse(line: &str) -> Commands {
     Cli::parse_from(line.split_whitespace()).command
@@ -170,6 +170,31 @@ fn start_starts_an_installed_service_and_waits_for_it() {
 }
 
 #[test]
+fn shown_keys_are_turned_on_off_and_over() {
+    let rig = Rig::new();
+    let remote = rig.remote("exit 1");
+    let fakes = Fakes::default();
+    fakes.script().readable.set(true);
+    let _service = rig.serve(&fakes);
+    output(&remote, "dictator-capture start --keys all").unwrap();
+    let keys = |remote: &Remote| remote.connect().unwrap().state().unwrap();
+    let deadline = Instant::now() + START_LIMIT;
+    while !keys(&remote).actions.contains(&Action::ShowKeys) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for (line, shown) in [
+        ("show-keys", KeyDisplay::Off),
+        ("show-keys", KeyDisplay::Shortcuts),
+        ("show-keys off", KeyDisplay::Off),
+        ("show-keys on", KeyDisplay::Shortcuts),
+    ] {
+        output(&remote, &format!("dictator-capture {line}")).unwrap();
+        assert_eq!(keys(&remote).keys, shown, "{line}");
+    }
+}
+
+#[test]
 fn following_ends_with_the_service() {
     let rig = Rig::new();
     let remote = rig.remote("exit 1");
@@ -195,6 +220,11 @@ fn following_ends_with_the_service() {
 fn a_status_reads_as_a_short_summary() {
     let mut state = State::default();
     assert_eq!(describe(&state), "idle\n");
+    state.last = Some(CaptureResult {
+        recording: "/rec/demo.mp4".into(),
+        ..CaptureResult::default()
+    });
+    assert_eq!(describe(&state), "idle\n  last recording: /rec/demo.mp4\n");
     state = State {
         phase: Phase::Done,
         title: "demo".into(),

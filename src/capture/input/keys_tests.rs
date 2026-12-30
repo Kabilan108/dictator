@@ -850,6 +850,13 @@ fn draw_key_names() {
     let codes = ["rightctrl", "KEY_RIGHTALT", "f1", "F12", "f24", "capslock"]
         .map(|name| DrawKey::parse(name).map(|key| key.0));
     assert_eq!(codes, [97, 100, 59, 88, 194, 58].map(Some));
+    let label = |name: &str| DrawKey::parse(name).unwrap().label();
+    assert_eq!(label("leftalt"), "Left Alt");
+    assert_eq!(label("menu"), "Menu");
+    for number in 1..=24 {
+        let name = format!("f{number}");
+        assert_eq!(label(&name), name.to_uppercase());
+    }
     for name in ["a", "space", "f0", "f25", "f", ""] {
         assert_eq!(DrawKey::parse(name), None, "{name}");
     }

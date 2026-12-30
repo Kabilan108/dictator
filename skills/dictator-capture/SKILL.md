@@ -13,18 +13,20 @@ already shows. If something is unclear, zoom in first.
 
 ## Look at the images first
 
-The marks and words only make sense on the images. With the `dictator-capture`
-MCP server connected:
+The marks and words only make sense on the images. A message can bring a capture
+in two ways:
 
-1. `get_capture` gives the summary and the contact sheet. Pass the id from the
-   `[dictator-capture …]` header, or `latest`.
-2. `zoom_capture` gives a sheet of frames around a time, a phrase that was said,
-   or a mark. Use it for motion, for anything between keyframes, and when you
-   can't tell what a mark points at.
-3. `get_capture_frames` gives keyframes or exact moments, larger.
-4. `list_captures` finds older captures.
+- As files: `summary.md`, `transcript.md` with only what was said,
+  `contact-sheet.png` with every keyframe, and
+  `details.zip` with the keyframes at full size in `frames/`, and the movie if it
+  is small enough. Open the contact sheet, then unpack the zip for whatever is
+  too small to read. The capture may be from another machine, so don't look for
+  it on yours unless `dictator` is there and knows its id.
+- As text with paths on this machine. Open the contact sheet it names.
 
-Without MCP, use the CLI and open the image files it prints:
+On the machine it was recorded on, these commands look closer. Take the id from
+the `[dictator-capture …]` header, or `latest`, and open the image files they
+print:
 
 ```sh
 dictator capture show latest                    # summary, then where the files are
@@ -35,8 +37,8 @@ dictator capture zoom <id> --mark 2 --frame 4   # around mark ② of keyframe #4
 dictator capture frames <id> --from 0:04 --to 0:06 --fps 4
 ```
 
-Every command but `skill` and `mcp` takes `--json`. `dictator-capture …` is the
-same program. With neither, read the folder: `contact-sheet.png`,
+`--json` works with each of them. `dictator-capture …` is the same program.
+Without it, read the folder: `contact-sheet.png`,
 `frames/frame-NN.png`, `summary.md`, and `annotation.json` for everything.
 
 ## Read the summary

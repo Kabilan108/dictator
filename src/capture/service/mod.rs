@@ -11,7 +11,8 @@
 //! - [`ui`]: the channel to the overlay and picker on the main thread
 //! - `socket`, [`client`], [`cli`]: how everyone else talks to it
 //! - [`journal`]: what survives a crash
-//! - [`jobs`]: exports and the publish and meeting commands
+//! - `clipboard`: offering files and text on the Wayland clipboard
+//! - [`jobs`]: the publish and meeting commands
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -44,6 +45,7 @@ use crate::ipc::unix_socket::ensure_private_socket_parent;
 
 pub mod cli;
 pub mod client;
+mod clipboard;
 pub mod desktop;
 mod engine;
 mod gate;
@@ -119,6 +121,13 @@ impl ServiceHandle {
     /// Neither comes back through `Overlay::draw`.
     pub fn set_drawing(&self, active: bool, pen: bool) {
         self.door.send(Msg::Drawing(self.run, active, pen));
+    }
+
+    /// The pointer went onto the overlay's own controls, or left them. Until it
+    /// leaves, its buttons, wheel and drags are not recorded as the app's. The
+    /// keyboard is not affected.
+    pub fn set_pointer_taken(&self, taken: bool) {
+        self.door.send(Msg::PointerTaken(self.run, taken));
     }
 
     /// Every stroke of the recording so far, sent whenever one is finished,

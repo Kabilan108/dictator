@@ -86,7 +86,7 @@ struct Session {
 }
 
 /// The session's compositor.
-pub(super) fn display_path() -> Option<PathBuf> {
+pub(in crate::capture) fn display_path() -> Option<PathBuf> {
     let display = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY")?);
     if display.is_absolute() {
         return Some(display);

@@ -12,8 +12,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use super::client::Client;
 use crate::capture::agent::cli::AgentCommand;
 use crate::capture::protocol::{
-    Command, ExportFormat, JobKind, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest,
-    State, TargetKind, default_socket_path,
+    Command, JobKind, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest, State,
+    TargetKind, default_socket_path,
 };
 
 pub const UNIT: &str = "dictator-capture.service";
@@ -67,10 +67,13 @@ enum Commands {
         /// toggles when left out
         state: Option<Switch>,
     },
+    /// show shortcuts in this recording, or stop showing them
+    ShowKeys {
+        /// toggles when left out
+        state: Option<Switch>,
+    },
     /// rename the finished recording
     Rename { title: String },
-    /// convert the finished recording
-    Export { format: Format },
     /// run the publish command on the finished recording
     Publish,
     /// hand the finished recording to the meeting command, or try again
@@ -145,12 +148,6 @@ enum KeysArg {
     Off,
     Shortcuts,
     All,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Format {
-    Gif,
-    Webm,
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -296,13 +293,21 @@ fn control(service: &Remote, command: Commands, out: &mut dyn Write) -> Result<(
         Commands::Draw { state } => Command::Draw {
             on: state.map(|state| state == Switch::On),
         },
+        Commands::ShowKeys { state } => {
+            let mut client = service.connect()?;
+            let on = match state {
+                Some(state) => state == Switch::On,
+                None => client.state()?.keys == KeyDisplay::Off,
+            };
+            return client.send(Command::ShowKeys {
+                keys: if on {
+                    KeyDisplay::Shortcuts
+                } else {
+                    KeyDisplay::Off
+                },
+            });
+        }
         Commands::Rename { title } => Command::Rename { title },
-        Commands::Export { format } => Command::Export {
-            format: match format {
-                Format::Gif => ExportFormat::Gif,
-                Format::Webm => ExportFormat::Webm,
-            },
-        },
         Commands::Publish => Command::Publish,
         Commands::Meeting => Command::Meeting,
         Commands::Copy => Command::Copy,
@@ -340,7 +345,14 @@ fn describe(state: &State) -> String {
     let phase = match state.phase {
         Phase::Idle => {
             let notice = state.error.as_ref();
-            return notice.map_or("idle\n".into(), |notice| format!("idle  {notice}\n"));
+            let last = state.last.as_ref();
+            return format!(
+                "idle{}\n{}",
+                notice.map_or(String::new(), |notice| format!("  {notice}")),
+                last.map_or(String::new(), |last| {
+                    format!("  last recording: {}\n", last.recording.display())
+                })
+            );
         }
         Phase::Selecting => "choosing what to record",
         Phase::Recording => "recording",
@@ -383,7 +395,6 @@ fn describe(state: &State) -> String {
     }
     if let Some(job) = &state.job {
         let kind = match job.kind {
-            JobKind::Export => "export",
             JobKind::Publish => "publish",
             JobKind::Meeting => "meeting",
         };

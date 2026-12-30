@@ -196,12 +196,11 @@
                   } \
                   --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
                 wrapProgram $out/bin/dictator-osd --prefix LD_LIBRARY_PATH : ${guiLibraryPath}
-                # A suffix, so a session's own wl-copy or xdg-open is used first.
+                # A suffix, so a session's own xdg-open is used first.
                 wrapProgram $out/bin/dictator-capture \
                   --suffix PATH : ${
                     lib.makeBinPath [
                       pkgs.pulseaudio
-                      pkgs.wl-clipboard
                       pkgs.xdg-utils
                     ]
                   } \

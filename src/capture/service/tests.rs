@@ -13,7 +13,7 @@ use super::fakes::{Act, Fakes, Script, quick_dir, stroke};
 use super::*;
 use crate::capture::clock::monotonic_ns;
 use crate::capture::protocol::{
-    Action, ExportFormat, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest, State,
+    Action, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest, State,
 };
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -168,7 +168,9 @@ fn an_annotation_goes_from_start_to_a_copied_bundle() {
     assert!(warning.contains("There is no transcript"), "{warning}");
 
     let script = fakes.script();
-    assert_eq!(script.clipboard, "summary");
+    assert_eq!(script.clipboard.text, "summary");
+    let files = [result.bundle.unwrap().join("summary.md")];
+    assert_eq!(script.clipboard.files, files);
     assert!(!script.had_provider);
     let session = script.session.as_ref().unwrap();
     assert_eq!(session.strokes, [stroke()]);
@@ -375,8 +377,8 @@ fn a_meeting_reads_no_keys_and_runs_its_command() {
 }
 
 #[test]
-fn a_finished_recording_can_be_renamed_exported_and_opened() {
-    let fakes = scripted(|script| script.export = Act::Fail);
+fn a_finished_recording_can_be_renamed_published_and_opened() {
+    let fakes = Fakes::default();
     let (rig, _service, mut client) = recording(Preset::Record, &fakes);
     client.send(STOP).unwrap();
     wait_phase(&mut client, Phase::Done);
@@ -396,34 +398,31 @@ fn a_finished_recording_can_be_renamed_exported_and_opened() {
     client.send(Command::OpenFolder).unwrap();
     assert!(fakes.called(&format!("open {}", rig.path("rec").display())));
 
+    let offers = |state: &State| state.actions.contains(&Action::Publish);
+    assert!(!offers(&rig.client().state().unwrap()));
+    let publish_with = |script: &str| {
+        let command = json!(["/bin/sh", "-c", script]);
+        let settings = json!({"version": 1, "capture": {"publish_command": command}});
+        std::fs::write(rig.path("runtime.json"), settings.to_string()).unwrap();
+    };
+    publish_with("exit 1");
+    wait_for(&mut client, "the new command is noticed", offers);
     let job = |client: &mut Client, phase: JobPhase| {
         wait_for(
             client,
-            "the export ends",
+            "the job ends",
             |state| matches!(&state.job, Some(job) if job.phase == phase),
         )
     };
-    let format = ExportFormat::Gif;
-    client.send(Command::Export { format }).unwrap();
+    client.send(Command::Publish).unwrap();
     let state = job(&mut client, JobPhase::Error);
-    assert!(
-        state.actions.contains(&Action::Export),
-        "it can be tried again"
-    );
-    fakes.script().export = Act::Succeed;
-    client.send(Command::Export { format }).unwrap();
-    job(&mut client, JobPhase::Done);
-    assert!(rig.path("rec/a b.gif").is_file());
+    assert!(offers(&state), "it can be tried again");
+    publish_with("echo https://x.test/a");
+    client.send(Command::Publish).unwrap();
+    let state = job(&mut client, JobPhase::Done);
+    let url = state.result.unwrap().url;
+    assert_eq!(url.as_deref(), Some("https://x.test/a"));
 
-    assert!(!state.actions.contains(&Action::Publish));
-    std::fs::write(
-        rig.path("runtime.json"),
-        json!({"version": 1, "capture": {"publish_command": ["true"]}}).to_string(),
-    )
-    .unwrap();
-    wait_for(&mut client, "the new command is noticed", |state| {
-        state.actions.contains(&Action::Publish)
-    });
     std::fs::remove_file(&renamed).unwrap();
     wait_for(&mut client, "the missing file is noticed", |state| {
         !state.actions.contains(&Action::Open)
@@ -478,6 +477,56 @@ fn what_the_overlay_reports_never_comes_back_to_it() {
         before,
         "it belongs to the old recording"
     );
+}
+
+#[test]
+fn shown_keys_are_offered_while_they_can_be_read_and_a_change_reaches_the_input() {
+    let fakes = Fakes::default();
+    let (rig, _service, mut client) = recording(Preset::Record, &fakes);
+    let show = |keys| Command::ShowKeys { keys };
+    let error = client.send(show(KeyDisplay::Off)).unwrap_err();
+    assert!(error.to_string().contains("cannot be read"), "{error}");
+    let offers = |state: &State| state.actions.contains(&Action::ShowKeys);
+    fakes.script().readable.set(true);
+    wait_for(&mut client, "the keyboard is noticed", offers);
+
+    client.send(show(KeyDisplay::Off)).unwrap();
+    assert_eq!(rig.client().state().unwrap().keys, KeyDisplay::Off);
+    client.send(Command::Pause).unwrap();
+    client.send(show(KeyDisplay::Shortcuts)).unwrap();
+    assert_eq!(rig.client().state().unwrap().keys, KeyDisplay::Shortcuts);
+    eventually("the input hears of both", || {
+        let calls = fakes.script().calls.clone();
+        let shown = calls.iter().filter(|call| call.starts_with("input shows"));
+        shown.eq(["input shows Off", "input shows Shortcuts"])
+    });
+    fakes.script().readable.set(false);
+    wait_for(&mut client, "the keyboard is gone", |state| !offers(state));
+}
+
+#[test]
+fn a_pointer_taken_by_the_overlay_reaches_the_input_of_its_own_recording() {
+    let fakes = Fakes::default();
+    let (_rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    let first = fakes.script().overlay_handle.clone().unwrap();
+    first.set_pointer_taken(true);
+    first.set_pointer_taken(false);
+    let told = |fakes: &Fakes| -> Vec<String> {
+        let calls = fakes.script().calls.clone();
+        let about = |call: &String| call.starts_with("input pointer");
+        calls.into_iter().filter(about).collect()
+    };
+    let both = ["input pointer taken true", "input pointer taken false"];
+    eventually("the input hears of both", || told(&fakes) == both);
+    assert!(!fakes.called("input drawing true"));
+
+    client.send(Command::Cancel).unwrap();
+    wait_phase(&mut client, Phase::Idle);
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    first.set_pointer_taken(true);
+    client.send(Command::Pause).unwrap();
+    assert_eq!(told(&fakes), both, "it belongs to the old recording");
 }
 
 #[test]
@@ -650,7 +699,11 @@ fn sigterm_finishes_the_movie_and_the_next_start_builds_the_bundle() {
     assert!(result.bundle.is_some());
     assert!(result.warning.unwrap().starts_with("Finished after"));
     assert_eq!(fakes.script().session.as_ref().unwrap().strokes, [stroke()]);
-    assert_eq!(fakes.script().clipboard, "", "nobody asked for it just now");
+    assert_eq!(
+        fakes.script().clipboard.text,
+        "",
+        "nobody asked for it just now"
+    );
     assert_eq!(rig.journals(), 0);
 }
 
@@ -1197,7 +1250,7 @@ fn a_crash_during_a_hand_off_leaves_it_unknown() {
     let _service = rig.serve(&Fakes::default());
     let state = wait_phase(&mut rig.client(), Phase::Done);
     assert!(!state.actions.contains(&Action::Meeting));
-    assert!(state.actions.contains(&Action::Export));
+    assert!(state.actions.contains(&Action::Rename));
     let warning = state.result.unwrap().warning.unwrap();
     assert!(
         warning.contains("may already have been handed"),
@@ -1506,9 +1559,7 @@ fn a_bundle_that_was_finished_before_the_crash_is_not_built_twice() {
     assert!(state.result.unwrap().bundle.is_some());
     assert!(!fakes.called("pipeline") && !fakes.called("allocate"));
     client.send(Command::Copy).unwrap();
-    eventually("the text is copied", || {
-        fakes.script().clipboard == "finished before"
-    });
+    assert_eq!(fakes.script().clipboard.text, "summary");
 }
 
 #[test]

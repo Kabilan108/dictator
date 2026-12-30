@@ -114,7 +114,9 @@ the recording.
 
 After `dismiss`, `idle` carries `last`: the finished recording's `result`, until
 the next recording ends or the service does. `copy`, `open` and `open_folder`
-still work on it and are listed in `actions`.
+still work on it and are listed in `actions`. Starting puts a finished recording
+aside as `dismiss` does, and one that is cancelled, fails or leaves nothing does
+not take its place.
 
 `idle` carries `error` as well when the last recording left nothing because it
 was paused from beginning to end. That is an ending, not a failure; the next
@@ -165,8 +167,10 @@ files 0600:
 
 ```text
 annotation.json     {"formatVersion":1,"annotation":{…}}, renamed into place last
-summary.md          what the clipboard text is built from
+summary.md          what was said and done, for an agent anywhere
 contact-sheet.png   every keyframe in order, numbered
+transcript.md       only what was said, when anything was
+details.zip         frames/ and, up to 40 MB, recording.mp4, for the clipboard
 frames/             keyframes, cropped when auto-crop applies
 frames-full/        uncropped keyframes, only when cropped
 recording.mp4
@@ -193,7 +197,8 @@ sheet inline as an image, and the bundle path. Dictator must match that:
   that takes the files does not see the text. The summary in the files names
   only what is in them, never a path on this machine.
 - A plain movie copies the movie's file and its path the same way.
-- MCP over stdio (`dictator-capture mcp`): `list_captures`, `get_capture`
+- MCP over stdio (`dictator-capture mcp`), which is optional and which no text an
+  agent gets mentions: `list_captures`, `get_capture`
   (summary and contact sheet as image content), `zoom_capture` (a sheet around
   a time, phrase or mark, as image content), `get_capture_frames`.
 - A skill that says how to read a bundle, with a CLI fallback.

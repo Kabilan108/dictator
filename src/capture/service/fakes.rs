@@ -10,9 +10,9 @@ use tokio_util::sync::CancellationToken;
 use super::ServiceHandle;
 use super::ports::*;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
-use crate::capture::input::{Cutoff, LiveFeed};
+use crate::capture::input::{Cutoff, LiveFeed, Readable};
 use crate::capture::model::{Event, Rect, Session, Stroke, StrokePoint, Target, TargetMode};
-use crate::capture::protocol::{ExportFormat, Phase, Progress, State};
+use crate::capture::protocol::{KeyDisplay, Phase, Progress, State};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Act {
@@ -68,17 +68,17 @@ pub struct Script {
     pub cutoff: Cutoff,
     pub input: Act,
     pub input_warnings: Vec<String>,
+    pub readable: Readable,
     pub pipeline: Act,
     /// Whether an earlier process had published the bundle.
     pub bundle_finished: bool,
-    pub export: Act,
     pub copy: Act,
     pub copy_takes: Duration,
     /// What was asked of the parts, in order.
     pub calls: Vec<String>,
     pub session: Option<Session>,
     pub had_provider: bool,
-    pub clipboard: String,
+    pub clipboard: Clip,
     pub on_death: Option<OnDeath>,
     pub overlay_handle: Option<ServiceHandle>,
     pub phases: Vec<Phase>,
@@ -172,7 +172,6 @@ impl Fakes {
             input: part.clone(),
             overlay: part.clone(),
             pipeline: part.clone(),
-            exporter: part.clone(),
             desktop: part,
         }
     }
@@ -431,6 +430,18 @@ impl Collecting for Fakes {
         self.call(format!("input drawing {on}"));
     }
 
+    fn set_pointer_taken(&self, taken: bool) {
+        self.call(format!("input pointer taken {taken}"));
+    }
+
+    fn show_keys(&self, keys: KeyDisplay) {
+        self.call(format!("input shows {keys:?}"));
+    }
+
+    fn readable(&self) -> Readable {
+        self.script().readable.clone()
+    }
+
     fn so_far(&self, _clock: &CaptureClock) -> Collected {
         collected()
     }
@@ -528,8 +539,14 @@ impl Pipeline for Fakes {
     fn finished(&self, folder: &Path) -> Option<PipelineOutput> {
         self.script().bundle_finished.then(|| PipelineOutput {
             bundle: folder.to_path_buf(),
-            clipboard: "finished before".into(),
             warnings: Vec::new(),
+        })
+    }
+
+    fn clip(&self, folder: &Path) -> Result<Clip, String> {
+        Ok(Clip {
+            text: "summary".into(),
+            files: vec![folder.join("summary.md")],
         })
     }
 
@@ -553,28 +570,13 @@ impl Pipeline for Fakes {
         self.call("pipeline");
         Ok(PipelineOutput {
             bundle: input.bundle,
-            clipboard: "summary".into(),
             warnings: Vec::new(),
         })
     }
 }
 
-impl Exporter for Fakes {
-    fn export(
-        &self,
-        _movie: &Path,
-        output: &Path,
-        _format: ExportFormat,
-        cancel: &CancellationToken,
-    ) -> Result<(), String> {
-        let how = self.script().export;
-        act(how, "export", Some(cancel))?;
-        std::fs::write(output, "gif").map_err(|error| error.to_string())
-    }
-}
-
 impl Desktop for Fakes {
-    fn copy(&self, text: &str) -> Result<(), String> {
+    fn copy(&self, clip: Clip) -> Result<(), String> {
         self.block();
         let (how, takes) = {
             let script = self.script();
@@ -582,7 +584,7 @@ impl Desktop for Fakes {
         };
         std::thread::sleep(takes);
         act(how, "copy", None)?;
-        self.script().clipboard = text.to_string();
+        self.script().clipboard = clip;
         Ok(())
     }
 

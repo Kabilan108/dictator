@@ -232,6 +232,263 @@ fn a_modifier_held_across_a_pause_counts_for_nothing() {
     assert_eq!(bench.live_keys(), ["Ctrl+C"]);
 }
 
+impl Bench {
+    fn show_keys(&self, display: KeyDisplay, ms: u64) {
+        self.act(|core| core.show_keys(display, ms * MS));
+    }
+}
+
+#[test]
+fn a_modifier_from_before_shortcuts_were_turned_on_makes_none() {
+    let mut bench = Bench::new(KeyDisplay::Off);
+    bench.key(CTRL, Motion::Press, 10);
+    bench.show_keys(KeyDisplay::Shortcuts, 50);
+    bench.tap(C, 100);
+    bench.look(200);
+    assert!(bench.live_keys().is_empty());
+    bench.key(CTRL, Motion::Release, 210);
+    bench.key(CTRL, Motion::Press, 220);
+    bench.tap(C, 300);
+    bench.look(400);
+    assert_eq!(bench.live_keys(), ["Ctrl+C"]);
+}
+
+/// They were pressed before the change and are read after it.
+#[test]
+fn keys_still_on_their_way_at_a_change_show_in_neither_direction() {
+    use KeyDisplay::{All, Off, Shortcuts};
+    for (before, after) in [(Off, Shortcuts), (Shortcuts, Off), (All, Off)] {
+        let mut bench = Bench::new(before);
+        bench.show_keys(after, 100);
+        for (code, ms) in [(CTRL, 60), (C, 80), (ENTER, 90), (ENTER, 101)] {
+            bench.key(code, Motion::Press, ms);
+        }
+        bench.look(400);
+        assert!(bench.live_keys().is_empty(), "{before:?} to {after:?}");
+        assert_eq!(key_texts(&bench.finish(&CaptureClock::new(0))), [""; 0]);
+    }
+}
+
+#[test]
+fn a_shortcut_that_waits_when_keys_are_turned_off_is_dropped() {
+    for (turned_off, shown) in [(false, vec!["Ctrl+C"]), (true, vec![])] {
+        let mut bench = Bench::new(KeyDisplay::Shortcuts);
+        let outside = Outside::default();
+        outside.down.replace(vec![(1, vec![CTRL])]);
+        let look = |bench: &mut Bench, ms: u64| {
+            outside.now.set(ms * MS);
+            let mut batch = Batch::default();
+            bench.reader.take(&mut batch, ms * MS, &outside);
+        };
+        bench.key(CTRL, Motion::Press, 10);
+        bench.key(C, Motion::Press, 100);
+        look(&mut bench, 140);
+        assert_eq!(outside.asked.get(), 1, "niri was asked");
+        if turned_off {
+            bench.show_keys(KeyDisplay::Off, 145);
+        }
+        bench.act(|core| core.answered = 1);
+        look(&mut bench, 160);
+        look(&mut bench, 170);
+        assert_eq!(bench.live_keys(), shown);
+        assert_eq!(key_texts(&bench.finish(&CaptureClock::new(0))), shown);
+    }
+}
+
+#[test]
+fn off_and_on_again_at_once_forgets_what_was_held_and_what_waited() {
+    let mut bench = Bench::new(KeyDisplay::Shortcuts);
+    bench.key(CTRL, Motion::Press, 10);
+    bench.key(C, Motion::Press, 100);
+    // The reader gets to run only after both.
+    bench.show_keys(KeyDisplay::Off, 110);
+    bench.show_keys(KeyDisplay::Shortcuts, 111);
+    bench.look(200);
+    bench.tap(A, 210);
+    bench.look(400);
+    assert!(bench.live_keys().is_empty());
+
+    bench.show_keys(KeyDisplay::Off, 500);
+    bench.show_keys(KeyDisplay::Shortcuts, 510);
+    bench.show_keys(KeyDisplay::Off, 520);
+    bench.key(CTRL, Motion::Press, 530);
+    bench.tap(C, 600);
+    bench.look(700);
+    assert!(bench.live_keys().is_empty());
+}
+
+#[test]
+fn a_change_during_a_pause_holds_once_it_goes_on() {
+    for (before, after, shown) in [
+        (KeyDisplay::Off, KeyDisplay::Shortcuts, vec!["Ctrl+C"]),
+        (KeyDisplay::Shortcuts, KeyDisplay::Off, vec![]),
+        (KeyDisplay::All, KeyDisplay::Off, vec![]),
+    ] {
+        let mut bench = Bench::new(before);
+        bench.act(|core| core.pause(50 * MS));
+        bench.feed.drain();
+        bench.show_keys(after, 60);
+        bench.key(CTRL, Motion::Press, 70);
+        bench.tap(C, 80);
+        bench.act(|core| core.resume(100 * MS));
+        bench.tap(C, 120);
+        bench.look(200);
+        assert!(bench.live_keys().is_empty(), "nothing from the pause");
+        bench.key(CTRL, Motion::Press, 220);
+        bench.tap(C, 300);
+        bench.look(400);
+        assert_eq!(bench.live_keys(), shown, "{before:?} to {after:?}");
+    }
+}
+
+#[test]
+fn a_held_draw_key_outlasts_a_change_and_one_key_read_before_still_cancels_it() {
+    let mut bench = Bench::new(KeyDisplay::Off);
+    bench.key(RIGHT_CTRL, Motion::Press, 10);
+    bench.show_keys(KeyDisplay::Shortcuts, 300);
+    bench.show_keys(KeyDisplay::Off, 400);
+    bench.key(RIGHT_CTRL, Motion::Release, 900);
+    let live = |bench: &Bench| {
+        let live = bench.feed.drain().into_iter();
+        let live = live.filter(|live| !matches!(live, Live::Keys(_)));
+        live.collect::<Vec<_>>()
+    };
+    assert_eq!(live(&bench), [draw_key(true, 10), draw_key(false, 900)]);
+
+    // What the reader has when keys are turned off loses its name only.
+    let mut bench = Bench::new(KeyDisplay::Shortcuts);
+    bench.key(RIGHT_CTRL, Motion::Press, 10);
+    let press = Input::Key(KeyInput {
+        device: 1,
+        code: A,
+        motion: Motion::Press,
+        at_ns: 60 * MS,
+    });
+    bench.read(press, 60 * MS);
+    bench.show_keys(KeyDisplay::Off, 61);
+    let named = |core: &mut Core| {
+        let waiting = core.waiting.iter();
+        let mut keys = waiting.filter(|(_, waiting)| {
+            matches!(waiting, Waiting::Input(Input::Key(key)) if key.code != RIGHT_CTRL)
+        });
+        keys.next().is_some()
+    };
+    assert!(!bench.act(named), "it waits without its name");
+    bench.look(100);
+    assert_eq!(live(&bench), [draw_key(true, 10), cancelled(60)]);
+}
+
+#[test]
+fn typed_text_shown_before_keys_are_turned_off_stays_and_ends_there() {
+    let mut bench = Bench::new(KeyDisplay::All);
+    bench.tap(C, 10);
+    bench.look(100);
+    bench.show_keys(KeyDisplay::Off, 200);
+    bench.tap(A, 250);
+    bench.show_keys(KeyDisplay::Shortcuts, 300);
+    bench.key(CTRL, Motion::Press, 320);
+    bench.tap(C, 400);
+    bench.look(500);
+    let collected = bench.finish(&CaptureClock::new(0));
+    assert_eq!(key_texts(&collected), ["c", "Ctrl+C"]);
+}
+
+#[test]
+fn what_keys_could_not_show_is_said_whenever_they_were_wanted() {
+    let mut bench = Bench::with(KeyDisplay::Off, Err("No keymap".into()));
+    let warnings = |bench: &Bench| lock(&bench.core).warnings();
+    assert_eq!(warnings(&bench), ["No keymap, so the draw key is off."]);
+    bench.show_keys(KeyDisplay::Shortcuts, 10);
+    let both = "No keymap, so keys stay hidden and the draw key is off.";
+    assert_eq!(warnings(&bench), [both]);
+    bench.show_keys(KeyDisplay::Off, 20);
+    assert_eq!(warnings(&bench), [both], "for a while they were");
+
+    let ok = Ok(announced("us", "", ""));
+    bench.act(|core| core.keymap_changed(ok, 30 * MS));
+    let mut unseen = Batch {
+        unseen: true,
+        ..Batch::default()
+    };
+    bench.reader.take(&mut unseen, 40 * MS, &Calm);
+    let [warning] = &warnings(&bench)[..] else {
+        panic!("{:?}", warnings(&bench));
+    };
+    assert!(warning.contains("shortcuts stay hidden"), "{warning}");
+}
+
+#[test]
+fn keys_can_be_shown_while_a_keyboard_counts_and_its_keymap_is_known() {
+    let mut bench = Bench::with(KeyDisplay::Off, Err("No keymap".into()));
+    let readable = lock(&bench.core).readable.clone();
+    let look = |bench: &mut Bench, keyboard| {
+        let mut batch = Batch {
+            keyboard,
+            ..Batch::default()
+        };
+        bench.reader.take(&mut batch, 10 * MS, &Calm);
+        readable.get()
+    };
+    assert!(!look(&mut bench, true));
+    bench.act(|core| core.keymap_changed(Ok(announced("us", "", "")), 0));
+    assert!(look(&mut bench, true));
+    assert!(!look(&mut bench, false));
+}
+
+#[test]
+fn a_pointer_on_the_toolbar_is_not_the_apps_but_the_keyboard_is() {
+    let mut bench = Bench::new(KeyDisplay::Shortcuts);
+    let button = |pressed, ms: u64| Input::Button {
+        button: Button::Left,
+        pressed,
+        touchpad: false,
+        at_ns: ms * MS,
+    };
+    let wheel = |ms: u64| Input::Wheel {
+        dx: 0.0,
+        dy: 1.0,
+        touchpad: false,
+        at_ns: ms * MS,
+    };
+    bench.act(|core| core.pointer_moved(Some((200, 200)), 5 * MS));
+    bench.click(20);
+    // Ctrl is held across all of it.
+    bench.key(CTRL, Motion::Press, 40);
+    bench.send(button(true, 50), 50 * MS);
+    bench.act(|core| core.set_pointer_taken(true, 60 * MS));
+    bench.send(button(false, 70), 70 * MS);
+    bench.feed.drain();
+    bench.click(100);
+    bench.send(wheel(120), 120 * MS);
+    bench.tap(C, 200);
+    bench.look(300);
+    let live = bench.feed.drain();
+    assert!(!live.iter().any(|l| matches!(l, Live::Button { .. })));
+    assert!(
+        live.iter()
+            .any(|l| matches!(l, Live::Keys(i) if i.text == "Ctrl+C"))
+    );
+
+    // Pressed on the toolbar and let go beside it, and read late.
+    bench.send(button(true, 310), 310 * MS);
+    bench.act(|core| core.set_pointer_taken(false, 320 * MS));
+    bench.send(button(false, 330), 330 * MS);
+    bench.send(wheel(315), 335 * MS);
+    bench.tap(C, 400);
+    bench.click(2_500);
+    bench.send(wheel(2_600), 2_600 * MS);
+    let collected = bench.finish(&CaptureClock::new(0));
+    assert_eq!(key_texts(&collected).concat(), "Ctrl+C ×2");
+    let told = collected.events.iter().filter_map(|event| match event {
+        Event::Click { t, .. } => Some(("click", *t)),
+        Event::Scroll { t, .. } => Some(("scroll", *t)),
+        Event::Drag { t, .. } => Some(("drag", *t)),
+        _ => None,
+    });
+    let told: Vec<_> = told.collect();
+    assert_eq!(told, [("click", 20), ("click", 2_500), ("scroll", 2_600)]);
+}
+
 #[test]
 fn nothing_is_heard_after_the_stop() {
     let mut bench = Bench::new(KeyDisplay::All);
@@ -1400,6 +1657,10 @@ impl Common {
 struct World<'a> {
     bench: Bench,
     display: KeyDisplay,
+    /// Whether shortcuts are turned off and on as it runs, and what is shown
+    /// since when.
+    switches: bool,
+    shows: Vec<(u64, KeyDisplay)>,
     niri: Compositor,
     boards: [Board; 2],
     /// A keyboard that only niri hears, with what it holds.
@@ -1433,6 +1694,7 @@ impl World<'_> {
         let down = self.boards.iter();
         let down = down.map(|board| (board.device, board.down.clone()));
         self.outside.down.replace(down.collect());
+        let mode = self.mode();
         for board in &mut self.boards {
             while let Some((_, event)) = board.queue.pop_front_if(|(at, _)| *at <= self.now) {
                 batch.inputs.extend(match event {
@@ -1441,7 +1703,7 @@ impl World<'_> {
                         at_ns: self.now,
                     }),
                     // As the decoder has it.
-                    Ok(key) if self.display == KeyDisplay::Off && key.code != RIGHT_CTRL => {
+                    Ok(key) if mode == KeyDisplay::Off && key.code != RIGHT_CTRL => {
                         (key.motion == Motion::Press).then_some(Input::AnotherKey {
                             types: true,
                             at_ns: key.at_ns,
@@ -1553,6 +1815,19 @@ impl World<'_> {
         }
     }
 
+    fn mode(&self) -> KeyDisplay {
+        self.shows.last().map_or(self.display, |(_, mode)| *mode)
+    }
+
+    fn switch(&mut self) {
+        let mode = match self.mode() {
+            KeyDisplay::Off => KeyDisplay::Shortcuts,
+            _ => KeyDisplay::Off,
+        };
+        self.shows.push((self.now, mode));
+        self.bench.act(|core| core.show_keys(mode, self.now));
+    }
+
     fn held(&self) -> Vec<u16> {
         let boards = self.boards.iter().flat_map(|board| &board.down);
         boards
@@ -1606,7 +1881,7 @@ const LAYOUTS: [(&str, &str, &str); 8] = [
 /// can follow. Whatever is shown is then checked against what niri made of the
 /// same keys and who held which, and what a second thread read and saved
 /// against the pauses.
-fn check(display: KeyDisplay, layout: (&str, &str, &str)) {
+fn check(display: KeyDisplay, switches: bool, layout: (&str, &str, &str)) {
     let own = announced(layout.0, layout.1, layout.2);
     let other = if layout.2.is_empty() {
         announced("us,ru", "", "ctrl:swapcaps")
@@ -1617,10 +1892,11 @@ fn check(display: KeyDisplay, layout: (&str, &str, &str)) {
     let shown: usize = (1..=8)
         .map(|seed| {
             let _named = Named(display, layout, seed);
-            interleave(&mut Random(seed), display, &keymaps)
+            interleave(&mut Random(seed), display, switches, &keymaps)
         })
         .sum();
-    assert!(shown > 40, "only {shown} shown on {layout:?}");
+    let enough = if switches { 15 } else { 40 };
+    assert!(shown > enough, "only {shown} shown on {layout:?}");
 }
 
 /// Says which run it was if that fails.
@@ -1637,31 +1913,41 @@ impl Drop for Named<'_> {
     }
 }
 
-fn check_all(display: KeyDisplay) {
+fn check_all(display: KeyDisplay, switches: bool) {
     std::thread::scope(|scope| {
         for layout in LAYOUTS {
-            scope.spawn(move || check(display, layout));
+            scope.spawn(move || check(display, switches, layout));
         }
     });
 }
 
 #[test]
 fn no_interleaving_shows_or_keeps_a_character_typed_without_a_modifier() {
-    check_all(KeyDisplay::Shortcuts);
+    check_all(KeyDisplay::Shortcuts, false);
+}
+
+#[test]
+fn turning_shortcuts_off_and_on_shows_nothing_that_spans_a_change() {
+    check_all(KeyDisplay::Shortcuts, true);
 }
 
 #[test]
 fn with_keys_off_only_a_draw_key_that_types_nothing_shows() {
-    check_all(KeyDisplay::Off);
+    check_all(KeyDisplay::Off, false);
 }
 
 #[test]
 fn nothing_typed_in_a_pause_shows_or_is_saved_with_all_keys_on() {
-    check_all(KeyDisplay::All);
+    check_all(KeyDisplay::All, false);
 }
 
 /// How many items or draw keys showed.
-fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -> usize {
+fn interleave(
+    random: &mut Random,
+    display: KeyDisplay,
+    switches: bool,
+    keymaps: &[String; 4],
+) -> usize {
     let bench = Bench::with(display, Ok(keymaps[0].clone()));
     let (core, feed) = (Arc::clone(&bench.core), bench.feed.clone());
     let common = Common {
@@ -1682,6 +1968,8 @@ fn interleave(random: &mut Random, display: KeyDisplay, keymaps: &[String; 4]) -
         let mut world = World {
             bench,
             display,
+            switches,
+            shows: vec![(0, display)],
             niri: Compositor::new(&keymaps[0]),
             boards: [Board::new(1), Board::new(2)],
             unread: None,
@@ -1743,6 +2031,13 @@ fn run(random: &mut Random, world: &mut World<'_>, keymaps: &[String; 4]) {
         if world.display == KeyDisplay::Shortcuts && random.one_in(200) {
             world.press_again_in_a_stall(random);
             continue;
+        }
+        if world.switches && random.one_in(80) {
+            world.switch();
+            // Sometimes on again before anyone has looked.
+            if random.one_in(3) {
+                world.switch();
+            }
         }
         if random.one_in(200) {
             world.stalled_ns = now + MS * random.below(1_000);
@@ -1850,6 +2145,17 @@ fn judge(world: World<'_>, saved: &[Collected]) -> usize {
                 let (mods, key) = item.text.rsplit_once('+').unwrap_or(("", &item.text));
                 let said = ["Super", "Ctrl", "Alt", "Shift"];
                 let said = said.map(|name| mods.split('+').any(|m| m == name));
+                let shows = world.shows.iter().rfind(|(from, _)| *from <= at);
+                let &(from, mode) = shows.unwrap();
+                assert!(mode == KeyDisplay::Shortcuts, "shown while off at {at}");
+                assert!(at >= from + 2 * MS, "shown from before the change");
+                let struck = |p: &Pressed| MODIFIERS.contains(&p.code) && p.stamped_ns <= at;
+                let fresh = |p: &Pressed| struck(p) && p.stamped_ns >= from;
+                assert!(
+                    said == [false; 4] || world.niri.pressed.iter().any(fresh),
+                    "{} at {at} rests on a modifier from before {from}",
+                    item.text
+                );
                 if key != "Enter" {
                     assert!(said[..3].contains(&true), "typed text");
                     count += 1;

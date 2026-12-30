@@ -49,13 +49,6 @@ pub enum KeyDisplay {
     All,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExportFormat {
-    Gif,
-    Webm,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartRequest {
     #[serde(default)]
@@ -95,8 +88,9 @@ pub enum Command {
     Rename {
         title: String,
     },
-    Export {
-        format: ExportFormat,
+    /// Show other keys for the rest of this recording. Never `All`.
+    ShowKeys {
+        keys: KeyDisplay,
     },
     Publish,
     /// Hand the finished recording to the meeting command.
@@ -125,8 +119,8 @@ pub enum Action {
     Cancel,
     Dismiss,
     Draw,
+    ShowKeys,
     Rename,
-    Export,
     Publish,
     Meeting,
     Copy,
@@ -162,7 +156,6 @@ pub struct CaptureResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
-    Export,
     Publish,
     Meeting,
 }
@@ -179,8 +172,6 @@ pub enum JobPhase {
 pub struct Job {
     pub kind: JobKind,
     pub phase: JobPhase,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub format: Option<ExportFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +216,9 @@ pub struct State {
     pub keys: KeyDisplay,
     #[serde(default)]
     pub drawing: bool,
+    /// Whether something of capture is at the bottom of the screen.
+    #[serde(default)]
+    pub toolbar: bool,
     pub actions: Vec<Action>,
     #[serde(default)]
     pub defaults: Defaults,
@@ -232,6 +226,9 @@ pub struct State {
     pub progress: Option<Progress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<CaptureResult>,
+    /// While idle, the recording that was finished last and then dismissed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<CaptureResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<Job>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,7 +262,7 @@ mod tests {
 
     #[test]
     fn requests_round_trip_with_their_fields_beside_the_command() {
-        let line = json!({"id": "7", "cmd": "export", "format": "gif"});
+        let line = json!({"id": "7", "cmd": "rename", "title": "demo"});
         let request: Request = serde_json::from_value(line.clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), line);
     }

@@ -21,7 +21,9 @@ mod space;
 #[cfg(test)]
 pub(crate) use collector::tests::simulated;
 pub use collector::{Collected, Collector, Options};
+pub(super) use cursor::display_path;
 pub use display::{KeyItem, KeyItemKind};
 pub use keys::DrawKey;
-pub use live::{Cutoff, Live, LiveFeed, PointerPosition, Waker};
+pub use live::{Cutoff, Live, LiveFeed, PointerPosition, Readable, Waker};
 pub use niri::{Desktop, DesktopWindow, Output};
+pub(super) use socket::{Deadline, connect};

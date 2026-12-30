@@ -1,4 +1,4 @@
-//! The recorder, the bundle builder and the exporter as the service's parts.
+//! The recorder and the bundle builder as the service's parts.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -10,11 +10,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::bundle::{self, Library, Narrator};
 use super::model::Frame;
-use super::protocol::{ExportFormat, Progress};
+use super::protocol::Progress;
 use super::recorder::{self, Event, Options, Outputs};
 use super::service::machine::ended_early_because;
 use super::service::ports::{
-    Exporter, Movie, OnDeath, Pipeline, PipelineInput, PipelineOutput, Recorder, Recording,
+    Clip, Movie, OnDeath, Pipeline, PipelineInput, PipelineOutput, Recorder, Recording,
     RecordingSpec, Unrecovered,
 };
 use crate::audio::WhisperClient;
@@ -316,7 +316,6 @@ impl Bundles {
         }
         Ok(PipelineOutput {
             bundle: built.dir,
-            clipboard: built.clipboard,
             warnings,
         })
     }
@@ -384,9 +383,16 @@ impl Pipeline for Bundles {
     fn finished(&self, folder: &Path) -> Option<PipelineOutput> {
         let bundle = bundle::Bundle::open(folder).ok()?;
         Some(PipelineOutput {
-            clipboard: bundle::agent_text(&bundle.annotation, &bundle.dir),
             bundle: bundle.dir,
             warnings: Vec::new(),
+        })
+    }
+
+    fn clip(&self, folder: &Path) -> Result<Clip, String> {
+        let bundle = bundle::Bundle::open(folder).map_err(sentence)?;
+        Ok(Clip {
+            files: bundle.attachments().map_err(sentence)?,
+            text: bundle::agent_text(&bundle.annotation, &bundle.dir),
         })
     }
 
@@ -397,21 +403,6 @@ impl Pipeline for Bundles {
         cancel: &CancellationToken,
     ) -> Result<PipelineOutput, String> {
         self.build(&input, progress, cancel).map_err(sentence)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MovieExporter;
-
-impl Exporter for MovieExporter {
-    fn export(
-        &self,
-        movie: &Path,
-        output: &Path,
-        format: ExportFormat,
-        cancel: &CancellationToken,
-    ) -> Result<(), String> {
-        recorder::export(movie, format, output, cancel, |_| {}).map_err(sentence)
     }
 }
 

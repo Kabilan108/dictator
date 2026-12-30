@@ -1,5 +1,5 @@
-//! Work done on a finished recording: exports, and the publish and meeting
-//! commands from the settings.
+//! Work done on a finished recording: the publish and meeting commands from
+//! the settings.
 //!
 //! A command is an argument array, run without a shell. Placeholders are
 //! replaced inside single arguments, so a title with spaces or quotes stays
@@ -10,13 +10,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 
 use super::machine::{JobContext, JobOutput};
-use super::naming;
-use super::ports::Exporter;
 use crate::capture::config::expand_home;
-use crate::capture::protocol::ExportFormat;
 use crate::utils::bounded_output;
 
 /// Long enough to move a large recording to another disk.
@@ -117,48 +113,6 @@ pub fn publish(
         output: url.clone(),
         url,
         recording: None,
-    })
-}
-
-/// Writes the export beside the recording, under a free name, and only gives
-/// it that name once it is complete.
-pub fn export(
-    exporter: &dyn Exporter,
-    context: &JobContext,
-    format: ExportFormat,
-    cancel: &CancellationToken,
-) -> Result<JobOutput, Failure> {
-    let extension = match format {
-        ExportFormat::Gif => "gif",
-        ExportFormat::Webm => "webm",
-    };
-    let folder = context.recording.parent().unwrap_or(Path::new("."));
-    let title = naming::title_of(&context.recording);
-    // Its own name, so that failing never deletes another export's file.
-    let unique = uuid::Uuid::new_v4().simple();
-    let partial = folder.join(format!(".{title}.{unique}.{extension}"));
-    let exported = exporter
-        .export(&context.recording, &partial, format, cancel)
-        .and_then(|()| {
-            if !partial.is_file() {
-                return Err("The export produced no file".to_string());
-            }
-            loop {
-                let output = naming::unique_path(folder, &title, extension)
-                    .map_err(|error| error.to_string())?;
-                match naming::rename_without_replacing(&partial, &output) {
-                    Ok(()) => return Ok(output),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error.to_string()),
-                }
-            }
-        });
-    if exported.is_err() {
-        let _ = std::fs::remove_file(&partial);
-    }
-    Ok(JobOutput {
-        output: Some(exported?.display().to_string()),
-        ..JobOutput::default()
     })
 }
 
@@ -275,6 +229,7 @@ fn fill(argument: &str, values: &[(&str, String)]) -> String {
 mod tests {
     use std::time::Instant;
 
+    use super::super::naming;
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(10);
@@ -416,44 +371,5 @@ mod tests {
         assert!(!uncertain(&sh("exit 1", &[]), LIMIT));
         assert!(uncertain(&sh("kill -9 $$", &[]), LIMIT));
         assert!(uncertain(&sh("sleep 30", &[]), Duration::from_millis(100)));
-    }
-
-    struct WritesThen(Result<(), String>);
-
-    impl Exporter for WritesThen {
-        fn export(
-            &self,
-            _movie: &Path,
-            output: &Path,
-            _format: ExportFormat,
-            _cancel: &CancellationToken,
-        ) -> Result<(), String> {
-            std::fs::write(output, "gif").map_err(|error| error.to_string())?;
-            self.0.clone()
-        }
-    }
-
-    #[test]
-    fn exports_never_replace_a_file_or_leave_half_of_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let context = JobContext {
-            recording: dir.path().join("demo.mp4"),
-            ..JobContext::default()
-        };
-        std::fs::write(dir.path().join("demo.gif"), "mine").unwrap();
-        let cancel = CancellationToken::new();
-        let run = |result| export(&WritesThen(result), &context, ExportFormat::Gif, &cancel);
-
-        // A name another export may be using.
-        let other = dir.path().join(".demo.partial.gif");
-        std::fs::write(&other, "theirs").unwrap();
-        assert_eq!(run(Err("no codec".into())).unwrap_err().message, "no codec");
-        assert_eq!(std::fs::read(&other).unwrap(), b"theirs");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-
-        let output = run(Ok(())).unwrap().output.unwrap();
-        assert_eq!(output, dir.path().join("demo 2.gif").display().to_string());
-        assert_eq!(std::fs::read(dir.path().join("demo.gif")).unwrap(), b"mine");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }
