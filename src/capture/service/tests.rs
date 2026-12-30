@@ -1990,6 +1990,24 @@ fn copying_says_whether_it_worked_to_whoever_is_waiting() {
 }
 
 #[test]
+fn a_copy_that_took_too_long_is_an_error_in_time_and_never_reaches_the_clipboard() {
+    let fakes = Fakes::default();
+    let (_rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    client.send(STOP).unwrap();
+    wait_for(&mut client, "a copied bundle", |state| {
+        state.result.as_ref().is_some_and(|result| result.copied)
+    });
+    fakes.script().clipboard = Default::default();
+    fakes.script().clip_takes = Duration::from_secs(9);
+    let asked = Instant::now();
+    let error = client.send(Command::Copy).unwrap_err();
+    assert!(error.to_string().contains("in time"), "{error}");
+    assert!(asked.elapsed() < Duration::from_secs(8));
+    std::thread::sleep(Duration::from_secs(10).saturating_sub(asked.elapsed()));
+    assert_eq!(fakes.script().clipboard.text, "");
+}
+
+#[test]
 fn an_ending_is_shown_even_when_the_overlay_never_opened() {
     let fakes = scripted(|script| script.overlay_shows = Act::Fail);
     let rig = Rig::new();

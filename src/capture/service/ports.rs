@@ -303,6 +303,7 @@ pub struct Clip {
 /// The clipboard and the default apps.
 pub trait Desktop: Send + Sync {
     /// Returns once it is on the clipboard, which it is not after an error.
+    /// Takes no longer than [`super::desktop::COPY_LIMIT`].
     fn copy(&self, clip: Clip) -> Result<(), String>;
     fn open(&self, path: &Path) -> Result<(), String>;
 }

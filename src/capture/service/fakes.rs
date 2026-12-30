@@ -80,6 +80,7 @@ pub struct Script {
     pub bundle_finished: bool,
     pub copy: Act,
     pub copy_takes: Duration,
+    pub clip_takes: Duration,
     /// What was asked of the parts, in order.
     pub calls: Vec<String>,
     pub session: Option<Session>,
@@ -567,6 +568,8 @@ impl Pipeline for Fakes {
     }
 
     fn clip(&self, folder: &Path) -> Result<Clip, String> {
+        let takes = self.script().clip_takes;
+        std::thread::sleep(takes);
         Ok(Clip {
             text: "summary".into(),
             files: vec![folder.join("summary.md")],
