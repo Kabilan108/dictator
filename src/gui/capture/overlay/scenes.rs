@@ -2,6 +2,7 @@
 //! in an isolated compositor. Both are behind the `capture-overlay` example,
 //! which never ships.
 
+use std::cell::RefMut;
 use std::io::BufRead;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -11,11 +12,13 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::drawing_keys::DrawingKeys;
 use crate::capture::model::{Button, InkColor, Rect, Target, Tool};
-use crate::capture::protocol::{CaptureResult, KeyDisplay, Phase, Progress, State, TargetKind};
+use crate::capture::protocol::{
+    Action, CaptureResult, Job, JobKind, JobPhase, KeyDisplay, Phase, Progress, State, TargetKind,
+};
 
 use super::super::picker::{self, PickRequest, Picker};
 use super::opening::Opened;
-use super::stage::{self, Backdrop, Ledger, Stage};
+use super::stage::{self, Backdrop, Ledger, Shared, Stage};
 use super::{CaptureOverlay, Input, KeyLabel, Setup, install};
 
 const SCREEN: (f32, f32) = (1280.0, 720.0);
@@ -58,13 +61,13 @@ pub fn run() -> Result<()> {
     app.try_run().map_err(|error| anyhow!(error))
 }
 
-fn spec() -> AppSpec<Stage> {
+fn spec() -> AppSpec<Shared> {
     AppSpec {
         title: "Capture overlay".into(),
         size: SCREEN,
         min_size: None,
-        init: Stage::default,
-        view: stage::view,
+        init: Shared::default,
+        view: stage::whole_view,
         scenes: SCENES,
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
@@ -81,16 +84,12 @@ fn obey(overlay: &CaptureOverlay, picker: Option<&Picker>, line: &str) -> Result
         word.parse().with_context(|| format!("{word} is no number"))
     };
     let at_ns = monotonic_ns();
-    let phase = |phase: Phase| {
-        Input::State(Box::new(State {
-            phase,
-            ..State::default()
-        }))
-    };
+    let tell = |state: State| overlay.send(Input::State(Box::new(state)));
     match words.first().copied().unwrap_or_default() {
         // show OUTPUT x y w h  ox oy ow oh scale
-        "show" => overlay.show(
-            Setup {
+        "show" => {
+            tell(recording(KeyDisplay::Shortcuts));
+            let setup = Setup {
                 target: Target {
                     output: (*words.get(1).context("no output")?).to_owned(),
                     frame: Rect {
@@ -112,12 +111,12 @@ fn obey(overlay: &CaptureOverlay, picker: Option<&Picker>, line: &str) -> Result
                 keys: KeyDisplay::Shortcuts,
                 can_draw: true,
                 drawing_keys: DrawingKeys::default(),
-            },
-            move |opened| {
+            };
+            overlay.show(setup, move |opened| {
                 let after = (monotonic_ns() - at_ns) / MS;
                 println!("opened after {after} ms: {opened:?}");
-            },
-        ),
+            });
+        }
         // pick OUTPUT x y w h scale
         "pick" => {
             let request = PickRequest {
@@ -159,14 +158,15 @@ fn obey(overlay: &CaptureOverlay, picker: Option<&Picker>, line: &str) -> Result
         })),
         "pause" => {
             overlay.send(Input::Pause { at_ns });
-            overlay.send(phase(Phase::Paused));
+            tell(paused());
         }
         "resume" => {
             overlay.send(Input::Resume { at_ns });
-            overlay.send(phase(Phase::Recording));
+            tell(recording(KeyDisplay::Shortcuts));
         }
         "finish" => println!("finished {:?}", overlay.finish()),
-        "done" => overlay.send(phase(Phase::Done)),
+        "done" => tell(done(true)),
+        "idle" => tell(phase(Phase::Idle)),
         "clear" => overlay.clear(move || {
             println!("gone after {} ms", (monotonic_ns() - at_ns) / MS);
         }),
@@ -179,7 +179,7 @@ fn obey(overlay: &CaptureOverlay, picker: Option<&Picker>, line: &str) -> Result
             }
         }
         "hide" => overlay.send(Input::Hide),
-        "presents" => println!("presents {}", overlay.presents()),
+        "presents" => println!("presents {:?}", overlay.presents()),
         "" => {}
         other => bail!("{other}?"),
     }
@@ -192,27 +192,28 @@ const WHOLE: [f64; 4] = [0.0, 0.0, 1280.0, 720.0];
 const REGION: [f64; 4] = [160.0, 60.0, 960.0, 560.0];
 const SMALL: [f64; 4] = [420.0, 200.0, 420.0, 260.0];
 
-type Scene = (&'static str, fn(&mut Stage));
+type Scene = (&'static str, fn(&mut Shared));
 
 /// A stage part of the way through a recording, and the time in it.
 struct Play<'a> {
-    stage: &'a mut Stage,
+    stage: RefMut<'a, Stage>,
     now_ns: u64,
 }
 
 impl<'a> Play<'a> {
-    fn new(stage: &'a mut Stage, frame: [f64; 4], backdrop: Backdrop) -> Self {
-        Self::with_keys(stage, frame, backdrop, KeyDisplay::Shortcuts)
+    fn new(shared: &'a Shared, frame: [f64; 4], backdrop: Backdrop) -> Self {
+        Self::with_keys(shared, frame, backdrop, KeyDisplay::Shortcuts)
     }
 
     fn with_keys(
-        stage: &'a mut Stage,
+        shared: &'a Shared,
         [x, y, width, height]: [f64; 4],
         backdrop: Backdrop,
         keys: KeyDisplay,
     ) -> Self {
         // Off the origin, as a second monitor would be.
         const OUTPUT: (f64, f64) = (2560.0, 180.0);
+        let mut stage = shared.borrow_mut();
         stage.backdrop = Some(backdrop);
         stage.dark = Some(backdrop != Backdrop::Light);
         let setup = Setup {
@@ -243,6 +244,7 @@ impl<'a> Play<'a> {
             stage,
             now_ns: START_NS,
         };
+        play.send(Input::State(Box::new(recording(keys))));
         play.wait(1_200);
         play
     }
@@ -250,10 +252,15 @@ impl<'a> Play<'a> {
     fn wait(&mut self, ms: u64) {
         let until = self.now_ns + ms * MS;
         while self.now_ns < until {
-            self.stage.step(self.now_ns);
+            self.step();
             self.now_ns += FRAME_NS;
         }
+        self.step();
+    }
+
+    fn step(&mut self) {
         self.stage.step(self.now_ns);
+        self.stage.step_toolbar(self.now_ns);
     }
 
     fn send(&mut self, input: Input) {
@@ -286,7 +293,7 @@ impl<'a> Play<'a> {
         if let Some(point) = last.filter(|_| !hold) {
             self.stage.release(point, self.now_ns);
         }
-        self.stage.step(self.now_ns);
+        self.step();
     }
 
     fn click(&mut self, button: Button, at: [f32; 2], held_ms: u64, after_ms: u64) {
@@ -373,7 +380,7 @@ const INKS: [InkColor; 5] = [
 ];
 
 /// Every tool in every colour.
-fn every_mark(stage: &mut Stage, backdrop: Backdrop) {
+fn every_mark(stage: &Shared, backdrop: Backdrop) {
     let mut play = Play::new(stage, WHOLE, backdrop);
     play.pen();
     for (index, color) in INKS.into_iter().enumerate() {
@@ -393,7 +400,7 @@ fn every_mark(stage: &mut Stage, backdrop: Backdrop) {
     play.wait(240);
 }
 
-fn one_tool(stage: &mut Stage, tool: Tool, color: InkColor, frame: [f64; 4], dark: bool) {
+fn one_tool(stage: &Shared, tool: Tool, color: InkColor, frame: [f64; 4], dark: bool) {
     let backdrop = if dark {
         Backdrop::Dark
     } else {
@@ -417,7 +424,7 @@ fn one_tool(stage: &mut Stage, tool: Tool, color: InkColor, frame: [f64; 4], dar
     }
 }
 
-fn clicks(stage: &mut Stage, backdrop: Backdrop) {
+fn clicks(stage: &Shared, backdrop: Backdrop) {
     let mut play = Play::new(stage, REGION, backdrop);
     // Started so that one picture shows a click at each age.
     let ages = [440_u64, 360, 280, 200, 120, 60];
@@ -444,14 +451,14 @@ fn clicks(stage: &mut Stage, backdrop: Backdrop) {
     play.wait(60);
 }
 
-fn held_clicks(stage: &mut Stage, backdrop: Backdrop) {
+fn held_clicks(stage: &Shared, backdrop: Backdrop) {
     let mut play = Play::new(stage, REGION, backdrop);
     play.click(Button::Left, [240.0, 240.0], 400, 0);
     play.click(Button::Right, [440.0, 240.0], 400, 0);
     play.click(Button::Middle, [640.0, 240.0], 400, 0);
 }
 
-fn some_keys(stage: &mut Stage, frame: [f64; 4], backdrop: Backdrop) {
+fn some_keys(stage: &Shared, frame: [f64; 4], backdrop: Backdrop) {
     let mut play = Play::new(stage, frame, backdrop);
     play.key(1, "Ctrl+Shift+P", 1);
     play.key(2, "Enter", 1);
@@ -459,7 +466,7 @@ fn some_keys(stage: &mut Stage, frame: [f64; 4], backdrop: Backdrop) {
     play.wait(300);
 }
 
-fn in_phase(stage: &mut Stage, frame: [f64; 4], backdrop: Backdrop, state: State) {
+fn in_phase(stage: &Shared, frame: [f64; 4], backdrop: Backdrop, state: State) {
     let mut play = Play::new(stage, frame, backdrop);
     if state.phase == Phase::Paused {
         play.send(Input::Pause { at_ns: play.now_ns });
@@ -469,15 +476,43 @@ fn in_phase(stage: &mut Stage, frame: [f64; 4], backdrop: Backdrop, state: State
     }
 }
 
+fn recording(keys: KeyDisplay) -> State {
+    State {
+        actions: vec![
+            Action::Pause,
+            Action::Stop,
+            Action::Cancel,
+            Action::Draw,
+            Action::ShowKeys,
+        ],
+        keys,
+        ..phase(Phase::Recording)
+    }
+}
+
+fn paused() -> State {
+    State {
+        actions: vec![
+            Action::Resume,
+            Action::Stop,
+            Action::Cancel,
+            Action::ShowKeys,
+        ],
+        ..phase(Phase::Paused)
+    }
+}
+
 fn phase(phase: Phase) -> State {
     State {
         phase,
+        toolbar: !matches!(phase, Phase::Idle | Phase::Selecting),
         ..State::default()
     }
 }
 
 fn working(step: &str, fraction: Option<f32>) -> State {
     State {
+        actions: vec![Action::Cancel],
         progress: Some(Progress {
             step: step.to_owned(),
             fraction,
@@ -486,41 +521,110 @@ fn working(step: &str, fraction: Option<f32>) -> State {
     }
 }
 
-fn done(copied: bool, warning: Option<&str>) -> State {
+/// A finished annotation, with everything on offer.
+fn done(copied: bool) -> State {
     State {
+        actions: vec![
+            Action::Start,
+            Action::Dismiss,
+            Action::Publish,
+            Action::Copy,
+            Action::Open,
+            Action::OpenFolder,
+        ],
         result: Some(CaptureResult {
+            bundle: Some("/captures/1.capture".into()),
+            duration_ms: 84_000,
             copied,
-            warning: warning.map(str::to_owned),
             ..CaptureResult::default()
         }),
         ..phase(Phase::Done)
     }
 }
 
+fn movie(duration_ms: u64) -> State {
+    State {
+        result: Some(CaptureResult {
+            duration_ms,
+            ..CaptureResult::default()
+        }),
+        ..done(false)
+    }
+}
+
+fn job(kind: JobKind, phase: JobPhase, error: Option<&str>) -> Option<Job> {
+    Some(Job {
+        kind,
+        phase,
+        output: None,
+        error: error.map(str::to_owned),
+    })
+}
+
+fn sharing(phase: JobPhase) -> State {
+    let mut state = done(phase == JobPhase::Done);
+    if phase == JobPhase::Running {
+        state.actions.retain(|action| *action != Action::Publish);
+    }
+    if let Some(result) = state.result.as_mut().filter(|_| phase == JobPhase::Done) {
+        result.url = Some("https://example.com/v/1".to_owned());
+    }
+    let error = (phase == JobPhase::Error).then_some("the server did not answer");
+    state.job = job(JobKind::Publish, phase, error);
+    state
+}
+
+fn meeting(phase: JobPhase) -> State {
+    let mut state = movie(2_710_000);
+    if phase == JobPhase::Error {
+        state.actions.push(Action::Meeting);
+    }
+    let error = (phase == JobPhase::Error).then_some("meeting-minutes: connection refused");
+    state.job = job(JobKind::Meeting, phase, error);
+    state
+}
+
+fn warned() -> State {
+    let mut state = done(true);
+    if let Some(result) = &mut state.result {
+        result.warning = Some("The narration could not be transcribed.".to_owned());
+    }
+    state
+}
+
 fn failed() -> State {
     State {
+        actions: vec![Action::Start, Action::Dismiss],
         error: Some("The recorder stopped: the output DP-1 was disconnected".to_owned()),
         ..phase(Phase::Error)
     }
 }
 
-fn typing(stage: &mut Stage, frame: [f64; 4], backdrop: Backdrop, hovered: bool) {
-    let mut play = Play::with_keys(stage, frame, backdrop, KeyDisplay::All);
-    play.stage.hover(hovered);
-    play.key(1, "Ctrl+L", 1);
-    play.key(2, "everything I type is on the screen now, all of it", 1);
+fn shown_keys(stage: &Shared, frame: [f64; 4], backdrop: Backdrop, keys: KeyDisplay) {
+    let mut play = Play::with_keys(stage, frame, backdrop, keys);
+    if keys != KeyDisplay::Off {
+        play.key(1, "Ctrl+L", 1);
+    }
+    if keys == KeyDisplay::All {
+        play.key(2, "everything I type is on the screen now, all of it", 1);
+    }
     play.wait(300);
 }
 
-fn hovered(stage: &mut Stage, backdrop: Backdrop, pen: bool) {
-    let mut play = Play::new(stage, WHOLE, backdrop);
-    play.stage.hover(true);
-    if pen {
-        play.pen();
-        play.use_tool(Tool::Arrow, InkColor::Blue);
-    }
+fn drawing(stage: &Shared, frame: [f64; 4], backdrop: Backdrop) {
+    let mut play = Play::new(stage, frame, backdrop);
+    play.pen();
+    play.use_tool(Tool::Arrow, InkColor::Blue);
     play.key(1, "Ctrl+K", 1);
-    play.wait(500);
+    play.draw(line([260.0, 330.0], [520.0, 170.0]), true);
+    play.wait(300);
+}
+
+fn discard(stage: &Shared, backdrop: Backdrop) {
+    let mut play = Play::new(stage, REGION, backdrop);
+    let at = play.now_ns;
+    play.stage.bin_pressed(at);
+    play.wait(700);
 }
 
 const SCENES: &[Scene] = &[
@@ -582,13 +686,20 @@ const SCENES: &[Scene] = &[
     ("keys-light", |s| some_keys(s, REGION, Backdrop::Light)),
     ("keys-small", |s| some_keys(s, SMALL, Backdrop::Busy)),
     ("keys-whole", |s| some_keys(s, WHOLE, Backdrop::Light)),
-    ("typing", |s| typing(s, REGION, Backdrop::Dark, false)),
-    ("typing-light", |s| {
-        typing(s, REGION, Backdrop::Light, false)
+    ("shortcuts-off", |s| {
+        shown_keys(s, REGION, Backdrop::Dark, KeyDisplay::Off);
     }),
-    ("typing-whole", |s| typing(s, WHOLE, Backdrop::Dark, false)),
-    ("typing-hovered", |s| {
-        typing(s, WHOLE, Backdrop::Light, true)
+    ("shortcuts-on", |s| {
+        shown_keys(s, REGION, Backdrop::Dark, KeyDisplay::Shortcuts);
+    }),
+    ("shortcuts-on-light", |s| {
+        shown_keys(s, WHOLE, Backdrop::Light, KeyDisplay::Shortcuts);
+    }),
+    ("typing", |s| {
+        shown_keys(s, REGION, Backdrop::Dark, KeyDisplay::All);
+    }),
+    ("typing-light", |s| {
+        shown_keys(s, WHOLE, Backdrop::Light, KeyDisplay::All);
     }),
     ("recording", |s| {
         Play::new(s, REGION, Backdrop::Dark);
@@ -602,17 +713,15 @@ const SCENES: &[Scene] = &[
     ("recording-small", |s| {
         Play::new(s, SMALL, Backdrop::Light);
     }),
-    ("hovered", |s| hovered(s, Backdrop::Dark, false)),
-    ("hovered-light", |s| hovered(s, Backdrop::Light, false)),
-    ("hovered-drawing", |s| hovered(s, Backdrop::Dark, true)),
+    ("drawing", |s| drawing(s, REGION, Backdrop::Dark)),
+    ("drawing-light", |s| drawing(s, WHOLE, Backdrop::Light)),
+    ("discard-asked", |s| discard(s, Backdrop::Dark)),
+    ("discard-asked-light", |s| discard(s, Backdrop::Light)),
     ("paused", |s| {
-        in_phase(s, REGION, Backdrop::Dark, phase(Phase::Paused));
+        in_phase(s, REGION, Backdrop::Dark, paused());
     }),
     ("paused-light", |s| {
-        in_phase(s, REGION, Backdrop::Light, phase(Phase::Paused));
-    }),
-    ("paused-whole", |s| {
-        in_phase(s, WHOLE, Backdrop::Dark, phase(Phase::Paused));
+        in_phase(s, REGION, Backdrop::Light, paused());
     }),
     ("processing", |s| {
         in_phase(s, REGION, Backdrop::Dark, working("Transcribing", None));
@@ -621,18 +730,37 @@ const SCENES: &[Scene] = &[
         let state = working("Finding marks", Some(0.6));
         in_phase(s, WHOLE, Backdrop::Light, state);
     }),
-    ("copied", |s| {
-        in_phase(s, REGION, Backdrop::Dark, done(true, None));
+    ("annotation-ready", |s| {
+        in_phase(s, REGION, Backdrop::Dark, done(true));
     }),
-    ("copied-light", |s| {
-        in_phase(s, WHOLE, Backdrop::Light, done(true, None));
+    ("annotation-ready-light", |s| {
+        in_phase(s, WHOLE, Backdrop::Light, done(true));
     }),
-    ("warning", |s| {
-        let state = done(true, Some("The narration could not be transcribed."));
-        in_phase(s, REGION, Backdrop::Dark, state);
+    ("annotation-warned", |s| {
+        in_phase(s, REGION, Backdrop::Dark, warned());
     }),
-    ("error", |s| in_phase(s, REGION, Backdrop::Dark, failed())),
-    ("error-light", |s| {
+    ("movie-saved", |s| {
+        in_phase(s, REGION, Backdrop::Dark, movie(84_000));
+    }),
+    ("sharing", |s| {
+        in_phase(s, REGION, Backdrop::Dark, sharing(JobPhase::Running));
+    }),
+    ("link-copied", |s| {
+        in_phase(s, REGION, Backdrop::Dark, sharing(JobPhase::Done));
+    }),
+    ("sharing-failed", |s| {
+        in_phase(s, REGION, Backdrop::Dark, sharing(JobPhase::Error));
+    }),
+    ("meeting-handing-over", |s| {
+        in_phase(s, WHOLE, Backdrop::Dark, meeting(JobPhase::Running));
+    }),
+    ("meeting-failed", |s| {
+        in_phase(s, WHOLE, Backdrop::Dark, meeting(JobPhase::Error));
+    }),
+    ("recording-failed", |s| {
+        in_phase(s, REGION, Backdrop::Dark, failed());
+    }),
+    ("recording-failed-light", |s| {
         in_phase(s, WHOLE, Backdrop::Light, failed());
     }),
 ];
@@ -645,9 +773,10 @@ pub(super) mod tests {
     #[test]
     fn every_scene_builds() {
         for (name, scene) in SCENES {
-            let mut stage = Stage::default();
-            scene(&mut stage);
-            assert!(stage.capsule_rect().is_some(), "{name} is over already");
+            let mut shared = Shared::default();
+            scene(&mut shared);
+            let stage = shared.borrow_mut();
+            assert!(stage.toolbar_rect().is_some(), "{name} is over already");
         }
     }
 }

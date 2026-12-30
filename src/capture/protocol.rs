@@ -85,12 +85,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
     },
-    Rename {
-        title: String,
-    },
-    /// Show other keys for the rest of this recording. Never `All`.
+    /// Which keys to show for the rest of this recording. `All` is refused.
     ShowKeys {
         keys: KeyDisplay,
+    },
+    Rename {
+        title: String,
     },
     Publish,
     /// Hand the finished recording to the meeting command.

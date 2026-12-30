@@ -82,6 +82,16 @@ impl Fit {
         self.area[0] * WIDEST
     }
 
+    /// Between the area's bottom edge and the lowest label.
+    pub(super) fn lowest(self) -> f32 {
+        BOTTOM * self.scale
+    }
+
+    /// How far one label can move up before it leaves the area.
+    pub(super) fn headroom(self) -> f32 {
+        (self.area[1] - (BOTTOM * 2.0 + PLATE_H) * self.scale).max(0.0)
+    }
+
     fn text_max(self) -> f32 {
         self.widest() - PAD * 2.0 * self.scale
     }
@@ -214,7 +224,7 @@ impl Keys {
             .reduce(f64::min)
     }
 
-    /// `lift` moves the stack up, out of the way of a capsule under it.
+    /// `lift` moves the stack up, out of the way of the toolbar.
     pub(super) fn view(&self, p: Paint, fit: Fit, lift: f32) -> impl Iterator<Item = El> + '_ {
         let k = fit.scale;
         self.plates.iter().map(move |plate| {
