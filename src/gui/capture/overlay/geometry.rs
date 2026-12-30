@@ -1,5 +1,4 @@
-//! Where things go: the recorded area on its output, the border around it and
-//! the capsule beside or inside it.
+//! Where things go: the recorded area on its output and the border around it.
 //!
 //! The overlay's surface covers the output, so its points are the output's
 //! logical points from its top left. "Local" points count from the recorded
@@ -8,13 +7,7 @@
 use crate::capture::model::{Rect, Target};
 
 /// How thick the border is, in points.
-pub(super) const BORDER: f32 = 2.0;
-/// Between the recorded area and a capsule outside it.
-const GAP: f32 = 12.0;
-/// Between a capsule and the screen's edges.
-const MARGIN: f32 = 8.0;
-/// Between a capsule tucked inside and the recorded area's corner.
-const INSET: f32 = 12.0;
+const BORDER: f32 = 2.0;
 
 /// The recorded area on its output.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,69 +108,9 @@ pub(super) fn snap_down(points: f32, scale: f32) -> f32 {
     (points * scale + PIXEL_SLACK).floor() / scale
 }
 
-/// Which side of the recorded area the capsule sits on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Dock {
-    Below,
-    Above,
-    Right,
-    Left,
-    /// No room outside: tucked in the bottom right corner, in the movie.
-    Inside,
-}
-
-impl Dock {
-    /// The first side with room for a capsule of `size`, its widest, so it
-    /// never has to change sides during a recording.
-    pub(super) fn choose(area: &Area, size: [f32; 2]) -> Self {
-        let [x, y] = area.origin;
-        let [w, h] = area.size;
-        let tall = size[1] + GAP + MARGIN;
-        let wide = size[0] + GAP + MARGIN;
-        let fits_across = size[0] + MARGIN * 2.0 <= area.screen[0];
-        if fits_across && area.screen[1] - (y + h) >= tall {
-            Self::Below
-        } else if fits_across && y >= tall {
-            Self::Above
-        } else if area.screen[0] - (x + w) >= wide {
-            Self::Right
-        } else if x >= wide {
-            Self::Left
-        } else {
-            Self::Inside
-        }
-    }
-
-    pub(super) fn recorded(self) -> bool {
-        self == Self::Inside
-    }
-
-    /// The top left of a capsule of `size`. A capsule keeps the same edge or
-    /// centre while its size springs: the centre above and below, the near
-    /// edge at the sides and the corner inside.
-    pub(super) fn place(self, area: &Area, size: [f32; 2]) -> [f32; 2] {
-        let [x, y] = area.origin;
-        let [w, h] = area.size;
-        let along = |wanted: f32, length: f32, screen: f32| {
-            wanted.min(screen - MARGIN - length).max(MARGIN)
-        };
-        let centred = || along(x + (w - size[0]) / 2.0, size[0], area.screen[0]);
-        let low = || along(y + h - size[1], size[1], area.screen[1]);
-        match self {
-            Self::Below => [centred(), y + h + GAP],
-            Self::Above => [centred(), y - GAP - size[1]],
-            Self::Right => [x + w + GAP, low()],
-            Self::Left => [x - GAP - size[0], low()],
-            Self::Inside => [x + w - INSET - size[0], y + h - INSET - size[1]],
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const CAPSULE: [f32; 2] = [420.0, 40.0];
 
     fn area(frame: [f64; 4], output: [f64; 4], scale: f64) -> Area {
         let rect = |[x, y, width, height]: [f64; 4]| Rect {
@@ -239,61 +172,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn the_capsule_takes_the_first_side_with_room() {
-        let screen = [0.0, 0.0, 1920.0, 1080.0];
-        for (frame, dock) in [
-            ([500.0, 200.0, 800.0, 600.0], Dock::Below),
-            ([500.0, 200.0, 800.0, 880.0], Dock::Above),
-            ([0.0, 0.0, 1400.0, 1080.0], Dock::Right),
-            ([600.0, 0.0, 1320.0, 1080.0], Dock::Left),
-            (screen, Dock::Inside),
-            ([16.0, 16.0, 1888.0, 1048.0], Dock::Inside),
-        ] {
-            assert_eq!(Dock::choose(&area(frame, screen, 1.0), CAPSULE), dock);
-        }
-    }
-
-    #[test]
-    fn a_capsule_outside_touches_neither_the_target_nor_the_screens_edge() {
-        let screen = [0.0, 0.0, 1920.0, 1080.0];
-        for frame in [
-            [0.0, 200.0, 60.0, 60.0],
-            [1880.0, 200.0, 40.0, 600.0],
-            [500.0, 200.0, 800.0, 880.0],
-            [0.0, 0.0, 1400.0, 1080.0],
-            [600.0, 0.0, 1320.0, 1080.0],
-        ] {
-            let area = area(frame, screen, 1.0);
-            let dock = Dock::choose(&area, CAPSULE);
-            let [x, y] = dock.place(&area, CAPSULE);
-            assert!(
-                x >= MARGIN && x + CAPSULE[0] <= 1920.0 - MARGIN,
-                "{frame:?}"
-            );
-            assert!(
-                y >= MARGIN && y + CAPSULE[1] <= 1080.0 - MARGIN,
-                "{frame:?}"
-            );
-            let [l, t] = area.origin;
-            let apart = x >= l + area.size[0] + BORDER
-                || x + CAPSULE[0] <= l - BORDER
-                || y >= t + area.size[1] + BORDER
-                || y + CAPSULE[1] <= t - BORDER;
-            assert!(apart, "{dock:?} covers {frame:?}");
-        }
-    }
-
-    #[test]
-    fn a_tucked_capsule_grows_out_of_its_corner() {
-        let screen = [0.0, 0.0, 1920.0, 1080.0];
-        let area = area(screen, screen, 1.0);
-        let corner = |size: [f32; 2]| {
-            let [x, y] = Dock::Inside.place(&area, size);
-            [x + size[0], y + size[1]]
-        };
-        assert_eq!(corner([24.0, 24.0]), corner(CAPSULE));
     }
 }

@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn the_capsules_pen_works_while_the_key_is_down() {
+    fn the_toolbars_pen_works_while_the_key_is_down() {
         let mut drawing = Drawing::default();
         drawing.key_down(0);
         drawing.set_pen(true);
