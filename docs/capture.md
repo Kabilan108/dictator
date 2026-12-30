@@ -43,7 +43,8 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
   keep clear of the toolbar and of the dictation island with its transcript,
   whether or not those are there: long text is cut short of them, and where not
   even a shortcut fits beside them the keys move up over them. They stay in one
-  place for a whole recording.
+  place for a whole recording. `capture::labels` works that place out for the
+  overlay and for the analysis, which takes nothing else there for a label.
 - Key events the mode does not show are dropped in memory. They are never
   logged or written to a bundle. `Event` and `Session` can hold shown text, so
   never print them with `{:?}`.
@@ -98,6 +99,10 @@ output, where the dictation island goes. It never moves for the recorded area.
   keeps the movie. It asks the same way, with "Skip?" in place of the step.
 - Every button without words says what it does, and its key, in a label over it
   when the pointer rests on it, and says the same to a screen reader.
+- A press does what the button showed when the pointer went down on it, once, or
+  nothing, whatever changes before the pointer is up. It is done on the release,
+  except for hiding keys, which cannot wait. A double click is told by when the
+  pointer went down both times.
 - A command from the toolbar or a card is for the recording it was drawn for,
   and is refused once that is over.
 - A keyboard button turns shown shortcuts on and off for the rest of the
@@ -107,7 +112,8 @@ output, where the dictation island goes. It never moves for the recorded area.
   share link, and trying a failed hand-off to the meeting command again. What
   went wrong or goes on with it is said over its row. It leaves 10 seconds after
   the last change since it can be seen, but not while the pointer is on it, a
-  job runs, or a job has failed. The service decides that last part, and then
+  job runs, or a job has failed. A press that came in time goes before that. The
+  service decides that last part, and then
   dismisses the recording; the close button always does.
 - Stillsuit only starts recordings and shows meeting progress. It opens nothing
   by itself when a recording ends.

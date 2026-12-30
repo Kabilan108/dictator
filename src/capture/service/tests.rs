@@ -177,6 +177,7 @@ fn an_annotation_goes_from_start_to_a_copied_bundle() {
     let session = script.session.as_ref().unwrap();
     assert_eq!(session.strokes, [stroke()]);
     assert_eq!((session.events.len(), session.duration_ms), (1, 3000));
+    assert!(session.output.is_some(), "where the key labels went");
     assert!(script.phases.contains(&Phase::Processing));
     drop(script);
     assert_eq!(rig.journals(), 0, "a safe result needs no journal");

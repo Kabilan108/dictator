@@ -8,6 +8,7 @@ pub mod clock;
 pub mod config;
 pub mod drawing_keys;
 pub mod input;
+pub mod labels;
 pub mod model;
 pub mod parts;
 pub mod protocol;

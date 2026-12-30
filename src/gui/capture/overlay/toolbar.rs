@@ -38,9 +38,6 @@ pub(super) const SURFACE: (f32, f32) = (1040.0, EDGE_GAP + TALLEST + 48.0);
 const MARGIN: f32 = 12.0;
 
 pub(super) const HEIGHT: f32 = 40.0;
-/// How far the recording's bar goes to the left of the screen's middle, and
-/// with its tools to the right.
-pub(super) const REACH: [f32; 2] = [130.0, 390.0];
 const SEED: f32 = 24.0;
 const RADIUS: f32 = HEIGHT / 2.0;
 /// Between the bar and the tools beside it.
@@ -897,6 +894,7 @@ fn swatch(p: Paint, color: InkColor, label: &str, on: bool, press: Option<Press>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::labels::TOOLBAR;
     use crate::capture::protocol::{Action, Job, Phase, State};
 
     fn reading() -> Reading {
@@ -970,8 +968,9 @@ mod tests {
         run(&mut toolbar, &Face::Recording, &full, 0.0, 2.0);
         let size = [1_280.0, 720.0];
         let covers = |x: f32| toolbar.covers(size, &full, [640.0 + x, 670.0]);
-        assert!(covers(10.0 - REACH[0]) && covers(REACH[1] - 10.0));
-        assert!(!covers(-REACH[0]) && !covers(REACH[1]));
+        assert!(covers(10.0 - TOOLBAR.reach[0]) && covers(TOOLBAR.reach[1] - 10.0));
+        assert!(!covers(-TOOLBAR.reach[0]) && !covers(TOOLBAR.reach[1]));
+        assert_eq!(EDGE_GAP + HEIGHT, TOOLBAR.top);
     }
 
     #[test]

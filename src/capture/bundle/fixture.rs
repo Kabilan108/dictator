@@ -130,6 +130,7 @@ pub fn session() -> Session {
             scale: 1.0,
             ..Target::default()
         },
+        output: None,
         strokes: vec![
             stroke(Tool::Pen, InkColor::Red, 2_700, 3_100, &circle),
             stroke(

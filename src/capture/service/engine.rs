@@ -1818,6 +1818,7 @@ fn pipeline_input(
             duration_ms,
             title: spec.title.clone(),
             target: spec.target.clone(),
+            output: Some(spec.output),
             strokes,
             events: collected.events,
             cursor: collected.cursor,

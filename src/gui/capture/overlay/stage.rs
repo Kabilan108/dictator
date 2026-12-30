@@ -18,6 +18,7 @@ use rune_kit::{TooltipAppearance, TooltipStyle};
 
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::drawing_keys::{DrawingAction, DrawingKeys};
+use crate::capture::labels::Place;
 use crate::capture::model::{Button, InkColor, Stroke, Tool};
 use crate::capture::protocol::{Action, Command, KeyDisplay, Phase, State};
 
@@ -27,13 +28,13 @@ use super::card::Card;
 use super::clicks::Clicks;
 use super::drawing::Drawing;
 use super::geometry::Area;
-use super::keys::{Fit, Keys, Neighbour};
+use super::keys::Keys;
 use super::marks;
 use super::opening::{Opened, Opening};
 use super::raised::Raised;
 use super::spring::MAX_STEP;
 use super::strip::{Click, Press};
-use super::toolbar::{COLORS, EDGE_GAP, Face, HEIGHT, REACH, Reading, Toolbar};
+use super::toolbar::{COLORS, Face, Reading, Toolbar};
 use super::{Input, Link, Output, Setup};
 
 const NS: f64 = 1e9;
@@ -570,7 +571,7 @@ impl Stage {
                 if session.finished {
                     return false;
                 }
-                let fit = session.fit();
+                let fit = session.labels();
                 self.keys.put(label, fit, now);
             }
         }
@@ -1230,19 +1231,8 @@ impl Session {
         self.phase == Phase::Paused || self.clock.is_paused()
     }
 
-    /// Whoever records should see the keys as well, so they keep clear of the
-    /// toolbar and of the dictation island over it, whether or not that is
-    /// there. The island's numbers are those of its transcript (`gui/osd`).
-    fn fit(&self) -> Fit {
-        const ISLAND: Neighbour = Neighbour {
-            reach: [220.0, 220.0],
-            top: 216.0,
-        };
-        const TOOLBAR: Neighbour = Neighbour {
-            reach: REACH,
-            top: EDGE_GAP + HEIGHT,
-        };
-        Fit::new(&self.area, &[ISLAND, TOOLBAR])
+    fn labels(&self) -> Place {
+        Place::new(&self.setup.target, self.setup.output)
     }
 }
 
@@ -1381,7 +1371,7 @@ fn recorded(stage: &Stage, session: &Session, p: Paint, reading: &Reading) -> El
     surface
         .children(marks)
         .children(stage.clicks.view(now))
-        .children(stage.keys.view(p, session.fit()))
+        .children(stage.keys.view(p, session.labels()))
 }
 
 fn border(p: Paint, area: &Area, reading: &Reading) -> El {
@@ -2228,13 +2218,16 @@ mod tests {
         let mut setup = setup(frame);
         [setup.output.width, setup.output.height] = screen;
         let session = Session::new(&setup);
-        let (area, fit) = (session.area, session.fit());
-        let margin = 30.0 * fit.scale;
+        let (area, place) = (session.area, session.labels());
+        let margin = 30.0 * place.scale;
         let left = area.origin[0] + margin;
-        let bottom = area.origin[1] + area.size[1] - margin - fit.lift;
-        assert!(fit.lift >= 0.0 && bottom - 46.0 * fit.scale > area.origin[1]);
-        assert!(left + fit.widest <= area.origin[0] + area.size[0], "inside");
-        [left, left + fit.widest, bottom]
+        let bottom = area.origin[1] + area.size[1] - margin - place.lift;
+        assert!(place.lift >= 0.0 && bottom - 46.0 * place.scale > area.origin[1]);
+        assert!(
+            left + place.widest <= area.origin[0] + area.size[0],
+            "inside"
+        );
+        [left, left + place.widest, bottom]
     }
 
     #[test]
@@ -2274,7 +2267,7 @@ mod tests {
         };
         stage.input(label(1), START + 1_000 * MS);
         rest(&mut stage, 1_000, 1_200);
-        let place = |stage: &Stage| stage.session.as_ref().unwrap().fit();
+        let place = |stage: &Stage| stage.session.as_ref().unwrap().labels();
         let before = place(&stage);
         let mut state = in_phase(Phase::Recording);
         state.keys = KeyDisplay::Off;

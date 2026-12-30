@@ -93,12 +93,6 @@ impl Area {
             [right, top, thick, bottom - top],
         ]
     }
-
-    /// How much larger or smaller than usual the key labels are drawn, so
-    /// they stay readable in a large recording and do not fill a small one.
-    pub(super) fn type_scale(&self) -> f32 {
-        (self.size[0].min(self.size[1] * 1.6) / 1280.0).clamp(0.7, 1.5)
-    }
 }
 
 /// Rounding error a fractional scale leaves in a pixel position.

@@ -1042,6 +1042,7 @@ fn cover_long_stretches(
 
 #[cfg(test)]
 mod tests {
+    use super::super::overlay_of;
     use super::super::testing::{
         circle, click, draw_ink, fill, pin, solid, spoken, stroke, target,
     };
@@ -1095,14 +1096,7 @@ mod tests {
         let look = OverlayLook::default();
         let recording = Recording {
             candidates: &candidates,
-            overlay: &Overlay::new(
-                &session.strokes,
-                &session.pauses,
-                &session.events,
-                &[],
-                &look,
-                SIZE,
-            ),
+            overlay: &overlay_of(session, &look, SIZE),
             transcript,
             duration_ms: session.duration_ms,
         };
@@ -1760,7 +1754,7 @@ mod tests {
         for f in &mut frames {
             draw_ink(f, &strokes);
             if (6_000..7_500).contains(&f.t) {
-                fill(f, [0.03, 0.75, 0.59, 0.98], [10, 10, 10], 1.0);
+                fill(f, [0.033, 0.852, 0.593, 0.942], [10, 10, 10], 1.0);
             }
             if (9_000..9_600).contains(&f.t) {
                 fill(f, [0.465, 0.34, 0.535, 0.46], [10, 10, 10], 1.0);
@@ -1786,6 +1780,50 @@ mod tests {
         }
         assert!(differ(4, 10, &[], &[]) > CUE_NOVELTY);
         assert!(differ(29, 30, &[], &[]) > TRANSITION);
+    }
+
+    /// The labels are where the overlay put them, at the bottom left or over
+    /// the dictation island, and a panel right next to them is no label.
+    #[test]
+    fn a_panel_beside_a_key_label_is_still_seen() {
+        let at_the_bottom = ([0.033, 0.852, 0.3, 0.942], [0.03, 0.55, 0.5, 0.8]);
+        let over_the_island = ([0.033, 0.288, 0.3, 0.378], [0.03, 0.5, 0.5, 0.95]);
+        let rect = |x, y, width, height| crate::capture::model::Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let raised = Some(rect(0.0, 0.0, 1_280.0, 720.0));
+        for (output, (label, panel)) in [(None, at_the_bottom), (raised, over_the_island)] {
+            let mut target = target(TargetMode::Region, 640.0, 360.0);
+            target.frame = rect(320.0, 360.0, 640.0, 360.0);
+            let session = Session {
+                duration_ms: 12_000,
+                target,
+                output,
+                events: vec![Event::Keys {
+                    t: 6_000,
+                    t1: 6_050,
+                    text: "Ctrl+J".into(),
+                }],
+                ..Session::default()
+            };
+            for with_panel in [false, true] {
+                let mut frames: Vec<_> = (0..=60).map(|i| solid(i * 200, 320, 180, 250)).collect();
+                for f in &mut frames {
+                    if (6_000..7_600).contains(&f.t) {
+                        fill(f, label, [10, 10, 10], 1.0);
+                    }
+                    if with_panel && (6_100..7_900).contains(&f.t) {
+                        fill(f, panel, [30, 60, 160], 1.0);
+                    }
+                }
+                let (selected, _) = select_in(&session, &frames, &silent(), 12);
+                let seen = times(&selected).iter().any(|t| (6_100..7_900).contains(t));
+                assert_eq!(seen, with_panel, "{output:?}: {:?}", times(&selected));
+            }
+        }
     }
 
     #[test]
