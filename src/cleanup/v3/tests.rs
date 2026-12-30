@@ -62,7 +62,7 @@ fn all_keep_is_byte_identical_and_unpunctuated_nonseams_cannot_change() {
         let atoms = Atoms::new(text);
         let logits = keep(atoms.items.len());
         assert_eq!(
-            decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+            decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
                 .unwrap()
                 .0,
             text
@@ -78,7 +78,7 @@ fn surviving_pairs_strip_only_the_deletion_seam_and_keep_code() {
     let mut c = config();
     c.punct_pair.bias[1] = 20.;
     let (text, states, _) =
-        decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default()).unwrap();
+        decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default()).unwrap();
     assert_eq!(text, "We can ship");
     assert_eq!(states, [0, 0, 3, 0]);
     let atoms = Atoms::new("useState uh, works");
@@ -90,7 +90,7 @@ fn surviving_pairs_strip_only_the_deletion_seam_and_keep_code() {
     c.punct_pair.bias[1] = 0.;
     c.punct_pair.bias[3] = 20.;
     assert_eq!(
-        decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+        decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
             .unwrap()
             .0,
         "useState works"
@@ -109,7 +109,7 @@ fn a_protected_atom_restores_the_entire_structural_span() {
         &logits,
         &config(),
         Asr::Qwen3,
-        &ProtectedTerms::default(),
+        &RenderPolicy::default(),
     )
     .unwrap();
     assert_eq!(result.0, "I useState now");
@@ -125,7 +125,7 @@ fn tail_terminal_migration_and_surface_masks_are_delta_only() {
     let mut c = config();
     c.punct_pair.bias[3] = 20.;
     assert_eq!(
-        decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+        decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
             .unwrap()
             .0,
         "Ship it.  "
@@ -135,7 +135,7 @@ fn tail_terminal_migration_and_surface_masks_are_delta_only() {
     c.punct_pair.bias[3] = 0.;
     c.punct_pair.bias[6] = 40.;
     assert_eq!(
-        decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+        decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
             .unwrap()
             .0,
         "Ship it,  "
@@ -150,11 +150,34 @@ fn tail_terminal_migration_and_surface_masks_are_delta_only() {
         &keep(3),
         &c,
         Asr::Parakeet,
-        &ProtectedTerms::default(),
+        &RenderPolicy::default(),
     )
     .unwrap()
     .0;
     assert_eq!(text, "We. can, ship.");
+}
+
+#[test]
+fn original_preserves_numeric_times_outside_tagger_spans() {
+    let original = RenderPolicy {
+        mode: NumberMode::Original,
+        ..Default::default()
+    };
+    for (text, formatted) in [
+        ("Let's meet at 1830.", "Let's meet at 18:30."),
+        ("Meet at 2.30 tomorrow.", "Meet at 2:30 tomorrow."),
+    ] {
+        let atoms = Atoms::new(text);
+        let logits = keep(atoms.items.len());
+        for (policy, expected) in [(&original, text), (&RenderPolicy::default(), formatted)] {
+            assert_eq!(
+                decode(&atoms, &logits, &config(), Asr::Qwen3, policy)
+                    .unwrap()
+                    .0,
+                expected
+            );
+        }
+    }
 }
 
 #[test]
@@ -170,10 +193,21 @@ fn itn_tail_uses_the_next_survivor_and_never_formats_half_a_run() {
     let mut c = config();
     c.punct_pair.bias[3] = 20.;
     assert_eq!(
-        decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+        decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
             .unwrap()
             .0,
         "200."
+    );
+
+    let original = RenderPolicy {
+        mode: NumberMode::Original,
+        ..Default::default()
+    };
+    assert_eq!(
+        decode(&atoms, &logits, &c, Asr::Qwen3, &original)
+            .unwrap()
+            .0,
+        "two hundred."
     );
 
     logits[1].action = [0.; 15];
@@ -181,7 +215,7 @@ fn itn_tail_uses_the_next_survivor_and_never_formats_half_a_run() {
     c.punct_pair.bias[3] = 0.;
     c.punct_pair.bias[0] = 20.;
     assert_eq!(
-        decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+        decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
             .unwrap()
             .0,
         "two"
@@ -203,7 +237,7 @@ fn punctuated_asr_repairs_raw_clause_marks_with_its_own_threshold() {
             let mut c = config();
             c.punct_pair.bias[edit] = 20.;
             assert_eq!(
-                decode(&atoms, &logits, &c, asr, &ProtectedTerms::default())
+                decode(&atoms, &logits, &c, asr, &RenderPolicy::default())
                     .unwrap()
                     .0,
                 expected
@@ -216,7 +250,7 @@ fn punctuated_asr_repairs_raw_clause_marks_with_its_own_threshold() {
                     &keep(atoms.items.len()),
                     &c,
                     asr,
-                    &ProtectedTerms::default()
+                    &RenderPolicy::default()
                 )
                 .unwrap()
                 .0,
@@ -227,7 +261,7 @@ fn punctuated_asr_repairs_raw_clause_marks_with_its_own_threshold() {
         let mut c = config();
         c.punct_pair.bias[3] = 20.;
         assert_eq!(
-            decode(&atoms, &keep(3), &c, asr, &ProtectedTerms::default())
+            decode(&atoms, &keep(3), &c, asr, &RenderPolicy::default())
                 .unwrap()
                 .0,
             "plain words stay"
@@ -260,7 +294,7 @@ fn integer_seam_punctuation_is_editable_but_structured_tokens_are_locked() {
         let mut c = config();
         c.punct_pair.bias[4] = 20.;
         assert_eq!(
-            decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+            decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
                 .unwrap()
                 .0,
             expected
@@ -280,7 +314,7 @@ fn v3_formats_anchored_clocks_without_changing_other_whitespace() {
             &keep(atoms.items.len()),
             &c,
             Asr::Qwen3,
-            &ProtectedTerms::default()
+            &RenderPolicy::default()
         )
         .unwrap()
         .0,
@@ -290,7 +324,7 @@ fn v3_formats_anchored_clocks_without_changing_other_whitespace() {
 
 #[test]
 fn live_cleanup_dispatches_v3_with_asr_metadata_and_fails_open_atomically() {
-    use super::super::{Scored, budget, clean_with_lines, post};
+    use super::super::{Scored, budget, clean_with_lines};
     use std::sync::Arc;
     let mut config = config();
     config.punct_pair.bias[3] = 20.;
@@ -301,8 +335,7 @@ fn live_cleanup_dispatches_v3_with_asr_metadata_and_fails_open_atomically() {
     ] {
         let text = clean_with_lines(
             "  plain\twords\n\nnext ",
-            &ProtectedTerms::default(),
-            &post::CompoundVocabulary::default(),
+            &RenderPolicy::default(),
             budget::Budget::Loading,
             |lines, _| {
                 assert_eq!(lines, ["  plain\twords", "next "]);
@@ -321,8 +354,7 @@ fn live_cleanup_dispatches_v3_with_asr_metadata_and_fails_open_atomically() {
     let raw = "first\nsecond";
     let result = clean_with_lines(
         raw,
-        &ProtectedTerms::default(),
-        &post::CompoundVocabulary::default(),
+        &RenderPolicy::default(),
         budget::Budget::Loading,
         |_, _| {
             Ok(vec![
@@ -363,7 +395,7 @@ fn itn_outputs_lock_casing_and_punctuation() {
                     &logits,
                     &config(),
                     Asr::Qwen3,
-                    &ProtectedTerms::default()
+                    &RenderPolicy::default()
                 )
                 .unwrap()
                 .0,
@@ -383,15 +415,9 @@ fn eos_cannot_add_layout_and_cjk_punctuation_is_locked() {
         let mut c = config();
         c.punct_pair.bias[edit] = 30.;
         assert_eq!(
-            decode(
-                &atoms,
-                &logits,
-                &c,
-                Asr::Parakeet,
-                &ProtectedTerms::default()
-            )
-            .unwrap()
-            .0,
+            decode(&atoms, &logits, &c, Asr::Parakeet, &RenderPolicy::default())
+                .unwrap()
+                .0,
             "hello"
         );
     }
@@ -404,7 +430,7 @@ fn eos_cannot_add_layout_and_cjk_punctuation_is_locked() {
             &keep(atoms.items.len()),
             &c,
             Asr::Parakeet,
-            &ProtectedTerms::default()
+            &RenderPolicy::default()
         )
         .unwrap()
         .0,
@@ -454,7 +480,7 @@ fn prefix_deletion_promotes_sentence_start_without_breaking_lowercase_or_locked_
             logits[deleted_prefix - 1].action[10] = 20.;
         }
         assert_eq!(
-            decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+            decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
                 .unwrap()
                 .0,
             expected,
@@ -482,7 +508,7 @@ fn prose_false_code_spans_stay_as_heard_while_real_code_and_gated_spans_work() {
             logits[i].span[if i == span_range.start { 7 } else { 8 }] = 20.;
         }
         assert_eq!(
-            decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+            decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
                 .unwrap()
                 .0,
             raw,
@@ -503,7 +529,7 @@ fn prose_false_code_spans_stay_as_heard_while_real_code_and_gated_spans_work() {
             logits[i].span[if i == span_range.start { 7 } else { 8 }] = 20.;
         }
         assert_eq!(
-            decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+            decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
                 .unwrap()
                 .0,
             expected,
@@ -522,7 +548,7 @@ fn prose_false_code_spans_stay_as_heard_while_real_code_and_gated_spans_work() {
     logits[2].span[0] = 0.8;
     logits[2].span[8] = 1.1;
     assert_eq!(
-        decode(&atoms, &logits, &c, Asr::Qwen3, &ProtectedTerms::default())
+        decode(&atoms, &logits, &c, Asr::Qwen3, &RenderPolicy::default())
             .unwrap()
             .0,
         "call use state"

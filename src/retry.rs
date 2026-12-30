@@ -7,21 +7,19 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 
 use crate::audio::{TranscriptionRequest, WhisperClient};
-use crate::cleanup::Cleaner;
+use crate::cleanup::{Cleaner, Formatting};
 use crate::storage::{Db, Transcribed};
-use crate::utils::{self, CleanupStyle};
+use crate::utils;
 
 // The recorder can emit 64 MiB of PCM plus its 44-byte WAV header.
 const MAX_AUDIO_BYTES: u64 = 64 * 1024 * 1024 + 44;
 
-/// The cleanup a retry runs: the model, and the style in effect when the
-/// retry started (`None` when cleanup is off).
+/// The model and formatting preferences at the start of the retry.
 pub(crate) struct Cleanup {
     pub cleaner: Arc<Cleaner>,
-    pub style: Option<CleanupStyle>,
+    pub formatting: Arc<Formatting>,
 }
 
 pub struct RetryOutput {
@@ -170,15 +168,18 @@ async fn run_inner(
     let provider_name =
         provider.unwrap_or_else(|| crate::provider::effective_provider(&config.api));
     let cleanup = cleanup.unwrap_or_else(|| {
-        let settings =
-            crate::cleanup::effective_settings(&config.cleanup, &crate::provider::runtime_path());
+        let runtime = crate::provider::runtime_path();
+        let settings = crate::cleanup::effective_settings(&config.cleanup, &runtime);
         let cleaner = Arc::new(Cleaner::new(crate::cleanup::model_dir(&config.cleanup)));
         if settings.enabled {
             cleaner.warm();
         }
         Cleanup {
             cleaner,
-            style: settings.enabled.then_some(settings.style),
+            formatting: Arc::new(Formatting::load(
+                &runtime,
+                settings.enabled.then_some(settings.style),
+            )),
         }
     });
     let provider = config
@@ -267,20 +268,10 @@ async fn run_inner(
     }
 
     let transcript = response.text;
-    let cleaned = match cleanup.style {
-        Some(style) => {
-            let cleaner = Arc::clone(&cleanup.cleaner);
-            let text = transcript.clone();
-            let model = model.clone();
-            tokio::task::spawn_blocking(move || cleaner.clean_dictation(&text, style, &model))
-                .await
-                .unwrap_or_else(|err| {
-                    warn!(err = %err, "transcript cleanup task failed; keeping the words as heard");
-                    None
-                })
-        }
-        None => None,
-    };
+    let cleaned = cleanup
+        .formatting
+        .finalize(cleanup.cleaner, &transcript, model.clone())
+        .await;
     let saved_text = transcript.clone();
     let saved_cleaned = cleaned.clone();
     let persistence_cancel = cancel.clone();

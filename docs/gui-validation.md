@@ -35,7 +35,7 @@ dictator-gui --demo --snap out.png --scene settings --size 940x1120
 ```
 
 Scenes: `dictation`, `recording`, `history`, `history-edited`, `history-delete`, `history-failed`,
-`stats`, `settings`, `settings-editing`. A scene is a fixture, not end-to-end
+`stats`, `glossary`, `glossary-editing`, `settings`. A scene is a fixture, not end-to-end
 proof: the real window, input and a live daemon still need a person.
 
 ## Checked for the Rune rebuild (NixOS, niri)

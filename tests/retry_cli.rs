@@ -625,3 +625,46 @@ fn glossary_cli_edits_are_sent_with_each_retry() {
         ]
     );
 }
+
+#[test]
+fn local_formatting_keeps_the_provider_revision_and_private_aliases() {
+    let (endpoint, server) = spawn_provider(vec![(
+        "200 OK",
+        r#"{"text":"Open one password for PR thirty."}"#,
+    )]);
+    let env = TestEnvironment::new(&endpoint);
+    env.enable_vocabulary();
+    std::fs::write(
+        env.config_home.join("dictator/runtime.json"),
+        r#"{"version":1,"cleanup":{"enabled":false}}"#,
+    )
+    .unwrap();
+    for args in [
+        &["glossary", "add", "1password"][..],
+        &["glossary", "add-alias", "1password", "one password"],
+        &["glossary", "rename", "1password", "1Password"],
+    ] {
+        let output = env.run(args);
+        assert!(output.status.success(), "{}", output_details(&output));
+    }
+    let audio = env.home.join("input.wav");
+    pcm_wav(&audio);
+    let retry = env.run(&["retry", audio.to_str().unwrap()]);
+    assert!(retry.status.success(), "{}", output_details(&retry));
+    assert_eq!(retry.stdout, b"Open 1Password for PR 30.\n");
+    let requests = server.join().unwrap();
+    assert_eq!(
+        form_field(&requests[0], "vocabulary").as_deref(),
+        Some(r#"["1Password"]"#)
+    );
+    let db = Db::open(&env.database_path()).unwrap();
+    let history = db.get_history(&Default::default()).unwrap();
+    let row = &history.recordings[0];
+    assert!(!row.edited);
+    let revisions = db.get_recording(row.id).unwrap().unwrap().revisions;
+    assert_eq!(revisions.len(), 2);
+    assert_eq!(revisions[0].source, "model");
+    assert_eq!(revisions[0].text, "Open one password for PR thirty.");
+    assert_eq!(revisions[1].source, "cleanup");
+    assert_eq!(revisions[1].text, "Open 1Password for PR 30.");
+}

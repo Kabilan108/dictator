@@ -17,10 +17,29 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::NumberMode;
 use crate::provider::{load_runtime_entry, save_runtime_entry};
 use crate::utils::{CleanupConfig, CleanupStyle};
 
 const RUNTIME_KEY: &str = "cleanup";
+
+const NUMBER_KEY: &str = "number_mode";
+
+pub fn load_number_mode(path: &Path) -> Result<NumberMode> {
+    load_runtime_entry(path, NUMBER_KEY)?
+        .map(serde_json::from_value)
+        .transpose()
+        .with_context(|| format!("invalid number mode in {}", path.display()))
+        .map(Option::unwrap_or_default)
+}
+
+pub fn save_number_mode(path: &Path, mode: NumberMode) -> Result<NumberMode> {
+    let value = (mode != NumberMode::default())
+        .then(|| serde_json::to_value(mode))
+        .transpose()?;
+    save_runtime_entry(path, NUMBER_KEY, value)?;
+    load_number_mode(path)
+}
 
 /// Whether cleanup runs, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +120,24 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn numbers_are_independent_of_cleanup_and_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime.json");
+        assert_eq!(load_number_mode(&path).unwrap(), NumberMode::Technical);
+        let other = json!({"version":1,"active_provider":"mock","cleanup":{"enabled":false}});
+        std::fs::write(&path, other.to_string()).unwrap();
+        for mode in [
+            NumberMode::Original,
+            NumberMode::Always,
+            NumberMode::Technical,
+        ] {
+            assert_eq!(save_number_mode(&path, mode).unwrap(), mode);
+            assert_eq!(load_number_mode(&path).unwrap(), mode);
+        }
+        assert_eq!(stored(&path), other);
+    }
 
     fn config(enabled: bool, style: CleanupStyle) -> CleanupConfig {
         CleanupConfig {

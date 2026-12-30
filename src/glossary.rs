@@ -1,16 +1,23 @@
 //! The user's vocabulary glossary: terms sent in the `vocabulary` form field
 //! of a transcription request so the server (siren) boosts their spelling.
 //!
+//! Accepted spoken aliases live in the same file and apply locally only.
 //! The file lives in the data directory, because Home Manager owns
 //! `config.json` and the desktop app and CLI must be able to edit the list:
 //!
 //! ```json
 //! {"version": 1, "terms": ["Claude", "tmux"]}
+//! {"version": 2, "entries": [{"term":"1Password","aliases":["one password"]}]}
 //! ```
 //!
 //! A missing file sends no `vocabulary` field, so the server uses its default
 //! list. A file with an empty `terms` list sends `[]`, which turns boosting off.
 
+mod aliases;
+
+pub use aliases::{Aliases, suggestions};
+
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -25,7 +32,8 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::utils::{DATA_DIR, create_private_dir};
 
-pub const GLOSSARY_VERSION: u32 = 1;
+pub const GLOSSARY_VERSION: u32 = 2;
+const TERMS_VERSION: u32 = 1;
 /// siren rejects a `vocabulary` field with more terms than this.
 pub const MAX_TERMS: usize = 200;
 /// siren rejects a term longer than this many characters after trimming.
@@ -38,10 +46,30 @@ pub fn glossary_path() -> PathBuf {
     DATA_DIR.join(GLOSSARY_FILE)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// A preferred spelling and only the spoken forms the user has accepted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub term: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+}
+
+impl From<String> for Entry {
+    fn from(term: String) -> Self {
+        Self {
+            term,
+            aliases: Vec::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct GlossaryFile {
     version: u32,
-    terms: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terms: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries: Option<Vec<Entry>>,
 }
 
 /// Trims `raw` and checks it against siren's per-term rules.
@@ -103,64 +131,119 @@ pub fn sanitize(terms: &[String]) -> (Vec<String>, Vec<String>) {
     (kept, dropped)
 }
 
-/// Appends a term. Fails with a message fit for the user when the term is
-/// invalid, already present (ignoring case), or the list is full.
+fn spellings(entries: Vec<Entry>) -> Vec<String> {
+    entries.into_iter().map(|entry| entry.term).collect()
+}
+
+/// Keep the original term-only API for callers without local aliases.
+fn change_terms(
+    terms: &mut Vec<String>,
+    change: impl FnOnce(&mut Vec<Entry>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut entries = terms.iter().cloned().map(Entry::from).collect();
+    change(&mut entries)?;
+    *terms = spellings(entries);
+    Ok(())
+}
+
 pub fn insert_term(terms: &mut Vec<String>, raw: &str) -> Result<(), String> {
+    change_terms(terms, |entries| insert_entry(entries, raw))
+}
+
+pub fn delete_term(terms: &mut Vec<String>, raw: &str) -> Result<(), String> {
+    change_terms(terms, |entries| delete_entry(entries, raw))
+}
+
+pub fn replace_term(terms: &mut Vec<String>, from: &str, to: &str) -> Result<(), String> {
+    change_terms(terms, |entries| replace_entry(entries, from, to))
+}
+
+fn check_alias_conflict(entries: &[Entry], name: &str) -> Result<(), String> {
+    if let Some(owner) = entries
+        .iter()
+        .find(|entry| entry.aliases.iter().any(|a| same_term(a, name)))
+    {
+        return Err(format!(
+            "\"{name}\" is already an alias for \"{}\"",
+            owner.term
+        ));
+    }
+    Ok(())
+}
+
+fn position(entries: &[Entry], name: &str) -> Result<usize, String> {
+    entries
+        .iter()
+        .position(|entry| same_term(&entry.term, name))
+        .ok_or_else(|| format!("\"{}\" is not in the glossary", name.trim()))
+}
+
+pub fn insert_entry(entries: &mut Vec<Entry>, raw: &str) -> Result<(), String> {
     let term = normalize_term(raw)?;
-    if terms.iter().any(|existing| same_term(existing, &term)) {
+    if entries.iter().any(|entry| same_term(&entry.term, &term)) {
         return Err(format!("\"{term}\" is already in the glossary"));
     }
-    if terms.len() >= MAX_TERMS {
+    check_alias_conflict(entries, &term)?;
+    if entries.len() >= MAX_TERMS {
         return Err(format!("The glossary is full ({MAX_TERMS} terms)"));
     }
-    terms.push(term);
+    entries.push(Entry::from(term));
     Ok(())
 }
 
-/// Removes every entry that matches `raw`, ignoring case and surrounding
-/// whitespace.
-pub fn delete_term(terms: &mut Vec<String>, raw: &str) -> Result<(), String> {
-    let before = terms.len();
-    terms.retain(|existing| !same_term(existing, raw));
-    if terms.len() == before {
-        return Err(format!("\"{}\" is not in the glossary", raw.trim()));
-    }
+pub fn delete_entry(entries: &mut Vec<Entry>, raw: &str) -> Result<(), String> {
+    position(entries, raw)?;
+    entries.retain(|entry| !same_term(&entry.term, raw));
     Ok(())
 }
 
-/// Replaces the first entry matching `from` (ignoring case and surrounding
-/// whitespace) with `to`, keeping its position. `to` may differ from `from`
-/// only in case, but must not duplicate another term. Other entries matching
-/// `from` are duplicates and are dropped.
-pub fn replace_term(terms: &mut Vec<String>, from: &str, to: &str) -> Result<(), String> {
+/// Preserve position and aliases across renames, including case-only changes.
+/// Drop any duplicate spellings in a hand-edited version 1 file.
+pub fn replace_entry(entries: &mut Vec<Entry>, from: &str, to: &str) -> Result<(), String> {
     let to = normalize_term(to)?;
-    let Some(index) = terms.iter().position(|existing| same_term(existing, from)) else {
-        return Err(format!("\"{}\" is not in the glossary", from.trim()));
-    };
-    if terms
+    let index = position(entries, from)?;
+    if entries
         .iter()
-        .any(|existing| !same_term(existing, from) && same_term(existing, &to))
+        .any(|entry| !same_term(&entry.term, from) && same_term(&entry.term, &to))
     {
         return Err(format!("\"{to}\" is already in the glossary"));
     }
-    *terms = std::mem::take(terms)
-        .into_iter()
-        .enumerate()
-        .filter_map(|(position, existing)| {
-            if position == index {
-                Some(to.clone())
-            } else if same_term(&existing, from) {
-                None
-            } else {
-                Some(existing)
-            }
-        })
-        .collect();
+    check_alias_conflict(entries, &to)?;
+    entries[index].term = to;
+    let mut rest = entries.split_off(index + 1);
+    rest.retain(|entry| !same_term(&entry.term, from));
+    entries.append(&mut rest);
     Ok(())
 }
 
-/// Reads the stored terms as written. `None` means the file does not exist.
+pub fn insert_alias(entries: &mut [Entry], term: &str, raw: &str) -> Result<(), String> {
+    let alias = normalize_term(raw)?;
+    let index = position(entries, term)?;
+    if entries.iter().any(|entry| same_term(&entry.term, &alias)) {
+        return Err(format!("\"{alias}\" is already a glossary term"));
+    }
+    check_alias_conflict(entries, &alias)?;
+    entries[index].aliases.push(alias);
+    Ok(())
+}
+
+pub fn delete_alias(entries: &mut [Entry], term: &str, raw: &str) -> Result<(), String> {
+    let index = position(entries, term)?;
+    let aliases = &mut entries[index].aliases;
+    let before = aliases.len();
+    aliases.retain(|a| !same_term(a, raw));
+    if aliases.len() == before {
+        return Err(format!("\"{}\" is not an alias for \"{term}\"", raw.trim()));
+    }
+    Ok(())
+}
+
 pub fn load(path: &Path) -> Result<Option<Vec<String>>> {
+    Ok(load_entries(path)?.map(spellings))
+}
+
+/// Read the stored glossary. A missing file and an empty one differ.
+pub fn load_entries(path: &Path) -> Result<Option<Vec<Entry>>> {
     match File::open(path) {
         Ok(file) => read_open(path, file).map(Some),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -168,47 +251,87 @@ pub fn load(path: &Path) -> Result<Option<Vec<String>>> {
     }
 }
 
-fn read_open(path: &Path, mut file: File) -> Result<Vec<String>> {
+// Reject ambiguous mappings even on hand edits. Check before upgrading a
+// legacy file too, so we never write an unreadable glossary.
+fn validate_entries(entries: &[Entry]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for entry in entries {
+        for name in std::iter::once(&entry.term).chain(&entry.aliases) {
+            let clean = normalize_term(name).map_err(anyhow::Error::msg)?;
+            if &clean != name {
+                bail!("Remove leading or trailing spaces from {name:?}");
+            }
+            if !seen.insert(clean.to_lowercase()) {
+                bail!("Duplicate glossary term or alias {name:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_open(path: &Path, mut file: File) -> Result<Vec<Entry>> {
     let mut data = Vec::new();
     file.read_to_end(&mut data)
         .with_context(|| format!("failed to read {}", path.display()))?;
     let glossary: GlossaryFile = serde_json::from_slice(&data)
         .with_context(|| format!("failed to parse {}", path.display()))?;
-    if glossary.version != GLOSSARY_VERSION {
-        bail!(
-            "unsupported glossary version {} in {}",
-            glossary.version,
+    match (glossary.version, glossary.terms, glossary.entries) {
+        (TERMS_VERSION, Some(terms), None) => Ok(terms.into_iter().map(Entry::from).collect()),
+        (GLOSSARY_VERSION, None, Some(entries)) => {
+            validate_entries(&entries)?;
+            Ok(entries)
+        }
+        (TERMS_VERSION | GLOSSARY_VERSION, _, _) => {
+            bail!("invalid glossary layout in {}", path.display())
+        }
+        (version, _, _) => bail!(
+            "unsupported glossary version {version} in {}",
             path.display()
-        );
+        ),
     }
-    Ok(glossary.terms)
 }
 
-/// Adds a term to the file, creating it if needed, and returns the new list.
 pub fn add(path: &Path, raw: &str) -> Result<Vec<String>> {
-    edit(path, |terms| insert_term(terms, raw))
+    add_entry(path, raw).map(spellings)
 }
 
-/// Removes a term from the file and returns the new list. Removing the last
-/// term leaves an empty list, which turns boosting off.
 pub fn remove(path: &Path, raw: &str) -> Result<Vec<String>> {
-    edit(path, |terms| delete_term(terms, raw))
+    remove_entry(path, raw).map(spellings)
 }
 
-/// Renames a term in the file and returns the new list.
 pub fn rename(path: &Path, from: &str, to: &str) -> Result<Vec<String>> {
-    edit(path, |terms| replace_term(terms, from, to))
+    rename_entry(path, from, to).map(spellings)
+}
+
+pub fn add_entry(path: &Path, raw: &str) -> Result<Vec<Entry>> {
+    edit(path, |entries| insert_entry(entries, raw))
+}
+
+pub fn remove_entry(path: &Path, raw: &str) -> Result<Vec<Entry>> {
+    edit(path, |entries| delete_entry(entries, raw))
+}
+
+pub fn rename_entry(path: &Path, from: &str, to: &str) -> Result<Vec<Entry>> {
+    edit(path, |entries| replace_entry(entries, from, to))
+}
+
+pub fn add_alias(path: &Path, term: &str, alias: &str) -> Result<Vec<Entry>> {
+    edit(path, |entries| insert_alias(entries, term, alias))
+}
+
+pub fn remove_alias(path: &Path, term: &str, alias: &str) -> Result<Vec<Entry>> {
+    edit(path, |entries| delete_alias(entries, term, alias))
 }
 
 fn edit(
     path: &Path,
-    change: impl FnOnce(&mut Vec<String>) -> Result<(), String>,
-) -> Result<Vec<String>> {
+    change: impl FnOnce(&mut Vec<Entry>) -> Result<(), String>,
+) -> Result<Vec<Entry>> {
     let _lock = lock(path)?;
-    let mut terms = load(path)?.unwrap_or_default();
-    change(&mut terms).map_err(|message| anyhow!(message))?;
-    write(path, &terms)?;
-    Ok(terms)
+    let mut entries = load_entries(path)?.unwrap_or_default();
+    change(&mut entries).map_err(anyhow::Error::msg)?;
+    write(path, &entries)?;
+    Ok(entries)
 }
 
 /// Serializes read-modify-write cycles between the desktop app and the CLI.
@@ -253,16 +376,28 @@ fn lock(path: &Path) -> Result<GlossaryLock> {
 }
 
 /// Replaces the file atomically, so the daemon never reads a partial list.
-fn write(path: &Path, terms: &[String]) -> Result<()> {
+fn write(path: &Path, entries: &[Entry]) -> Result<()> {
     let parent = parent_dir(path)?;
     let temp_path = parent.join(format!(
         ".{GLOSSARY_FILE}.{}.{}.tmp",
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    let glossary = GlossaryFile {
-        version: GLOSSARY_VERSION,
-        terms: terms.to_vec(),
+    // Use v1 while possible. Older clients reject v2 on edit, protecting
+    // accepted aliases from silent deletion.
+    let glossary = if entries.iter().all(|entry| entry.aliases.is_empty()) {
+        GlossaryFile {
+            version: TERMS_VERSION,
+            terms: Some(entries.iter().map(|entry| entry.term.clone()).collect()),
+            entries: None,
+        }
+    } else {
+        validate_entries(entries)?;
+        GlossaryFile {
+            version: GLOSSARY_VERSION,
+            terms: None,
+            entries: Some(entries.to_vec()),
+        }
     };
     let result = (|| -> Result<()> {
         let mut temp = OpenOptions::new()
@@ -354,7 +489,7 @@ impl Vocabulary {
         }
         let terms = match read_open(&self.path, file) {
             Ok(stored) => {
-                let (terms, dropped) = sanitize(&stored);
+                let (terms, dropped) = sanitize(&spellings(stored));
                 for entry in dropped {
                     warn!(entry = %entry, "dropping glossary entry");
                 }
@@ -575,7 +710,7 @@ mod tests {
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             stored,
-            serde_json::json!({"version": GLOSSARY_VERSION, "terms": ["Sietch", "Claude"]})
+            serde_json::json!({"version": TERMS_VERSION, "terms": ["Sietch", "Claude"]})
         );
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -599,18 +734,76 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(GLOSSARY_FILE);
 
-        fs::write(&path, br#"{"version": 2, "terms": []}"#).unwrap();
+        fs::write(&path, br#"{"version": 3, "terms": []}"#).unwrap();
         assert!(
             load(&path)
                 .unwrap_err()
                 .to_string()
-                .contains("unsupported glossary version 2")
+                .contains("unsupported glossary version 3")
         );
         assert!(add(&path, "x").is_err(), "an edit must not reset the file");
-        assert_eq!(fs::read(&path).unwrap(), br#"{"version": 2, "terms": []}"#);
+        assert_eq!(fs::read(&path).unwrap(), br#"{"version": 3, "terms": []}"#);
 
         fs::write(&path, b"not json").unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn accepting_an_alias_upgrades_only_the_local_glossary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(GLOSSARY_FILE);
+        let vocabulary = Vocabulary::new(path.clone());
+        fs::write(&path, br#"{"version": 1, "terms": ["1password", "PR"]}"#).unwrap();
+        let entries = load_entries(&path).unwrap().unwrap();
+        assert_eq!(
+            suggestions(&entries[0].term),
+            ["one password", "onepassword"]
+        );
+        let apply = |entries: &[Entry]| Aliases::new(entries).resolve("One Password!").0;
+        assert_eq!(apply(&entries), "One Password!");
+        assert_eq!(vocabulary.current(), Some(strings(&["1password", "PR"])));
+
+        add_alias(&path, "1Password", " one Password ").unwrap();
+        rename(&path, "1password", "1Password").unwrap();
+        add(&path, "qEEG").unwrap();
+        remove(&path, "PR").unwrap();
+        let entries = load_entries(&path).unwrap().unwrap();
+        assert_eq!(entries[0].aliases, ["one Password"]);
+        assert_eq!(apply(&entries), "1Password!");
+        assert_eq!(vocabulary.current(), Some(strings(&["1Password", "qEEG"])));
+        assert_eq!(load(&path).unwrap(), vocabulary.current());
+
+        let entries = remove_alias(&path, "1password", "ONE PASSWORD").unwrap();
+        assert_eq!(apply(&entries), "One Password!");
+        assert_eq!(load_entries(&path).unwrap().unwrap(), entries);
+        add_alias(&path, "qEEG", "cue eeg").unwrap();
+        remove(&path, "qEEG").unwrap();
+        assert!(add_entry(&path, "cue EEG").is_ok(), "no orphan aliases");
+    }
+
+    #[test]
+    fn ambiguous_or_invalid_aliases_never_overwrite_saved_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(GLOSSARY_FILE);
+        add(&path, "1Password").unwrap();
+        add(&path, "1Pass").unwrap();
+        add_alias(&path, "1Pass", "one pass").unwrap();
+        let before = fs::read(&path).unwrap();
+        for invalid in ["", "a\nb", "1pass", " One PASS "] {
+            assert!(add_alias(&path, "1Password", invalid).is_err());
+        }
+        assert!(add_alias(&path, "missing", "one password").is_err());
+        assert!(remove_alias(&path, "1Password", "one pass").is_err());
+        assert!(rename(&path, "1Pass", "one Pass").is_err());
+        assert!(add(&path, "one pAss").is_err());
+        assert_eq!(before, fs::read(&path).unwrap());
+
+        let ambiguous =
+            br#"{"version":2,"entries":[{"term":"A","aliases":["foo"]},{"term":"Foo"}]}"#;
+        fs::write(&path, ambiguous).unwrap();
+        assert!(load_entries(&path).is_err());
+        assert!(add(&path, "other").is_err());
+        assert_eq!(fs::read(&path).unwrap(), ambiguous);
     }
 
     #[test]

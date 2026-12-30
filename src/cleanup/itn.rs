@@ -49,7 +49,7 @@ const ONES: &[(&str, u128)] = &[
     ("nineteen", 19),
 ];
 
-const TENS: &[(&str, u128)] = &[
+pub(super) const TENS: &[(&str, u128)] = &[
     ("twenty", 20),
     ("thirty", 30),
     ("forty", 40),
@@ -236,7 +236,7 @@ fn lookup<T: Copy>(table: &[(&str, T)], word: &str) -> Option<T> {
         .map(|&(_, value)| value)
 }
 
-fn ones(word: &str) -> Option<u128> {
+pub(super) fn ones(word: &str) -> Option<u128> {
     lookup(ONES, word)
 }
 
@@ -320,7 +320,7 @@ enum Last {
 
 /// English cardinal words, round hundreds included ("twenty four hundred"
 /// is 2400). Spoken single digits are a digit string, not a number.
-fn int_words(words: &[String]) -> Option<u128> {
+pub(super) fn int_words(words: &[String]) -> Option<u128> {
     if words.is_empty() {
         return None;
     }

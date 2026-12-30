@@ -220,7 +220,7 @@ pub(super) fn glossary_notes(
     let mut notes = Vec::new();
     if !send_vocabulary {
         notes.push(format!(
-            "Not sent: provider \"{provider}\" does not set send_vocabulary."
+            "The {provider} provider does not receive glossary terms. Aliases still apply locally."
         ));
     }
     match glossary {
@@ -228,7 +228,7 @@ pub(super) fn glossary_notes(
             "No glossary yet, so the server uses its default list. Adding a term creates one."
                 .to_string(),
         ),
-        Some(glossary) if glossary.terms.is_empty() => {
+        Some(glossary) if glossary.entries.is_empty() => {
             notes.push("The glossary is empty, so boosting is off.".to_string())
         }
         _ => {}
@@ -808,11 +808,14 @@ mod state_tests {
         let missing = Glossary::default();
         let empty = Glossary {
             exists: true,
-            terms: Vec::new(),
+            entries: Vec::new(),
         };
         let filled = Glossary {
             exists: true,
-            terms: vec!["Claude".to_string()],
+            entries: vec![crate::glossary::Entry {
+                term: "Claude".into(),
+                aliases: vec![],
+            }],
         };
 
         assert!(glossary_notes(Some(&filled), true, "siren").is_empty());
@@ -827,7 +830,7 @@ mod state_tests {
         );
         assert_eq!(
             glossary_notes(Some(&filled), false, "openai"),
-            ["Not sent: provider \"openai\" does not set send_vocabulary."]
+            ["The openai provider does not receive glossary terms. Aliases still apply locally."]
         );
     }
 
