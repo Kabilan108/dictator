@@ -879,6 +879,7 @@ pub(super) const OVERSHOOT_ROOM: f32 = 12.0;
 
 #[cfg(test)]
 mod tests {
+    use super::super::placement::Toolbar;
     use super::*;
 
     #[test]
@@ -931,7 +932,11 @@ mod tests {
         assert!(SURFACE.0 <= 720.0 && SURFACE.1 <= 300.0);
         for placement in [Placement::Floating, Placement::Bottom, Placement::Top] {
             // The slate is still docking as a paste grows the island.
-            let stack = placement.gap() + placement.lift() + TALLEST_PILL + SLATE_GAP + slate.1;
+            let stack = placement.gap()
+                + placement.lift(Toolbar::Card)
+                + TALLEST_PILL
+                + SLATE_GAP
+                + slate.1;
             assert!(
                 stack + OVERSHOOT_ROOM + SHADOW_ROOM <= SURFACE.1,
                 "{placement:?}: {stack} leaves no room"

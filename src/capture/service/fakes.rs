@@ -90,6 +90,8 @@ pub struct Script {
     pub calls: Vec<String>,
     pub session: Option<Session>,
     pub had_provider: bool,
+    /// How long ink stays, as the overlay and then the pipeline were told.
+    pub ink_holds: Vec<u64>,
     pub clipboard: Clip,
     pub on_death: Option<OnDeath>,
     pub overlay_handle: Option<ServiceHandle>,
@@ -149,6 +151,7 @@ impl Fakes {
             desktop_audio: false,
             tracks: Vec::new(),
             keys: Default::default(),
+            ink_hold_ms: 650,
             fps: 60,
         })
     }
@@ -498,6 +501,7 @@ impl Overlay for Fakes {
     fn show(&self, setup: OverlaySetup, service: ServiceHandle) -> Result<(), String> {
         self.dawdle();
         self.script().clocks.overlay = Some(setup.clock);
+        self.script().ink_holds.push(setup.ink_hold_ms);
         let how = self.script().overlay;
         act(how, "overlay", None)?;
         self.call("opening");
@@ -600,6 +604,7 @@ impl Pipeline for Fakes {
         let how = {
             let mut script = self.script();
             script.session = Some(input.session);
+            script.ink_holds.push(input.ink_hold_ms);
             script.had_provider = input.provider.is_ok();
             script.pipeline
         };

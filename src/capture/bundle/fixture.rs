@@ -511,6 +511,7 @@ pub fn build_in(library: &Library) -> Built {
     let provider = Provider::start(vec![verbose_reply()]);
     build(
         &Request {
+            ink_hold_ms: 650,
             session: &session(),
             movie: &movie,
             narration: Some(&wav),

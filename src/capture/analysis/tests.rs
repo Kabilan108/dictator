@@ -123,7 +123,7 @@ fn each_mark_and_the_scroll_get_a_keyframe_cropped_to_their_window() {
             (KeyframeReason::Speech, "Now scroll."),
         ]
     );
-    let drawn = ink::drawn(&session.strokes, &session.pauses);
+    let drawn = ink::drawn(&session.strokes, &session.pauses, INK_HOLD_MS);
     for (mark, keyframe) in analysis.marks.iter().zip(&analysis.keyframes) {
         assert!(mark_on_keyframe(mark, keyframe));
         for &s in &mark.strokes {

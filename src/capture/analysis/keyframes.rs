@@ -569,7 +569,7 @@ pub(super) fn select_keyframes(
     // keyframes wait for it to go if the screen stays the same until then.
     let clear_of_ink = |screen: usize| {
         let t = screens[screen].t;
-        let last = t + ink::INK_HOLD_MS + ink::INK_FADE_MS + 2 * ink::SETTLE_MS;
+        let last = t + recording.overlay.ink_stays_ms() + 2 * ink::SETTLE_MS;
         (screen..screens.len())
             .take_while(|&i| screens[i].t <= last && differ(screen, i) < CUE_NOVELTY)
             .find(|&i| recording.overlay.is_clear_of_ink(screens[i].t))
@@ -1594,7 +1594,7 @@ mod tests {
         assert_eq!(marks.len(), 1);
         assert_eq!(selected[0].t, 4_520);
         assert!(
-            ink::drawn(&strokes, &[])
+            ink::drawn(&strokes, &[], ink::INK_HOLD_MS)
                 .iter()
                 .all(|drawn| drawn.opacity(selected[0].t) == 1.0)
         );

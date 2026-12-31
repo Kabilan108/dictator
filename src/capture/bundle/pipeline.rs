@@ -22,8 +22,8 @@ use super::store::{CONTACT_SHEET, SUMMARY, adopt, private_subdir, publish, write
 use super::summary::summary_markdown;
 use super::transcript::{Narrator, missing};
 use crate::capture::analysis::{
-    Analysis, CANDIDATE_EDGE, CANDIDATE_INTERVAL_MS, Candidates, Options, analyse, crop_frame,
-    pixel_rect,
+    Analysis, CANDIDATE_EDGE, CANDIDATE_INTERVAL_MS, Candidates, Options, OverlayLook, analyse,
+    crop_frame, pixel_rect,
 };
 use crate::capture::model::{
     Annotation, Event, Frame, Keyframe, KeyframeReason, Mark, Session, Shape, Transcript,
@@ -46,6 +46,8 @@ pub struct Request<'a> {
     pub movie: &'a Path,
     /// 16-bit mono WAV on the movie's clock.
     pub narration: Option<&'a Path>,
+    /// How long finished ink stayed before it began to fade.
+    pub ink_hold_ms: u64,
     /// From [`super::Library::create`]. The movie may already be inside.
     pub dir: &'a Path,
 }
@@ -151,7 +153,13 @@ pub fn build(
         .is_some();
 
     step("Choosing frames", None);
-    let options = Options::default();
+    let options = Options {
+        overlay: OverlayLook {
+            ink_hold_ms: request.ink_hold_ms,
+            ..OverlayLook::default()
+        },
+        ..Options::default()
+    };
     let analysis = catch_unwind(AssertUnwindSafe(|| {
         analyse(&session, &transcript, &candidates, &options)
     }))
@@ -636,6 +644,7 @@ mod tests {
             let provider = Provider::start(vec![reply]);
             build(
                 &Request {
+                    ink_hold_ms: 650,
                     session: &fixture::session(),
                     movie: &movie,
                     narration: Some(&voice),
@@ -734,6 +743,7 @@ mod tests {
             };
             let built = build(
                 &Request {
+                    ink_hold_ms: 650,
                     session: &session,
                     movie: &movie,
                     narration: Some(&voice),
@@ -763,6 +773,7 @@ mod tests {
             let cancel = CancellationToken::new();
             let result = build(
                 &Request {
+                    ink_hold_ms: 650,
                     session: &fixture::session(),
                     movie: &movie,
                     narration: None,
@@ -794,6 +805,7 @@ mod tests {
         cancel.cancel();
         let result = build(
             &Request {
+                ink_hold_ms: 650,
                 session: &fixture::session(),
                 movie: &movie,
                 narration: None,

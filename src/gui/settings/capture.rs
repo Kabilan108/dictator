@@ -22,6 +22,14 @@ const KEYS: [(KeyDisplay, &str); 2] = [
     (KeyDisplay::Shortcuts, "Shortcuts"),
     (KeyDisplay::Off, "Off"),
 ];
+const HOLDS: [(u64, &str); 6] = [
+    (650, "0.65 s"),
+    (1_000, "1 s"),
+    (2_000, "2 s"),
+    (3_000, "3 s"),
+    (5_000, "5 s"),
+    (10_000, "10 s"),
+];
 const RATES: [(u32, &str); 3] = [(30, "30"), (60, "60"), (120, "120")];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,6 +177,24 @@ pub(super) fn section(ui: &Ui, p: Paint) -> El {
         ),
         keys::draw_key_row(ui, p),
         keys::drawing_keys_row(ui, p),
+        controls::setting_row(
+            p,
+            "capture-ink-hold",
+            "Drawings fade after",
+            Some(
+                "How long a drawing stays once you lift the pen. Drawing again before then keeps it",
+            ),
+            choice(
+                ui,
+                p,
+                "Drawings fade after",
+                &HOLDS.map(|(_, label)| label),
+                HOLDS
+                    .iter()
+                    .position(|(hold, _)| *hold == settings.ink_hold_ms),
+                |wanted, index| wanted.ink_hold_ms = HOLDS[index].0,
+            ),
+        ),
         controls::setting_row(
             p,
             "capture-keys",

@@ -193,6 +193,7 @@ in
             directory = "~/media/recordings";
             draw_key = "leftalt";
             drawing_keys.pin = "n";
+            ink_hold_ms = 2000;
             keys = "shortcuts";
             fps = 60;
             meeting_command = [
@@ -213,7 +214,8 @@ in
           `draw_key` is a key that types nothing, by its evdev name.
           `drawing_keys` gives a letter or digit to `pen`, `pin`, `arrow`,
           `rectangle`, `undo`, `clear`, `red`, `yellow`, `green`, `blue` or
-          `white`; those left out keep their usual keys.
+          `white`; those left out keep their usual keys. `ink_hold_ms` is how
+          long a drawing stays before it fades, 650 unless set.
 
           Commands are argument lists, run without a shell. `{recording}`,
           `{title}`, `{bundle}`, `{started_at}`, `{duration_seconds}` and

@@ -23,7 +23,7 @@
           pkgs = import nixpkgs { inherit system; };
           lib = pkgs.lib;
           craneLib = crane.mkLib pkgs;
-          version = "3.5.0";
+          version = "4.0.0";
           guiLibraryPath = lib.makeLibraryPath (
             with pkgs;
             [

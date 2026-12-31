@@ -12,7 +12,7 @@
 use rune::Spring;
 
 use super::model::{Mode, Model};
-use super::placement::Placement;
+use super::placement::{Placement, Toolbar};
 use super::slate::{Column, Slate};
 
 /// The pause between one content leaving and the next arriving.
@@ -169,11 +169,11 @@ pub(super) struct Motion {
 
 impl Motion {
     pub(super) fn new(placement: Placement) -> Self {
-        Self::standing(placement, false)
+        Self::standing(placement, Toolbar::Gone)
     }
 
     /// An island yet to appear, already in the place `toolbar` leaves it.
-    fn standing(placement: Placement, toolbar: bool) -> Self {
+    fn standing(placement: Placement, toolbar: Toolbar) -> Self {
         let (stance, lift) = placement.stand(toolbar);
         let (width, height) = stance.seed();
         let attached = stance.attached();
@@ -401,7 +401,7 @@ impl Motion {
 
     /// Drops all motion, for a reveal that starts from inside the edge or
     /// from a dot, in the place `toolbar` leaves the island.
-    pub(super) fn reset(&mut self, toolbar: bool) {
+    pub(super) fn reset(&mut self, toolbar: Toolbar) {
         *self = Self::standing(self.placement, toolbar);
     }
 }
@@ -766,7 +766,7 @@ mod tests {
         run(&mut motion, &model, 4.3, 1.5);
         assert!(motion.retracted());
 
-        motion.reset(false);
+        motion.reset(Toolbar::Gone);
         state(&mut model, StateValue::Recording, 6.0);
         speaking(&mut model, 6.5);
         preview(&mut model, 1, "Short", 6.5);
@@ -796,8 +796,8 @@ mod tests {
         assert!((motion.slate.presence.x - 1.0).abs() < 1e-3);
     }
 
-    fn toolbar(model: &mut Model, up: bool) {
-        model.apply(Input::Toolbar { up }, 0.0);
+    fn toolbar(model: &mut Model, toolbar: Toolbar) {
+        model.apply(Input::Toolbar(toolbar), 0.0);
     }
 
     #[test]
@@ -811,8 +811,8 @@ mod tests {
             run(&mut motion, &model, 0.0, 2.5);
             assert_eq!(motion.raised(), 0.0, "{placement:?}");
 
-            let lift = placement.lift();
-            toolbar(&mut model, true);
+            let lift = placement.lift(Toolbar::Card);
+            toolbar(&mut model, Toolbar::Card);
             let mut t = 2.5;
             let (mut highest, mut last) = (0.0_f32, 0.0);
             while t < 4.0 {
@@ -836,7 +836,7 @@ mod tests {
                 "{placement:?}: past the surface's room: {highest}"
             );
 
-            toolbar(&mut model, false);
+            toolbar(&mut model, Toolbar::Gone);
             let mut lowest = f32::MAX;
             while t < 5.5 {
                 motion.step(&model, t, FRAME, fit, &column());
@@ -857,13 +857,17 @@ mod tests {
         for placement in [Placement::Floating, Placement::Bottom] {
             let mut motion = Motion::new(placement);
             let mut model = Model::default();
-            toolbar(&mut model, true);
+            toolbar(&mut model, Toolbar::Bar);
             state(&mut model, StateValue::Recording, 0.0);
             motion.reset(model.toolbar);
             let mut t = 0.0;
             while t < 1.5 {
                 motion.step(&model, t, FRAME, fit, &column());
-                assert_eq!(motion.lift.x, placement.lift(), "{placement:?} at {t}");
+                assert_eq!(
+                    motion.lift.x,
+                    placement.lift(Toolbar::Bar),
+                    "{placement:?} at {t}"
+                );
                 assert!(motion.height.x >= Placement::Floating.seed().1);
                 t += f64::from(FRAME);
             }
@@ -872,10 +876,14 @@ mod tests {
             // Off its edge it closes into a dot there, whatever becomes of
             // the toolbar by then.
             state(&mut model, StateValue::Idle, t);
-            toolbar(&mut model, false);
+            toolbar(&mut model, Toolbar::Gone);
             while !motion.retracted() {
                 motion.step(&model, t, FRAME, fit, &column());
-                assert_eq!(motion.lift.x, placement.lift(), "{placement:?} at {t}");
+                assert_eq!(
+                    motion.lift.x,
+                    placement.lift(Toolbar::Bar),
+                    "{placement:?} at {t}"
+                );
                 assert!(motion.height.x > 13.0, "{placement:?}: {}", motion.height.x);
                 t += f64::from(FRAME);
                 assert!(t < 3.0, "{placement:?}: never left");
@@ -890,12 +898,12 @@ mod tests {
     fn a_toolbar_that_goes_as_an_attached_island_appears_leaves_it_solid() {
         let mut motion = Motion::new(Placement::Bottom);
         let mut model = Model::default();
-        toolbar(&mut model, true);
+        toolbar(&mut model, Toolbar::Bar);
         state(&mut model, StateValue::Recording, 0.0);
         motion.reset(model.toolbar);
         run(&mut motion, &model, 0.0, 0.05);
         assert!(motion.fade.x < 0.9);
-        toolbar(&mut model, false);
+        toolbar(&mut model, Toolbar::Gone);
         run(&mut motion, &model, 0.05, 1.5);
         assert_eq!((motion.fade.x, motion.raised()), (1.0, 0.0));
     }
@@ -906,7 +914,7 @@ mod tests {
         let mut model = Model::default();
         state(&mut model, StateValue::Recording, 0.0);
         run(&mut motion, &model, 0.0, 1.5);
-        toolbar(&mut model, true);
+        toolbar(&mut model, Toolbar::Bar);
         assert!(!motion.step(&model, 1.5, FRAME, fit, &column()));
         assert_eq!(motion.raised(), 0.0);
     }

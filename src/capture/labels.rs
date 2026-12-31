@@ -26,7 +26,7 @@ pub struct Neighbour {
 /// The dictation island with its transcript (`gui/osd`), over the toolbar.
 const ISLAND: Neighbour = Neighbour {
     reach: [220.0, 220.0],
-    top: 216.0,
+    top: 200.0,
 };
 
 /// The recording's bar, with its tools to the right.

@@ -54,7 +54,10 @@ pub fn fill(frame: &mut Frame, [x0, y0, x1, y1]: [f32; 4], color: [u8; 3], alpha
 pub fn draw_ink(frame: &mut Frame, strokes: &[Stroke]) {
     let t = frame.t;
     let radius = [3.0 / frame.width as f32, 3.0 / frame.height as f32];
-    for drawn in ink::drawn(strokes, &[]).iter().filter(|d| d.stroke.t0 <= t) {
+    for drawn in ink::drawn(strokes, &[], ink::INK_HOLD_MS)
+        .iter()
+        .filter(|d| d.stroke.t0 <= t)
+    {
         let stroke = drawn.stroke;
         let alpha = if t < stroke.t1 { 1.0 } else { drawn.opacity(t) };
         for pair in stroke.points.windows(2) {

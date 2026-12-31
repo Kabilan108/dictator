@@ -4,7 +4,8 @@
 use crate::capture::labels::Place;
 use crate::capture::model::{CursorSample, Event, Pause, Stroke, Tool};
 
-/// Ink stays this long after the pointer lifts, then fades over `INK_FADE_MS`.
+/// Ink stays this long after the pointer lifts unless the settings say otherwise, then fades over
+/// `INK_FADE_MS`.
 pub const INK_HOLD_MS: u64 = 650;
 pub const INK_FADE_MS: u64 = 650;
 /// How long after a stroke ends its last part is sure to be in the video.
@@ -16,6 +17,7 @@ const LAG_MS: u64 = 150;
 /// It only has to cover what is drawn: a little too big costs nothing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverlayLook {
+    pub ink_hold_ms: u64,
     /// How far ink reaches from the pointer's path.
     pub ink_reach: f32,
     /// How far an arrow's head and a pin's badge reach from their point.
@@ -29,6 +31,7 @@ pub struct OverlayLook {
 impl Default for OverlayLook {
     fn default() -> Self {
         Self {
+            ink_hold_ms: INK_HOLD_MS,
             ink_reach: 6.0,
             badge_reach: 44.0,
             ripple_reach: 33.0,
@@ -54,8 +57,12 @@ pub(super) struct Drawn<'a> {
 }
 
 /// The strokes in the order given. One started before the last ones begin to fade joins their
-/// group, and a group holds until `INK_HOLD_MS` after its last stroke.
-pub(super) fn drawn<'a>(strokes: &'a [Stroke], pauses: &'a [Pause]) -> Vec<Drawn<'a>> {
+/// group, and a group holds until `hold_ms` after its last stroke.
+pub(super) fn drawn<'a>(
+    strokes: &'a [Stroke],
+    pauses: &'a [Pause],
+    hold_ms: u64,
+) -> Vec<Drawn<'a>> {
     let mut order: Vec<usize> = (0..strokes.len()).collect();
     order.sort_by_key(|&i| strokes[i].t0);
     let mut out: Vec<Drawn> = strokes
@@ -66,7 +73,7 @@ pub(super) fn drawn<'a>(strokes: &'a [Stroke], pauses: &'a [Pause]) -> Vec<Drawn
                 pauses,
                 fades_at: 0,
             };
-            drawn.fades_at = with_pauses(pauses, drawn.done_at()) + INK_HOLD_MS;
+            drawn.fades_at = with_pauses(pauses, drawn.done_at()) + hold_ms;
             drawn
         })
         .collect();
@@ -236,7 +243,7 @@ impl<'a> Overlay<'a> {
         size: [f32; 2],
     ) -> Self {
         Self {
-            strokes: drawn(strokes, pauses),
+            strokes: drawn(strokes, pauses, look.ink_hold_ms),
             events,
             cursor,
             look,
@@ -247,6 +254,11 @@ impl<'a> Overlay<'a> {
 
     fn is_clear(&self, t: u64) -> bool {
         self.is_clear_of_ink(t) && !self.events.iter().any(|event| self.shows(event, t))
+    }
+
+    /// How long after a stroke ends its ink may still be in the video.
+    pub fn ink_stays_ms(&self) -> u64 {
+        self.look.ink_hold_ms + INK_FADE_MS
     }
 
     /// Whether no ink may be in the video at `t`.
@@ -451,12 +463,25 @@ mod tests {
     #[test]
     fn ink_holds_then_fades_ever_more_slowly() {
         let strokes = [line(0, 1_000, 0.2)];
-        let opacity = |t| drawn(&strokes, &[])[0].opacity(t);
+        let opacity = |t| drawn(&strokes, &[], INK_HOLD_MS)[0].opacity(t);
         assert_eq!(opacity(999), 0.0);
         assert_eq!(opacity(1_000), 1.0);
         assert_eq!(opacity(1_650), 1.0);
         assert!((opacity(1_975) - 0.25).abs() < 0.01);
         assert_eq!(opacity(2_300), 0.0);
+    }
+
+    #[test]
+    fn ink_that_was_set_to_stay_longer_is_looked_past_for_longer() {
+        let strokes = [line(0, 1_000, 0.2)];
+        let look = OverlayLook {
+            ink_hold_ms: 5_000,
+            ..OverlayLook::default()
+        };
+        let overlay = Overlay::new(&strokes, &[], &[], &[], &look, [1000.0, 1000.0]);
+        assert_eq!(fully_shown(&overlay.strokes), Some((1_000, 6_000)));
+        assert!(!overlay.is_clear_of_ink(6_600) && overlay.is_clear_of_ink(6_900));
+        assert_eq!(overlay.ink_stays_ms(), 5_650);
     }
 
     #[test]
@@ -467,22 +492,25 @@ mod tests {
             line(0, 1_000, 0.2),
             line(1_649, 2_000, 0.2),
         ];
-        let fades: Vec<_> = drawn(&strokes, &[]).iter().map(|d| d.fades_at).collect();
+        let fades: Vec<_> = drawn(&strokes, &[], INK_HOLD_MS)
+            .iter()
+            .map(|d| d.fades_at)
+            .collect();
         assert_eq!(fades, [3_350, 2_650, 2_650]);
-        let first = drawn(&strokes, &[])[1];
+        let first = drawn(&strokes, &[], INK_HOLD_MS)[1];
         assert_eq!((first.opacity(2_650), first.opacity(3_300)), (1.0, 0.0));
         assert!(first.inked(3_300) && !first.inked(3_500));
         assert_eq!(
-            fully_shown(&drawn(&strokes, &[])[1..]),
+            fully_shown(&drawn(&strokes, &[], INK_HOLD_MS)[1..]),
             Some((2_000, 2_650))
         );
-        assert_eq!(fully_shown(&drawn(&strokes, &[])), None);
+        assert_eq!(fully_shown(&drawn(&strokes, &[], INK_HOLD_MS)), None);
     }
 
     #[test]
     fn a_shaft_and_a_late_head_are_shown_together_rather_than_the_shaft_alone() {
         let strokes = [line(0, 1_000, 0.3), line(1_680, 1_740, 0.04)];
-        let drawn = drawn(&strokes, &[]);
+        let drawn = drawn(&strokes, &[], INK_HOLD_MS);
         assert_eq!(fully_shown(&drawn), None);
         let t = best_moment(&drawn, [1000.0, 1000.0]);
         assert_eq!(t, 1_740 + SETTLE_MS);
@@ -495,7 +523,7 @@ mod tests {
     #[test]
     fn a_big_stroke_wins_over_a_small_one_drawn_after_it_is_gone() {
         let strokes = [line(0, 1_000, 0.6), line(2_190, 2_200, 0.02)];
-        let drawn = drawn(&strokes, &[]);
+        let drawn = drawn(&strokes, &[], INK_HOLD_MS);
         let t = best_moment(&drawn, [1000.0, 1000.0]);
         assert_eq!(t, 1_000 + SETTLE_MS);
         assert_eq!(
@@ -591,7 +619,7 @@ mod tests {
             t: 1_300,
             lasted_ms: 4_000,
         }];
-        let inked = drawn(&strokes, &long);
+        let inked = drawn(&strokes, &long, INK_HOLD_MS);
         assert_eq!(
             (inked[0].opacity(1_299), inked[0].opacity(1_300)),
             (1.0, 0.0)
@@ -607,10 +635,10 @@ mod tests {
             lasted_ms: 100,
         }];
         assert_eq!(
-            fully_shown(&drawn(&strokes, &short)[..1]),
+            fully_shown(&drawn(&strokes, &short, INK_HOLD_MS)[..1]),
             Some((1_000, 2_750))
         );
-        let alone = drawn(&strokes[..1], &short);
+        let alone = drawn(&strokes[..1], &short, INK_HOLD_MS);
         assert_eq!(fully_shown(&alone), Some((1_000, 1_550)));
     }
 
@@ -621,7 +649,7 @@ mod tests {
             t: 1_300,
             lasted_ms: 4_000,
         }];
-        let inked = drawn(&strokes, &pauses);
+        let inked = drawn(&strokes, &pauses, INK_HOLD_MS);
         let span = fully_shown(&inked).unwrap();
         assert_eq!(settled_in(span), 1_299);
         assert_eq!(missing_ink(&inked, 1_299), None);

@@ -135,7 +135,7 @@ dictator-capture stop
 ### Drawing
 
 Hold Left Alt and drag to draw. Tap it to keep the pen on. Ink fades after a
-moment.
+moment; Settings, or `ink_hold_ms` under `capture`, says how long it stays.
 
 | Key, while the pen is on | |
 |---|---|

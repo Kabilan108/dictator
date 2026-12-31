@@ -14,11 +14,24 @@ const TAB_HOLD: f64 = 0.18;
 const DOT_HOLD: f64 = 0.28;
 /// How far a floating island sits from the bottom edge.
 const FLOAT_GAP: f32 = 28.0;
-/// What a screen recording's toolbar takes above [`FLOAT_GAP`]: up to 64
-/// points, and 12 clear of it (`docs/capture.md`).
-const TOOLBAR: f32 = 76.0;
+/// What a screen recording's bar takes above [`FLOAT_GAP`]: 40 points, and 20
+/// clear of it (`docs/capture.md`).
+const BAR: f32 = 60.0;
+/// The same for its card: up to 64 points, and 12 clear of it.
+const CARD: f32 = 76.0;
 /// The concave fillets where an attached island leaves its edge.
 pub(super) const FILLET: f32 = 10.0;
+
+/// What a screen recording has in the island's place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Toolbar {
+    #[default]
+    Gone,
+    /// The buttons while recording, or the progress after it.
+    Bar,
+    /// The card at the end, which can be taller.
+    Card,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Placement {
@@ -61,12 +74,17 @@ impl Placement {
     }
 
     /// How far the island moves up to stand clear of a screen recording's
-    /// toolbar. One on the bottom edge goes where a floating one does: the
-    /// toolbar doesn't start at the edge, so 76 points would not clear it.
-    pub(super) fn lift(self) -> f32 {
+    /// toolbar. One on the bottom edge goes where a floating one does, which
+    /// is further for it: the toolbar doesn't start at the edge.
+    pub(super) fn lift(self, toolbar: Toolbar) -> f32 {
+        let over = match toolbar {
+            Toolbar::Gone => return 0.0,
+            Toolbar::Bar => BAR,
+            Toolbar::Card => CARD,
+        };
         match self {
-            Self::Floating => TOOLBAR,
-            Self::Bottom => FLOAT_GAP + TOOLBAR,
+            Self::Floating => over,
+            Self::Bottom => FLOAT_GAP + over,
             Self::Top => 0.0,
         }
     }
@@ -74,10 +92,10 @@ impl Placement {
     /// What the island is and how far it is lifted, with or without a
     /// `toolbar` in its place: off its edge, one on the bottom edge is a
     /// floating one.
-    pub(super) fn stand(self, toolbar: bool) -> (Self, f32) {
+    pub(super) fn stand(self, toolbar: Toolbar) -> (Self, f32) {
         match self {
-            Self::Floating | Self::Bottom if toolbar => (Self::Floating, self.lift()),
-            _ => (self, 0.0),
+            Self::Bottom if toolbar != Toolbar::Gone => (Self::Floating, self.lift(toolbar)),
+            _ => (self, self.lift(toolbar)),
         }
     }
 
@@ -201,25 +219,26 @@ mod tests {
     }
 
     #[test]
-    fn a_lifted_island_stands_clear_of_the_tallest_toolbar() {
-        const TOOLBAR_TOP: f32 = 28.0 + 64.0;
-        let bottom_of = |placement: Placement| {
-            SURFACE_H - placement.top(40.0, SURFACE_H, placement.lift()) - 40.0
-        };
-        assert_eq!(Placement::Floating.lift(), 76.0);
-        assert_eq!(bottom_of(Placement::Floating), TOOLBAR_TOP + 12.0);
-        assert_eq!(
-            bottom_of(Placement::Bottom),
-            bottom_of(Placement::Floating),
-            "off its edge it goes where a floating one does"
-        );
-        assert_eq!(Placement::Top.lift(), 0.0);
-        assert_eq!(
-            Placement::Bottom.stand(true),
-            (Placement::Floating, Placement::Bottom.lift())
-        );
-        assert_eq!(Placement::Bottom.stand(false), (Placement::Bottom, 0.0));
-        assert_eq!(Placement::Top.stand(true), (Placement::Top, 0.0));
+    fn a_lifted_island_stands_clear_of_the_bar_and_of_the_tallest_card() {
+        for (toolbar, height, clear) in [(Toolbar::Bar, 40.0, 20.0), (Toolbar::Card, 64.0, 12.0)] {
+            let bottom_of = |placement: Placement| {
+                SURFACE_H - placement.top(40.0, SURFACE_H, placement.lift(toolbar)) - 40.0
+            };
+            assert_eq!(bottom_of(Placement::Floating), 28.0 + height + clear);
+            assert_eq!(
+                bottom_of(Placement::Bottom),
+                bottom_of(Placement::Floating),
+                "off its edge it goes where a floating one does"
+            );
+            assert_eq!(
+                Placement::Bottom.stand(toolbar),
+                (Placement::Floating, Placement::Bottom.lift(toolbar))
+            );
+            assert_eq!(Placement::Top.stand(toolbar), (Placement::Top, 0.0));
+        }
+        for placement in [Placement::Floating, Placement::Bottom, Placement::Top] {
+            assert_eq!(placement.stand(Toolbar::Gone), (placement, 0.0));
+        }
     }
 
     #[test]
@@ -229,7 +248,7 @@ mod tests {
         assert_eq!(bottom.corners(20.0, FILLET)[2], 0.0);
         assert_eq!(bottom.fillet(40.0, FILLET), 0.0);
         assert_eq!(
-            bottom.corners(20.0, bottom.lift()),
+            bottom.corners(20.0, bottom.lift(Toolbar::Bar)),
             Placement::Floating.corners(20.0, 0.0),
             "a capsule once it is up"
         );

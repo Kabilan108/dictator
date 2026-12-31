@@ -298,6 +298,7 @@ impl Bundles {
             session: &input.session,
             movie: &input.movie,
             narration: input.narration.as_deref(),
+            ink_hold_ms: input.ink_hold_ms,
             dir,
         };
         let tools = bundle::Tools {
@@ -508,6 +509,7 @@ mod tests {
         let input = PipelineInput {
             bundle: bundles.allocate(1).unwrap(),
             session: crate::capture::model::Session::default(),
+            ink_hold_ms: 0,
             movie: root.path().join("missing.mp4"),
             narration: None,
             provider: Err("No provider is set up.".into()),

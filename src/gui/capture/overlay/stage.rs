@@ -371,6 +371,7 @@ impl Stage {
         }
         *self = Self {
             session: Some(Session::new(setup)),
+            board: Board::new(setup.ink_hold_ms as f64 / 1_000.0),
             ink_up: true,
             shown_on: setup.target.output.clone(),
             state: self.state.take(),
@@ -1481,6 +1482,8 @@ pub(super) fn on_key(shared: &mut Shared, event: &KeyEvent, tx: &mut Tx) -> bool
 mod tests {
     use rune::{Env, Mods, PhysicalInput, Runtime};
 
+    use crate::capture::analysis::INK_HOLD_MS;
+
     use super::super::CaptureOverlay;
     use super::super::drawing::DRAW_HOLD_NS;
     use super::super::keys::KeyLabel;
@@ -1532,6 +1535,7 @@ mod tests {
             clock: CaptureClock::new(START),
             keys: KeyDisplay::Shortcuts,
             can_draw: true,
+            ink_hold_ms: INK_HOLD_MS,
             drawing_keys: DrawingKeys::default(),
             draw_key: "Left Alt".to_owned(),
         }
@@ -2295,7 +2299,7 @@ mod tests {
     #[test]
     fn keys_are_at_the_bottom_left_and_clear_of_what_else_is_there() {
         let screen = [1_920.0, 1_080.0];
-        let over_island = 1_080.0 - 216.0 - 8.0;
+        let over_island = 1_080.0 - 200.0 - 8.0;
         // The whole output: beside the island, however long the text.
         let [left, right, bottom] = labels([0.0, 0.0, 1_920.0, 1_080.0], screen);
         assert_eq!((left, bottom), (40.5, 1_080.0 - 40.5));
@@ -2638,6 +2642,32 @@ mod tests {
         stage.release([300.0, 100.0], START + 1_610 * MS);
         glide(&mut stage, [300.0, 100.0], [500.0, 300.0], 1_620);
         assert_eq!(strokes(&mut stage).len(), 1);
+    }
+
+    #[test]
+    fn ink_stays_for_as_long_as_the_settings_say() {
+        for (hold, there) in [(INK_HOLD_MS, false), (3_000, true)] {
+            let mut stage = Stage::new(Some(true));
+            let setup = Setup {
+                ink_hold_ms: hold,
+                ..setup(REGION)
+            };
+            let show = stage.open(&setup, unheard(), Ledger::default());
+            stage.presented(show);
+            state(&mut stage, Phase::Recording, 0);
+            stage.input(Input::Draw(Some(true)), START + 1_000 * MS);
+            stage.press([100.0, 100.0], START + 1_100 * MS);
+            glide(&mut stage, [100.0, 100.0], [300.0, 100.0], 1_100);
+            stage.release([300.0, 100.0], START + 1_300 * MS);
+            rest(&mut stage, 1_300, 3_500);
+            let shown = stage
+                .board
+                .visible(stage.now)
+                .any(|(_, opacity)| opacity == 1.0);
+            assert_eq!(shown, there, "{hold}");
+            rest(&mut stage, 3_500, 5_500);
+            assert_eq!(stage.board.visible(stage.now).count(), 0, "{hold}");
+        }
     }
 
     #[test]
