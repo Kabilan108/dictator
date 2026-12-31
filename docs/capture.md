@@ -27,7 +27,7 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
 - The draw key is Left Alt unless `capture.draw_key` names another: one hand on
   the mouse, the other on the left of the keyboard.
 - Ink holds 650 ms after the pointer lifts, then fades over 650 ms.
-  `capture.ink_hold_ms` changes the hold, up to 30 seconds. A recording keeps the
+  `capture.ink_hold_ms` changes the hold, from 250 ms to 30 seconds. A recording keeps the
   hold it began with, which the analysis needs too. There is no option to keep
   ink for good. A pin's number keeps counting up through the recording.
 - Drawing: hold the draw key past 250 ms and move, or toggle the pen. The

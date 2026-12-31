@@ -26,8 +26,9 @@ const RUNTIME_KEY: &str = "capture";
 /// Names another `config.json`, for machines whose dictation config is not
 /// the one capture should read.
 pub const CONFIG_ENV: &str = "DICTATOR_CAPTURE_CONFIG";
-/// Ink always fades in the end.
-pub const INK_HOLD_RANGE: std::ops::RangeInclusive<u64> = 0..=30_000;
+/// Ink stays long enough for a keyframe to have all of it, and always fades in
+/// the end.
+pub const INK_HOLD_RANGE: std::ops::RangeInclusive<u64> = 250..=30_000;
 pub const FPS_RANGE: std::ops::RangeInclusive<u32> = 1..=240;
 const DEFAULT_FPS: u32 = 60;
 const DEFAULT_DRAW_KEY: &str = "leftalt";
@@ -88,8 +89,9 @@ impl CaptureSettings {
         }
         if !INK_HOLD_RANGE.contains(&self.ink_hold_ms) {
             bail!(
-                "A drawing can stay for at most {} seconds",
-                INK_HOLD_RANGE.end() / 1_000
+                "A drawing can stay between {} and {} milliseconds",
+                INK_HOLD_RANGE.start(),
+                INK_HOLD_RANGE.end()
             );
         }
         if self.keys == KeyDisplay::All {
@@ -519,6 +521,22 @@ mod tests {
             }
         );
         assert_eq!(loaded.problems.len(), 4, "{:?}", loaded.problems);
+    }
+
+    #[test]
+    fn ink_stays_long_enough_to_be_seen_and_not_for_good() {
+        for (hold, taken) in [(0, false), (250, true), (30_000, true), (30_001, false)] {
+            let loaded = files(Some(json!({"capture": {"ink_hold_ms": hold}})), None)
+                .sources
+                .load();
+            assert_eq!(loaded.settings.ink_hold_ms == hold, taken, "{hold}");
+            assert_eq!(loaded.problems.is_empty(), taken, "{hold}");
+            let wanted = CaptureSettings {
+                ink_hold_ms: hold,
+                ..CaptureSettings::default()
+            };
+            assert_eq!(wanted.validate().is_ok(), taken, "{hold}");
+        }
     }
 
     #[test]
