@@ -15,9 +15,10 @@ use tokio_util::sync::CancellationToken;
 use super::naming::AudioTrack;
 use super::{ServiceHandle, Watchdog};
 use crate::capture::clock::CaptureClock;
-use crate::capture::input::{Cutoff, LiveFeed};
+use crate::capture::drawing_keys::DrawingKeys;
+use crate::capture::input::{Cutoff, KeyGate, LiveFeed, Readable};
 use crate::capture::model::{CursorSample, Event, Rect, Session, Stroke, Target, WindowSnapshot};
-use crate::capture::protocol::{ExportFormat, KeyDisplay, Preset, Progress, State, TargetKind};
+use crate::capture::protocol::{KeyDisplay, Preset, Progress, State, TargetKind};
 use crate::utils::Config;
 
 /// Everything the service is built from.
@@ -28,7 +29,6 @@ pub struct Parts {
     pub input: Arc<dyn Input>,
     pub overlay: Arc<dyn Overlay>,
     pub pipeline: Arc<dyn Pipeline>,
-    pub exporter: Arc<dyn Exporter>,
     pub desktop: Arc<dyn Desktop>,
 }
 
@@ -166,7 +166,7 @@ pub trait Input: Send + Sync {
 }
 
 /// The collector's calls come from one thread, in order. Only its [`Cutoff`]
-/// is used from others.
+/// and its [`Switches`] are used from others.
 pub trait Collecting: Send {
     /// What the overlay shows as it happens.
     fn feed(&self) -> LiveFeed;
@@ -181,11 +181,28 @@ pub trait Collecting: Send {
     /// False when a later close has yet to be followed by its pause, so
     /// nothing is read still.
     fn resume(&self) -> bool;
-    fn set_drawing(&self, on: bool);
+    /// Used from any thread and without waiting for these calls.
+    fn switches(&self) -> Arc<dyn Switches>;
+    /// Whether shortcuts could be shown, looked at from any thread.
+    fn readable(&self) -> Readable;
     /// Everything so far but the last moments, saved now and then so a crash
     /// does not lose it.
     fn so_far(&self, clock: &CaptureClock) -> Collected;
     fn stop(self: Box<Self>, clock: &CaptureClock) -> Collected;
+}
+
+/// What changes about the input while it is read. Each takes effect before it
+/// returns, and counts from `at_ns`.
+pub trait Switches: Send + Sync {
+    fn set_drawing(&self, on: bool, at_ns: u64);
+    /// Whether buttons and wheel are the overlay's and not the app's. Keys are
+    /// still read.
+    fn set_pointer_taken(&self, taken: bool, at_ns: u64);
+    /// Shuts the shown keys the moment a change is asked for.
+    fn key_gate(&self) -> KeyGate;
+    /// Shows other keys. One that is down or still waits to be shown belongs to
+    /// neither side. After an error nothing has changed.
+    fn show_keys(&self, keys: KeyDisplay, at_ns: u64) -> Result<(), String>;
 }
 
 #[derive(Clone)]
@@ -198,6 +215,9 @@ pub struct OverlaySetup {
     pub keys: KeyDisplay,
     /// Whether the pen is offered.
     pub can_draw: bool,
+    pub drawing_keys: DrawingKeys,
+    /// The draw key's name in the settings.
+    pub draw_key: String,
     /// Pointer, buttons, draw key and shown keys. Silent for a meeting.
     pub feed: LiveFeed,
 }
@@ -249,7 +269,6 @@ pub struct PipelineInput {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PipelineOutput {
     pub bundle: PathBuf,
-    pub clipboard: String,
     pub warnings: Vec<String>,
 }
 
@@ -264,6 +283,9 @@ pub trait Pipeline: Send + Sync {
     /// The bundle in `folder`, if it was finished.
     fn finished(&self, folder: &Path) -> Option<PipelineOutput>;
 
+    /// What to copy for the finished bundle in `folder`.
+    fn clip(&self, folder: &Path) -> Result<Clip, String>;
+
     /// Builds the bundle. When `cancel` fires, remove what was written and
     /// return any error.
     fn run(
@@ -274,19 +296,18 @@ pub trait Pipeline: Send + Sync {
     ) -> Result<PipelineOutput, String>;
 }
 
-pub trait Exporter: Send + Sync {
-    /// Writes `output`, whose extension matches `format`.
-    fn export(
-        &self,
-        movie: &Path,
-        output: &Path,
-        format: ExportFormat,
-        cancel: &CancellationToken,
-    ) -> Result<(), String>;
+/// One offer on the clipboard. It can hold shown keys, so it has no `Debug`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Clip {
+    pub text: String,
+    /// What a program that takes files gets instead of the text.
+    pub files: Vec<PathBuf>,
 }
 
 /// The clipboard and the default apps.
 pub trait Desktop: Send + Sync {
-    fn copy(&self, text: &str) -> Result<(), String>;
+    /// Returns once it is on the clipboard, which it is not after an error.
+    /// Takes no longer than [`super::desktop::COPY_LIMIT`].
+    fn copy(&self, clip: Clip) -> Result<(), String>;
     fn open(&self, path: &Path) -> Result<(), String>;
 }

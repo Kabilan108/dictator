@@ -349,6 +349,8 @@ pub struct Session {
     pub duration_ms: u64,
     pub title: String,
     pub target: Target,
+    /// The whole output the target is on, when that is known.
+    pub output: Option<Rect>,
     pub strokes: Vec<Stroke>,
     pub events: Vec<Event>,
     pub cursor: Vec<CursorSample>,

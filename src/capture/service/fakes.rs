@@ -10,9 +10,9 @@ use tokio_util::sync::CancellationToken;
 use super::ServiceHandle;
 use super::ports::*;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
-use crate::capture::input::{Cutoff, LiveFeed};
+use crate::capture::input::{Cutoff, KeyGate, LiveFeed, Readable};
 use crate::capture::model::{Event, Rect, Session, Stroke, StrokePoint, Target, TargetMode};
-use crate::capture::protocol::{ExportFormat, Phase, Progress, State};
+use crate::capture::protocol::{KeyDisplay, Phase, Progress, State};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Act {
@@ -28,6 +28,8 @@ pub enum Act {
 
 #[derive(Default)]
 pub struct Script {
+    /// The recording the overlay last heard of.
+    pub run: u64,
     pub pick: Act,
     pub pick_takes: Duration,
     pub pick_nothing: bool,
@@ -68,17 +70,27 @@ pub struct Script {
     pub cutoff: Cutoff,
     pub input: Act,
     pub input_warnings: Vec<String>,
+    pub readable: Readable,
+    /// How long saving the input holds its worker up.
+    pub checkpoint_takes: Duration,
+    pub key_gate: KeyGate,
+    /// Read in place of this one, once.
+    pub collector: Option<Box<dyn Collecting>>,
+    pub show_keys: Act,
+    pub show_keys_takes: Duration,
+    /// From when each change of the shown keys was to count.
+    pub keys_shown_at: Vec<u64>,
     pub pipeline: Act,
     /// Whether an earlier process had published the bundle.
     pub bundle_finished: bool,
-    pub export: Act,
     pub copy: Act,
     pub copy_takes: Duration,
+    pub clip_takes: Duration,
     /// What was asked of the parts, in order.
     pub calls: Vec<String>,
     pub session: Option<Session>,
     pub had_provider: bool,
-    pub clipboard: String,
+    pub clipboard: Clip,
     pub on_death: Option<OnDeath>,
     pub overlay_handle: Option<ServiceHandle>,
     pub phases: Vec<Phase>,
@@ -172,7 +184,6 @@ impl Fakes {
             input: part.clone(),
             overlay: part.clone(),
             pipeline: part.clone(),
-            exporter: part.clone(),
             desktop: part,
         }
     }
@@ -386,7 +397,34 @@ impl Input for Fakes {
         let how = self.script().input;
         act(how, "input", None)?;
         self.call("input");
-        Ok(Box::new(self.clone()))
+        let real = self.script().collector.take();
+        Ok(real.unwrap_or_else(|| Box::new(self.clone())))
+    }
+}
+
+impl Switches for Fakes {
+    fn set_drawing(&self, on: bool, _at_ns: u64) {
+        self.call(format!("input drawing {on}"));
+    }
+
+    fn set_pointer_taken(&self, taken: bool, _at_ns: u64) {
+        self.call(format!("input pointer taken {taken}"));
+    }
+
+    fn key_gate(&self) -> KeyGate {
+        self.script().key_gate.clone()
+    }
+
+    fn show_keys(&self, keys: KeyDisplay, at_ns: u64) -> Result<(), String> {
+        let (how, takes) = {
+            let mut script = self.script();
+            script.keys_shown_at.push(at_ns);
+            (script.show_keys, script.show_keys_takes)
+        };
+        std::thread::sleep(takes);
+        act(how, "keyboard reader", None)?;
+        self.call(format!("input shows {keys:?}"));
+        Ok(())
     }
 }
 
@@ -427,11 +465,18 @@ impl Collecting for Fakes {
         opened
     }
 
-    fn set_drawing(&self, on: bool) {
-        self.call(format!("input drawing {on}"));
+    fn switches(&self) -> Arc<dyn Switches> {
+        Arc::new(self.clone())
+    }
+
+    fn readable(&self) -> Readable {
+        self.script().readable.clone()
     }
 
     fn so_far(&self, _clock: &CaptureClock) -> Collected {
+        self.call("checkpoint");
+        let takes = self.script().checkpoint_takes;
+        std::thread::sleep(takes);
         collected()
     }
 
@@ -469,6 +514,7 @@ impl Overlay for Fakes {
     fn state(&self, state: &State) {
         let mut script = self.script();
         script.phases.push(state.phase);
+        script.run = state.run;
         if script.ending_copied.is_none()
             && let Some(result) = &state.result
         {
@@ -528,8 +574,16 @@ impl Pipeline for Fakes {
     fn finished(&self, folder: &Path) -> Option<PipelineOutput> {
         self.script().bundle_finished.then(|| PipelineOutput {
             bundle: folder.to_path_buf(),
-            clipboard: "finished before".into(),
             warnings: Vec::new(),
+        })
+    }
+
+    fn clip(&self, folder: &Path) -> Result<Clip, String> {
+        let takes = self.script().clip_takes;
+        std::thread::sleep(takes);
+        Ok(Clip {
+            text: "summary".into(),
+            files: vec![folder.join("summary.md")],
         })
     }
 
@@ -553,28 +607,13 @@ impl Pipeline for Fakes {
         self.call("pipeline");
         Ok(PipelineOutput {
             bundle: input.bundle,
-            clipboard: "summary".into(),
             warnings: Vec::new(),
         })
     }
 }
 
-impl Exporter for Fakes {
-    fn export(
-        &self,
-        _movie: &Path,
-        output: &Path,
-        _format: ExportFormat,
-        cancel: &CancellationToken,
-    ) -> Result<(), String> {
-        let how = self.script().export;
-        act(how, "export", Some(cancel))?;
-        std::fs::write(output, "gif").map_err(|error| error.to_string())
-    }
-}
-
 impl Desktop for Fakes {
-    fn copy(&self, text: &str) -> Result<(), String> {
+    fn copy(&self, clip: Clip) -> Result<(), String> {
         self.block();
         let (how, takes) = {
             let script = self.script();
@@ -582,7 +621,7 @@ impl Desktop for Fakes {
         };
         std::thread::sleep(takes);
         act(how, "copy", None)?;
-        self.script().clipboard = text.to_string();
+        self.script().clipboard = clip;
         Ok(())
     }
 

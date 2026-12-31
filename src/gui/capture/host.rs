@@ -14,10 +14,10 @@ use tokio::sync::{Notify, oneshot};
 
 use super::overlay::{self, CaptureOverlay, KeyLabel, Output, Setup};
 use super::picker::{self, Choice, Picker};
-use crate::capture::input::{self, Desktop, DesktopWindow, Live, LiveFeed};
+use crate::capture::input::{self, Desktop, DesktopWindow, DrawKey, Live, LiveFeed};
 use crate::capture::model::{Rect, Stroke};
-use crate::capture::parts::{Bundles, MovieExporter, ScreenRecorder};
-use crate::capture::protocol::{Command, TargetKind};
+use crate::capture::parts::{Bundles, ScreenRecorder};
+use crate::capture::protocol::TargetKind;
 use crate::capture::recorder;
 use crate::capture::service::desktop::SessionDesktop;
 use crate::capture::service::input::SessionInput;
@@ -58,7 +58,6 @@ pub fn serve(options: Options) -> Result<()> {
         recorder: Arc::new(ScreenRecorder),
         input: Arc::new(SessionInput),
         pipeline: Arc::new(Bundles::default()),
-        exporter: Arc::new(MovieExporter),
         desktop: Arc::new(SessionDesktop),
     };
     let service = Service::start(parts, options, move |ended| {
@@ -76,13 +75,14 @@ pub fn serve(options: Options) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .context("failed to start the bridge to the overlay")?;
+    let any = service.handle();
     let bridge = std::thread::Builder::new()
         .name("capture-ui".into())
         .spawn(move || {
             // The app must end even if the bridge does not end well, or the
             // service could never be restarted.
             let _quit = QuitOnDrop(handle);
-            runtime.block_on(Bridge::new(inbox, overlay, picker).run(outputs));
+            runtime.block_on(Bridge::new(inbox, overlay, picker, any).run(outputs));
         })
         .context("failed to start the bridge to the overlay")?;
 
@@ -128,7 +128,7 @@ fn spec() -> AppSpec<()> {
     }
 }
 
-/// One recording while the overlay is up.
+/// One recording while the ink is up.
 struct Shown {
     service: ServiceHandle,
     feed: LiveFeed,
@@ -142,10 +142,17 @@ struct Bridge {
     wake: Arc<Notify>,
     picking: Option<Picking>,
     shown: Option<Shown>,
+    /// For the toolbar's buttons, which say what recording they are for.
+    service: ServiceHandle,
 }
 
 impl Bridge {
-    fn new(inbox: UiInbox, overlay: CaptureOverlay, picker: Picker) -> Self {
+    fn new(
+        inbox: UiInbox,
+        overlay: CaptureOverlay,
+        picker: Picker,
+        service: ServiceHandle,
+    ) -> Self {
         let wake = Arc::new(Notify::new());
         inbox.set_waker(waker(&wake));
         Self {
@@ -155,6 +162,7 @@ impl Bridge {
             wake,
             picking: None,
             shown: None,
+            service,
         }
     }
 
@@ -209,6 +217,9 @@ impl Bridge {
                         clock: setup.clock,
                         keys: setup.keys,
                         can_draw: setup.can_draw,
+                        drawing_keys: setup.drawing_keys,
+                        draw_key: DrawKey::parse(&setup.draw_key)
+                            .map_or(setup.draw_key, DrawKey::label),
                     },
                     move |opened| reply.send(opened),
                 );
@@ -271,6 +282,10 @@ impl Bridge {
     }
 
     fn output(&mut self, output: Output) {
+        if let Output::Command { run, command } = output {
+            self.service.for_recording(run).send(command);
+            return;
+        }
         let Some(shown) = &mut self.shown else {
             return;
         };
@@ -284,9 +299,8 @@ impl Bridge {
                 shown.report_strokes();
             }
             Output::Drawing { active, pen } => shown.service.set_drawing(active, pen),
-            Output::Pause => shown.service.send(Command::Pause),
-            Output::Resume => shown.service.send(Command::Resume),
-            Output::Stop => shown.service.send(Command::Stop { meeting: false }),
+            Output::PointerTaken(taken) => shown.service.set_pointer_taken(taken),
+            Output::Command { .. } => {}
         }
     }
 

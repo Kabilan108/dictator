@@ -13,7 +13,9 @@ use serde_json::{Map, Value, json};
 use tracing::{debug, warn};
 
 use super::canvas::decode_png;
+use super::share::shared_movie;
 use super::summary::summary_markdown;
+use super::text::names_a_path;
 use crate::capture::model::{
     Annotation, CursorSample, Event, FORMAT_VERSION, Frame, Keyframe, Mark, Stroke, WindowSnapshot,
 };
@@ -142,6 +144,8 @@ pub struct Bundle {
     pub annotation: Annotation,
     /// `annotation.json` as it is, with the fields this version doesn't know.
     pub manifest: Value,
+    /// Whether all of the manifest could be read.
+    whole: bool,
 }
 
 impl Bundle {
@@ -171,28 +175,48 @@ impl Bundle {
             dir,
             annotation,
             manifest,
+            whole,
         };
         // What a newer version wrote about things this one can't read stays.
-        if whole && let Err(error) = bundle.repair_summary(&bytes) {
+        if whole && let Err(error) = bundle.repair_summary() {
             debug!(err = %format!("{error:#}"), "the summary could not be brought up to date");
         }
         Ok(bundle)
     }
 
     /// Rewrites `summary.md` when it says something else than the manifest: an
-    /// update was cut short between the two, or the bundle was moved.
-    fn repair_summary(&self, manifest: &[u8]) -> Result<()> {
+    /// update was cut short between the two, or an older version wrote it.
+    fn repair_summary(&self) -> Result<()> {
         let path = self.dir.join(SUMMARY);
-        let summary = summary_markdown(&self.annotation, &self.dir);
+        let movie = shared_movie(&self.dir, &self.annotation);
+        let summary = summary_markdown(&self.annotation, movie);
         if read_limited(&path, MAX_MANIFEST_BYTES).is_ok_and(|old| old == summary.as_bytes()) {
             return Ok(());
         }
         // Another process may have updated both files since the manifest was
         // read, and its summary is the right one.
-        if read_limited(&self.dir.join(MANIFEST), MAX_MANIFEST_BYTES)? == manifest {
-            write_private(&path, summary.as_bytes())?;
+        let manifest = read_limited(&self.dir.join(MANIFEST), MAX_MANIFEST_BYTES)?;
+        ensure!(
+            serde_json::from_slice::<Value>(&manifest)? == self.manifest,
+            "the capture was changed just now"
+        );
+        write_private(&path, summary.as_bytes())
+    }
+
+    /// Makes sure that `summary.md` can leave this machine. One by a newer
+    /// version says more than this one could, and stays unless it names a path.
+    pub(super) fn share_summary(&self) -> Result<()> {
+        if !self.whole {
+            let summary = read_limited(&self.dir.join(SUMMARY), MAX_MANIFEST_BYTES);
+            let summary = summary.unwrap_or_default();
+            let is_ours = |line: &&str| !line.starts_with(['-', ' ']);
+            let summary = String::from_utf8_lossy(&summary);
+            if !summary.is_empty() && !summary.lines().filter(is_ours).any(names_a_path) {
+                return Ok(());
+            }
         }
-        Ok(())
+        self.repair_summary()
+            .context("its summary could not be brought up to date")
     }
 
     /// The path of a file the manifest names, if it is inside the bundle.
@@ -233,13 +257,13 @@ impl Bundle {
         // changes nothing.
         let summary = stage(
             &self.dir.join(SUMMARY),
-            summary_markdown(&annotation, &self.dir).as_bytes(),
+            summary_markdown(&annotation, shared_movie(&self.dir, &annotation)).as_bytes(),
         )?;
         stage(&self.dir.join(MANIFEST), &manifest_bytes(&manifest)?)?.replace()?;
         if let Err(error) = summary.replace() {
             warn!(err = %format!("{error:#}"), "the summary does not follow the capture yet");
         }
-        File::open(&self.dir)?.sync_all()?;
+        sync_folder(&self.dir)?;
         self.annotation = annotation;
         self.manifest = manifest;
         Ok(())
@@ -306,7 +330,7 @@ fn merge(raw: Value, before: &Value, after: Value) -> Value {
 
 /// The path of `name` in `dir`, reached without going up or through a link.
 /// It need not exist.
-fn inside(dir: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn inside(dir: &Path, name: &str) -> Result<PathBuf> {
     let refuse = || anyhow!("“{name}” is not a file in this capture");
     let mut path = dir.to_owned();
     for part in Path::new(name).components() {
@@ -372,7 +396,8 @@ fn drop_unknown<T: DeserializeOwned>(annotation: &mut Map<String, Value>, key: &
     count - items.len()
 }
 
-fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+/// Opens a plain file, and never through a link.
+pub(super) fn open_plain(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -383,6 +408,11 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
         "{} is not a file",
         path.display()
     );
+    Ok(file)
+}
+
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = open_plain(path)?;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
@@ -426,18 +456,29 @@ fn manifest_bytes(manifest: &Value) -> Result<Vec<u8>> {
 /// Replaces `path` in one step with a file only the user can read.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     stage(path, bytes)?.replace()?;
-    let parent = path.parent().context("the file has no folder")?;
-    File::open(parent)?.sync_all()?;
+    sync_folder(path.parent().context("the file has no folder")?)
+}
+
+/// Has the folder's names on disk, after a file took a new one.
+pub(super) fn sync_folder(dir: &Path) -> Result<()> {
+    File::open(dir)?.sync_all()?;
     Ok(())
 }
 
 /// A finished file waiting to take its name; removed if it never does.
-struct Staged {
+pub(super) struct Staged {
     temporary: PathBuf,
     path: PathBuf,
 }
 
 fn stage(path: &Path, bytes: &[u8]) -> Result<Staged> {
+    stage_with(path, |file| Ok(file.write_all(bytes)?))
+}
+
+pub(super) fn stage_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<Staged> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -451,16 +492,17 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<Staged> {
         .create_new(true)
         .mode(0o600)
         .open(&staged.temporary)
+        .map_err(anyhow::Error::from)
         .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
+            write(&mut file)?;
+            Ok(file.sync_all()?)
         })
         .with_context(|| format!("could not write {}", path.display()))?;
     Ok(staged)
 }
 
 impl Staged {
-    fn replace(self) -> Result<()> {
+    pub(super) fn replace(self) -> Result<()> {
         fs::rename(&self.temporary, &self.path)
             .with_context(|| format!("could not write {}", self.path.display()))
     }

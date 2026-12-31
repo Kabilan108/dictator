@@ -299,7 +299,7 @@ impl Input {
             // SAFETY: the stream belongs to the open context.
             let (stream, file) =
                 unsafe { ((*self.stream(index)).duration, (*self.context).duration) };
-            // WebM only gives the length of the whole file.
+            // Some movies only give the length of the whole file.
             *end = if stream != ff::AV_NOPTS_VALUE {
                 rescale(stream, self.time_base(index), MS_TIME_BASE)
             } else if file != ff::AV_NOPTS_VALUE {

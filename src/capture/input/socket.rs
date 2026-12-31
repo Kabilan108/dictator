@@ -11,21 +11,21 @@ const RETRY: Duration = Duration::from_millis(20);
 
 /// One moment by which everything that starts has to have answered.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Deadline(Instant);
+pub(in crate::capture) struct Deadline(Instant);
 
 impl Deadline {
-    pub(super) fn after(time: Duration) -> Self {
+    pub(in crate::capture) fn after(time: Duration) -> Self {
         Self(Instant::now() + time)
     }
 
-    pub(super) fn left(self) -> Duration {
+    pub(in crate::capture) fn left(self) -> Duration {
         self.0.saturating_duration_since(Instant::now())
     }
 }
 
 /// A plain `connect` waits for as long as a server that stopped accepting has
 /// a full queue. This tries again until `deadline`.
-pub(super) fn connect(path: &Path, deadline: Deadline) -> io::Result<UnixStream> {
+pub(in crate::capture) fn connect(path: &Path, deadline: Deadline) -> io::Result<UnixStream> {
     loop {
         match try_connect(path) {
             Err(error)

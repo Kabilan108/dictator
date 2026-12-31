@@ -4,7 +4,6 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ffmpeg_sys_next as ff;
-use tokio_util::sync::CancellationToken;
 
 use super::audio::{Chunk, Heard, Source};
 use super::disk::SmallDisk;
@@ -18,7 +17,6 @@ use super::video::{Encoder, VideoFormat};
 use super::*;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::model::Rect;
-use crate::capture::protocol::ExportFormat;
 
 const MS: u64 = 1_000_000;
 const WIDTH: u32 = 320;
@@ -193,47 +191,6 @@ fn audio_tracks_keep_their_length_and_names() {
 }
 
 #[test]
-fn exports_play_for_as_long_as_the_movie() {
-    let directory = tempfile::tempdir().unwrap();
-    let movie = colour_movie(directory.path());
-    for (format, name, codec) in [
-        (ExportFormat::Gif, "out.gif", "gif"),
-        (ExportFormat::Webm, "out.webm", "vp9"),
-    ] {
-        let output = directory.path().join(name);
-        let mut progress = Vec::new();
-        export(&movie, format, &output, &CancellationToken::new(), |done| {
-            progress.push(done);
-        })
-        .unwrap();
-        assert!(
-            progress.is_sorted() && progress.last() == Some(&1.0),
-            "{progress:?}"
-        );
-        let info = probe(&output).unwrap();
-        assert_eq!((info.width, info.height), (WIDTH, HEIGHT));
-        assert_eq!(info.video_codec, codec);
-        assert!(info.duration_ms.abs_diff(1_000) <= 70, "{info:?}");
-        let frames = frames_at(&output, &[100, 400, 600, 900], 0).unwrap();
-        for (frame, colour) in frames.iter().zip([RED, GREEN, BLUE, WHITE]) {
-            assert_colour(frame, colour);
-        }
-    }
-    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 3);
-}
-
-#[test]
-fn a_failed_export_leaves_nothing_behind() {
-    let directory = tempfile::tempdir().unwrap();
-    let not_a_movie = directory.path().join("notes.mp4");
-    std::fs::write(&not_a_movie, "not a movie").unwrap();
-    let output = directory.path().join("out.gif");
-    let cancel = CancellationToken::new();
-    assert!(export(&not_a_movie, ExportFormat::Gif, &output, &cancel, |_| {}).is_err());
-    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
-}
-
-#[test]
 fn small_odd_and_full_size_regions_all_record() {
     let output = Rect {
         x: 0.0,
@@ -368,24 +325,6 @@ fn recovery_leaves_finished_and_hopeless_files_alone() {
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
-}
-
-#[test]
-fn a_cancelled_export_ends_at_once_and_leaves_nothing_behind() {
-    let directory = tempfile::tempdir().unwrap();
-    let movie = colour_movie(directory.path());
-    for format in [ExportFormat::Gif, ExportFormat::Webm] {
-        let output = directory.path().join("out");
-        let cancel = CancellationToken::new();
-        let mut reports = 0;
-        let result = export(&movie, format, &output, &cancel, |_| {
-            reports += 1;
-            cancel.cancel();
-        });
-        assert!(result.unwrap_err().to_string().contains("cancelled"));
-        assert_eq!(reports, 1, "nothing was done after cancelling");
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
-    }
 }
 
 /// An engine fed by hand instead of by a screen and `parec`.
@@ -604,21 +543,6 @@ fn any_torn_end_is_recovered() {
         assert_eq!((end.width, end.height), (WIDTH, HEIGHT));
     }
     assert!(last > 5_000, "only {last} ms of 8 s");
-}
-
-#[test]
-fn an_export_is_private_and_touches_no_other_file() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let directory = tempfile::tempdir().unwrap();
-    let movie = colour_movie(directory.path());
-    let other = directory.path().join(".out.gif.partial");
-    std::fs::write(&other, "someone else's").unwrap();
-    let output = directory.path().join("out.gif");
-    let cancel = CancellationToken::new();
-    export(&movie, ExportFormat::Gif, &output, &cancel, |_| {}).unwrap();
-    assert_eq!(std::fs::read(&other).unwrap(), b"someone else's");
-    let mode = output.metadata().unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
 }
 
 #[test]

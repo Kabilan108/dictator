@@ -52,6 +52,8 @@ binds {
     Mod+Shift+S { spawn "dictator-capture" "stop"; }
     Mod+Shift+P { spawn "dictator-capture" "toggle-pause"; }
     Mod+Shift+D { spawn "dictator-capture" "draw"; }
+    // Stop showing shortcuts in this recording, or show them again.
+    Mod+Shift+K { spawn "dictator-capture" "show-keys"; }
     Mod+Shift+X { spawn "dictator-capture" "cancel"; }
 }
 ```
@@ -92,6 +94,20 @@ not offered again.
 A meeting command may print `{"recording":"/new/path.mp4","job_id":"…"}` when it
 moved the file. A publish command prints the link, as `{"url":"…"}` or on a line
 of its own, and the link is copied.
+
+## The clipboard
+
+The service sets the clipboard itself, through `ext-data-control-v1`, and hands
+out what it copied until something else is copied. Nothing else needs to be
+installed for it, and what was copied is gone once the service ends.
+
+`copied` in a result is true only when the compositor has taken the offer. It
+has 1.5 seconds for that. A bundle made before there was a `details.zip` gets
+one the first time it is copied. A copy that is not ready 7.5 seconds after it
+was asked for fails and sets nothing later.
+
+The files never name a path of this machine. A copy fails if its `summary.md`
+cannot be brought up to that.
 
 ## Locking and sleep
 
@@ -141,7 +157,7 @@ let parts = Parts {
     picker: ui.clone(),
     overlay: ui,
     input: Arc::new(SessionInput),
-    recorder, pipeline, exporter,
+    recorder, pipeline,
     desktop: Arc::new(SessionDesktop),
 };
 let service = Service::start(parts, Options::default(), move || port.quit())?;
@@ -160,11 +176,15 @@ The Rune app must:
    overlay is up (within 16 seconds), `Finish` at once with every stroke (within 4
    seconds). Dropping a reply counts as a failure.
 4. Close the picker on `StopPicking` and leave the main loop on `Quit`.
-5. Between `Show` and `Finish`, use the `ServiceHandle` it was given:
-   `send(command)` for the capsule's buttons, `set_drawing(active, pen)` when
-   the overlay starts or stops drawing, and `strokes(all)` whenever a stroke is
-   finished, undone or cleared. `Draw` is a client's wish or a pause putting the
-   pen down, never an echo of `set_drawing`.
+5. For the buttons of the toolbar and the card, use
+   `ServiceHandle::for_recording(run).send(command)` with the `State::run` that
+   the toolbar was drawn for. There may be a card without a `Show`. From `Show`
+   until `Finish`, use the handle it was given: `set_drawing(active, pen)` when the overlay starts or stops
+   drawing, `set_pointer_taken(taken)` when the pointer goes onto the toolbar or
+   leaves it, and `strokes(all)` whenever a stroke is finished, undone or
+   cleared. Drawing takes the keyboard as well, the toolbar only the pointer.
+   `Draw` is a client's wish or a pause putting the pen down, never an echo of
+   `set_drawing`.
 6. Read `setup.feed` for the pointer, buttons, shown keys and the draw key, and
    give it the waker. The overlay decides when a held draw key means drawing.
 7. Expect `Pause` and `Resume` before the `State` that follows from them, and

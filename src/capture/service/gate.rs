@@ -15,9 +15,9 @@ use std::time::Duration;
 use super::engine::{Answer, Msg};
 use super::lane::Lane;
 use super::machine::Run;
-use super::ports::{Collecting, Recording};
+use super::ports::{Collecting, Recording, Switches};
 use crate::capture::clock::monotonic_ns;
-use crate::capture::input::Cutoff;
+use crate::capture::input::{Cutoff, Shut};
 use crate::capture::protocol::Command;
 
 /// Set while the engine wants input. The other bits count the requests that
@@ -39,6 +39,8 @@ pub(super) struct Gate {
     closes: AtomicU64,
     /// Of the collector now running. Held only to copy or replace it.
     cutoff: Mutex<Option<Cutoff>>,
+    /// Of the same collector, with the recording it is for.
+    switches: Mutex<Option<(Run, Arc<dyn Switches>)>>,
 }
 
 impl Gate {
@@ -48,6 +50,21 @@ impl Gate {
 
     fn cutoff(&self) -> MutexGuard<'_, Option<Cutoff>> {
         self.cutoff.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Of `run`'s collector, or of any, while it reads, and whose it is.
+    pub fn switches(&self, run: Option<Run>) -> Option<(Run, Arc<dyn Switches>)> {
+        let switches = self.switches.lock();
+        let switches = switches.unwrap_or_else(PoisonError::into_inner);
+        let is_wanted = |of: &Run| run.is_none_or(|run| run == *of);
+        let of_run = switches.as_ref().filter(|(of, _)| is_wanted(of));
+        of_run.map(|(run, switches)| (*run, Arc::clone(switches)))
+    }
+
+    fn set_collector(&self, collector: Option<(Run, &dyn Collecting)>) {
+        *self.cutoff() = collector.map(|(_, collector)| collector.cutoff());
+        let switches = collector.map(|(run, collector)| (run, collector.switches()));
+        *self.switches.lock().unwrap_or_else(PoisonError::into_inner) = switches;
     }
 
     fn close(&self, at_ns: u64) {
@@ -72,8 +89,8 @@ pub(super) struct Ears {
 
 impl Ears {
     /// Takes in a new collector, which is paused.
-    pub fn put_on(&mut self, collector: Box<dyn Collecting>, gate: &Gate) {
-        *gate.cutoff() = Some(collector.cutoff());
+    pub fn put_on(&mut self, run: Run, collector: Box<dyn Collecting>, gate: &Gate) {
+        gate.set_collector(Some((run, collector.as_ref())));
         self.collector = Some(collector);
         self.reading = false;
         self.handled = 0;
@@ -81,7 +98,7 @@ impl Ears {
     }
 
     pub fn take_off(&mut self, gate: &Gate) -> Option<Box<dyn Collecting>> {
-        *gate.cutoff() = None;
+        gate.set_collector(None);
         self.collector.take()
     }
 
@@ -179,6 +196,10 @@ impl Reel {
         *self.current() = None;
     }
 
+    fn is_of_another(&self, run: Run) -> bool {
+        self.current().as_ref().is_some_and(|(of, _)| *of != run)
+    }
+
     /// Pauses the recorder now if that is in order. The engine asks for the
     /// same pause when it gets to the request, which then changes nothing.
     fn pause(&self, asked_by: Option<Run>, at_ns: u64, limit: Duration) -> bool {
@@ -233,6 +254,11 @@ pub(super) struct Arrival {
     pub at_ns: u64,
     pub hold: Option<Hold>,
     pub turn: Option<Turn>,
+    /// No key shows until the engine has changed which do, or has refused to.
+    pub shut: Option<Shut>,
+    /// Whose keys that shut. A change for any other recording would come too
+    /// late: keys of that one may have shown since the request.
+    pub shut_for: Option<Run>,
 }
 
 /// What a request may do to the clocks, and for whose recording if it is only
@@ -244,6 +270,8 @@ enum Does {
     Resume,
     /// Only the engine knows which.
     Either(Option<Run>),
+    /// Change which keys show.
+    Show(Option<Run>),
 }
 
 impl Does {
@@ -278,16 +306,32 @@ impl Door {
     }
 
     /// Everything a request does the moment it arrives happens here, with one
-    /// time and in one order: the input is cut off, the recorder pauses and the
-    /// engine is told. The engine then goes through the requests in that same
+    /// time and in one order: the input is cut off, or the shown keys are, the
+    /// recorder pauses and the engine is told. The engine then goes through the requests in that same
     /// order and asks the recorder for every pause and resume with those
     /// times. A pause that was already made changes nothing, and only the
     /// engine resumes, so all clocks end up the same.
     fn enter(&self, does: Does, msg: impl FnOnce(Arrival) -> Msg) {
         let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
-        let at_ns = monotonic_ns();
+        let does = match does {
+            // The engine refuses it, and this recording must not miss a thing
+            // until then.
+            Does::Pause(Some(by)) | Does::Either(Some(by)) if self.reel.is_of_another(by) => {
+                Does::Neither
+            }
+            does => does,
+        };
+        let switches = match does {
+            Does::Show(asked_by) => self.input.gate.switches(asked_by),
+            _ => None,
+        };
+        let shut_for = switches.as_ref().map(|(run, _)| *run);
+        let (shut, at_ns) = match switches.map(|(_, switches)| switches.key_gate().shut()) {
+            Some((shut, at_ns)) => (Some(shut), at_ns),
+            None => (None, monotonic_ns()),
+        };
         let (pauses, resumes) = match does {
-            Does::Neither => (None, false),
+            Does::Neither | Does::Show(_) => (None, false),
             Does::Pause(asked_by) => (Some(asked_by), false),
             Does::Either(asked_by) => (Some(asked_by), true),
             Does::Resume => (None, true),
@@ -295,16 +339,32 @@ impl Door {
         let hold = pauses.map(|_| self.input.hold(at_ns));
         let paused = pauses.map(|by| self.reel.pause(by, at_ns, self.input.limit));
         let turn = (resumes || paused == Some(false)).then(|| self.reel.turn());
-        let _ = self.engine.send(msg(Arrival { at_ns, hold, turn }));
+        let _ = self.engine.send(msg(Arrival {
+            at_ns,
+            hold,
+            turn,
+            shut,
+            shut_for,
+        }));
+    }
+
+    #[cfg(test)]
+    pub fn before_the_collector_is_there(&self, during: impl FnOnce()) {
+        let switches = self.input.gate.switches.lock().unwrap().take();
+        during();
+        *self.input.gate.switches.lock().unwrap() = switches;
     }
 
     /// `run` is the recording an overlay belongs to; the socket's commands are
     /// for whatever is going on.
     pub fn command(&self, run: Option<Run>, command: Command, answer: Answer) {
         let does = match command {
-            Command::Stop { .. } | Command::Pause | Command::Cancel => Does::Pause(run),
+            Command::Stop { .. } | Command::Pause | Command::Cancel | Command::Discard => {
+                Does::Pause(run)
+            }
             Command::TogglePause => Does::Either(run),
             Command::Resume => Does::Resume,
+            Command::ShowKeys { .. } => Does::Show(run),
             _ => Does::Neither,
         };
         self.enter(does, |arrival| Msg::Command(run, command, arrival, answer));
@@ -332,6 +392,21 @@ impl Door {
         self.enter(Does::Neither, |arrival| {
             Msg::Died(run, arrival.at_ns, reason)
         });
+    }
+
+    /// What the overlay takes from the app. The input hears of it before this
+    /// returns, because what is pressed next is already the overlay's.
+    pub fn drawing(&self, run: Run, active: bool, pen: bool) {
+        if let Some((_, switches)) = self.input.gate.switches(Some(run)) {
+            switches.set_drawing(active, monotonic_ns());
+        }
+        self.send(Msg::Drawing(run, pen));
+    }
+
+    pub fn pointer_taken(&self, run: Run, taken: bool) {
+        if let Some((_, switches)) = self.input.gate.switches(Some(run)) {
+            switches.set_pointer_taken(taken, monotonic_ns());
+        }
     }
 
     /// For what has no time of its own.
@@ -376,7 +451,7 @@ mod tests {
         let put_on = || {
             let (gate, collector) = (Arc::clone(&input.gate), Box::new(fakes.clone()));
             input.ears.call("Starting", LIMIT, move |ears| {
-                ears.put_on(collector, &gate);
+                ears.put_on(1, collector, &gate);
             });
         };
         input.set_wanted(true);
@@ -416,7 +491,7 @@ mod tests {
         input.set_wanted(true);
         let (gate, collector) = (Arc::clone(&input.gate), Box::new(fakes.clone()));
         input.ears.call("Starting", LIMIT, move |ears| {
-            ears.put_on(collector, &gate);
+            ears.put_on(1, collector, &gate);
         });
         let at_ns = monotonic_ns();
         for (case, at_ns) in [
@@ -445,7 +520,7 @@ mod tests {
         input.set_wanted(true);
         let (gate, collector) = (Arc::clone(&input.gate), Box::new(fakes.clone()));
         input.ears.call("Starting", LIMIT, move |ears| {
-            ears.put_on(collector, &gate);
+            ears.put_on(1, collector, &gate);
         });
         assert_eq!(calls(&input, &fakes), ["input resume"]);
         input.ears.call("Snapshotting", LIMIT, |_| {

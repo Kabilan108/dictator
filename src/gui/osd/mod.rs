@@ -3,8 +3,10 @@
 //! between states on springs and closes back into the dot when the dictation
 //! ends; `--placement bottom|top` attaches it to that edge instead, grown out
 //! of it. A live preview's words are written on the slate, a second component
-//! clear of the island. A windowless Rune app with one click-through overlay
-//! for both, fed by the daemon's OSD socket.
+//! clear of the island. A screen recording's toolbar takes the island's place
+//! at the bottom of the screen, so both stand higher while it is there. A
+//! windowless Rune app with one click-through overlay for both, fed by the
+//! daemon's OSD socket and whether the capture service's toolbar is up.
 
 mod feed;
 mod model;
@@ -42,9 +44,17 @@ const FIRST_FRAME_WAIT: f64 = 0.5;
 #[derive(Clone, Debug)]
 pub struct OsdOptions {
     pub socket: PathBuf,
+    /// The capture service's socket, which need not exist.
+    pub capture_socket: PathBuf,
     /// Dark or light; `None` follows the system appearance.
     pub dark: Option<bool>,
     pub placement: Placement,
+}
+
+/// Where the capture service listens: `capture::protocol` has the same path,
+/// but only with the `capture` feature.
+pub fn default_capture_socket_path() -> PathBuf {
+    crate::ipc::default_socket_directory().join("capture.sock")
 }
 
 pub struct Island {
@@ -119,7 +129,11 @@ pub fn run(options: OsdOptions) -> Result<()> {
     let mut app = rune::App::new(spec())
         .init(move || demo(dark, placement))
         .windowless();
-    let island = Island::new(dark, placement, Feed::start(options.socket));
+    let feed = Feed::start(options.socket);
+    if placement.lift() > 0.0 {
+        feed.follow_capture(options.capture_socket);
+    }
+    let island = Island::new(dark, placement, feed);
     let overlay = app.overlay(
         OverlaySpec::new("dictator-osd", view::SURFACE, view::view)
             .edge(placement.edge())
@@ -182,7 +196,7 @@ fn poll(island: &mut Island, _clock: f64, tx: &mut Tx) -> bool {
 
     let present = island.model.present();
     if present && !island.shown {
-        island.motion.reset();
+        island.motion.reset(island.model.toolbar);
         island.scope.reset();
         if let Some(overlay) = &island.overlay {
             island.first_frame = Some((overlay.surface_stats().totals.presents, now));
@@ -232,22 +246,17 @@ type Scene = (&'static str, fn(&mut Island));
 const SCENES: &[Scene] = &[
     ("opening", |island| {
         prepare(island);
-        record(island, None, 0.0);
+        record(island, 0.0);
         settle(island, island.placement.tab_hold() * 0.7);
     }),
     ("recording", |island| {
         prepare(island);
-        record(island, None, 4.2);
+        record(island, 4.2);
         settle(island, 4.2);
-    }),
-    ("recording-provider", |island| {
-        prepare(island);
-        record(island, Some("openai"), 12.6);
-        settle(island, 12.6);
     }),
     ("recording-preview-short", |island| {
         prepare(island);
-        record(island, Some("siren"), 3.4);
+        record(island, 3.4);
         preview(
             island,
             1,
@@ -260,13 +269,13 @@ const SCENES: &[Scene] = &[
     }),
     ("recording-preview-long", |island| {
         prepare(island);
-        record(island, Some("siren"), 24.6);
+        record(island, 24.6);
         preview(island, 1, LONG_WORDS, "review them", true, 24.6);
         settle(island, 24.6);
     }),
     ("recording-preview-unbroken", |island| {
         prepare(island);
-        record(island, None, 6.8);
+        record(island, 6.8);
         preview(
             island,
             1,
@@ -280,7 +289,7 @@ const SCENES: &[Scene] = &[
     }),
     ("recording-preview-undock", |island| {
         prepare(island);
-        record(island, Some("siren"), 2.0);
+        record(island, 2.0);
         settle(island, 2.0);
         preview(
             island,
@@ -294,16 +303,30 @@ const SCENES: &[Scene] = &[
     }),
     ("recording-preview-roll", |island| {
         prepare(island);
-        record(island, Some("siren"), 24.6);
+        record(island, 24.6);
         preview(island, 1, LONG_WORDS, "review them", true, 23.6);
         settle(island, 24.6);
         let settled = format!("{LONG_WORDS} review them");
         preview(island, 2, &settled, "and tell me what", true, 24.6);
         play(island, 24.6, 24.7);
     }),
+    ("recording-lifted", |island| {
+        prepare(island);
+        toolbar(island, true, 0.0);
+        record(island, 24.6);
+        preview(island, 1, LONG_WORDS, "review them", true, 24.6);
+        settle(island, 24.6);
+    }),
+    ("recording-lifting", |island| {
+        prepare(island);
+        record(island, 4.2);
+        settle(island, 4.2);
+        toolbar(island, true, 4.2);
+        play(island, 4.2, 4.25);
+    }),
     ("transcribing-preview", |island| {
         prepare(island);
-        record(island, None, 9.2);
+        record(island, 9.2);
         preview(island, 1, TRANSCRIPT, "", false, 9.2);
         let duration = Duration::from_millis(9_200);
         state(
@@ -315,7 +338,7 @@ const SCENES: &[Scene] = &[
     }),
     ("pasted-preview-dock", |island| {
         prepare(island);
-        record(island, None, 9.2);
+        record(island, 9.2);
         preview(island, 1, TRANSCRIPT, "", false, 9.2);
         let duration = Duration::from_millis(9_200);
         state(
@@ -330,7 +353,7 @@ const SCENES: &[Scene] = &[
     }),
     ("transcribing", |island| {
         prepare(island);
-        record(island, None, 7.5);
+        record(island, 7.5);
         let duration = Duration::from_millis(7_500);
         state(
             island,
@@ -385,6 +408,10 @@ fn state(island: &mut Island, event: StateEvent, at: f64) {
     island.model.apply(Input::State(event), at);
 }
 
+fn toolbar(island: &mut Island, up: bool, at: f64) {
+    island.model.apply(Input::Toolbar { up }, at);
+}
+
 fn paste(island: &mut Island, text: &str) {
     state(
         island,
@@ -405,9 +432,8 @@ fn preview(island: &mut Island, seq: u64, stable: &str, tentative: &str, truncat
 }
 
 /// A recording that has been going for `seconds` of speech.
-fn record(island: &mut Island, provider: Option<&str>, seconds: f64) {
-    let started = new_state_event(StateValue::Recording, Some(Duration::ZERO), "")
-        .with_provider(provider.unwrap_or_default());
+fn record(island: &mut Island, seconds: f64) {
+    let started = new_state_event(StateValue::Recording, Some(Duration::ZERO), "");
     state(island, started, 0.0);
     let mut t = 0.0;
     while t < seconds {

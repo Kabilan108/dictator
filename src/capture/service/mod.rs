@@ -11,7 +11,8 @@
 //! - [`ui`]: the channel to the overlay and picker on the main thread
 //! - `socket`, [`client`], [`cli`]: how everyone else talks to it
 //! - [`journal`]: what survives a crash
-//! - [`jobs`]: exports and the publish and meeting commands
+//! - `clipboard`: offering files and text on the Wayland clipboard
+//! - [`jobs`]: the publish and meeting commands
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -44,6 +45,7 @@ use crate::ipc::unix_socket::ensure_private_socket_parent;
 
 pub mod cli;
 pub mod client;
+mod clipboard;
 pub mod desktop;
 mod engine;
 mod gate;
@@ -101,6 +103,12 @@ impl ServiceHandle {
         Self { door, run }
     }
 
+    /// For the recording that a state with this `run` was about, such as one
+    /// that never had an overlay.
+    pub fn for_recording(&self, run: Run) -> Self {
+        Self::for_run(self.door.clone(), run)
+    }
+
     /// A command for the recording this was made for. It is refused once that
     /// one is over, and a refusal is only logged; the state says what can be
     /// asked for.
@@ -118,7 +126,14 @@ impl ServiceHandle {
     /// `pen` is whether the pen is on, which a held draw key does not change.
     /// Neither comes back through `Overlay::draw`.
     pub fn set_drawing(&self, active: bool, pen: bool) {
-        self.door.send(Msg::Drawing(self.run, active, pen));
+        self.door.drawing(self.run, active, pen);
+    }
+
+    /// The pointer went onto the overlay's own controls, or left them. Until it
+    /// leaves, its buttons, wheel and drags are not recorded as the app's. The
+    /// keyboard is not affected.
+    pub fn set_pointer_taken(&self, taken: bool) {
+        self.door.pointer_taken(self.run, taken);
     }
 
     /// Every stroke of the recording so far, sent whenever one is finished,

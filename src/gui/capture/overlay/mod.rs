@@ -1,10 +1,13 @@
-//! What is drawn over a recording: ink, click ripples, pressed keys, the
-//! border around the recorded area and the capsule.
+//! What is on screen for a recording: ink, click ripples, pressed keys and the
+//! border around the recorded area, and the toolbar.
 //!
-//! One Rune overlay covers the recorded output. It is click-through except
-//! over the capsule and, while drawing, over the recorded area; it has the
-//! keyboard only while drawing. Everything inside the recorded area ends up in
-//! the movie, because the recorder captures the screen.
+//! Two Rune overlays show one [`Stage`]. The first covers the recorded output,
+//! and everything it draws inside the recorded area ends up in the movie,
+//! because the recorder captures the screen. It is click-through except over
+//! the recorded area while drawing, and has the keyboard only then. The second
+//! holds the toolbar, which niri can leave out of recordings by its namespace.
+//! It is above the first, so its buttons work while drawing, and never takes
+//! the keyboard.
 //!
 //! The overlay knows nothing of the service, evdev or niri. [`install`] adds
 //! it to a Rune app; [`CaptureOverlay::send`] tells it things from any thread
@@ -15,7 +18,7 @@
 //! The app needs `rune_theme_opencode`'s fonts, as `dictator-osd` has them.
 
 mod board;
-mod capsule;
+mod card;
 mod clicks;
 mod drawing;
 mod geometry;
@@ -23,26 +26,30 @@ mod ink;
 mod keys;
 mod marks;
 mod opening;
+mod raised;
 pub mod scenes;
 mod spring;
 mod stage;
+mod strip;
+mod toolbar;
 
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use rune::{
-    Availability, DisplayTarget, KeyPolicy, OverlayHandle, OverlayInput, OverlayLevel,
-    OverlayOptions, OverlayPlacement, OverlaySpec, Tx,
+    Align, Availability, DisplayEvent, DisplayTarget, KeyPolicy, OverlayHandle, OverlayInput,
+    OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Tx,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::capture::clock::{CaptureClock, monotonic_ns};
+use crate::capture::clock::CaptureClock;
+use crate::capture::drawing_keys::DrawingKeys;
 use crate::capture::model::{Button, Rect, Stroke, Target};
-use crate::capture::protocol::{KeyDisplay, State};
+use crate::capture::protocol::{Command, KeyDisplay, State};
 
 pub use keys::KeyLabel;
 use opening::{Gone, Opened};
-use stage::{Ledger, Stage, Surface};
+use stage::{Ledger, Shared, Stage, Step, Surface};
 
 /// How long a show may take before it counts as failed. An output that is
 /// asleep shows nothing and says nothing.
@@ -69,13 +76,16 @@ pub struct Setup {
     pub keys: KeyDisplay,
     /// Whether the pen and the draw key do anything.
     pub can_draw: bool,
+    pub drawing_keys: DrawingKeys,
+    /// The draw key as it is called on a keyboard, such as "Left Alt".
+    pub draw_key: String,
 }
 
 /// What the overlay is told.
 #[derive(Clone, Debug)]
 pub enum Input {
-    /// The service's state, for the capsule. An ending closes the overlay a
-    /// moment after it was shown, and later states change nothing.
+    /// The service's state. The toolbar is on screen while it says so, also for
+    /// a recording that had no overlay.
     State(Box<State>),
     /// Send these before the `State` that follows from them, with the times
     /// the recorder's clock got.
@@ -99,7 +109,7 @@ pub enum Input {
     /// The pointer moved; only a held button's ring follows it.
     Pointer((f64, f64)),
     /// A real click. The overlay leaves out the ones it takes itself, while
-    /// drawing and on the capsule.
+    /// drawing and on the toolbar.
     Button {
         button: Button,
         pressed: bool,
@@ -115,38 +125,39 @@ pub enum Input {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Output {
     /// A finished stroke. Ids are unique within a recording.
-    Stroke {
-        id: u64,
-        stroke: Stroke,
-    },
+    Stroke { id: u64, stroke: Stroke },
     /// Undo or clear took these strokes back.
     Removed(Vec<u64>),
     /// `active`: the overlay has the pointer and the keyboard, so clicks and
-    /// keys until this is false again are not the app's. It is sent before the
-    /// overlay takes either, and after the last stroke. `pen`: the pen is on,
+    /// keys until this is false again are not the app's. It is sent before
+    /// drawing takes either, and after the last stroke. `pen`: the pen is on,
     /// as `State::drawing` reports it.
-    Drawing {
-        active: bool,
-        pen: bool,
-    },
-    Pause,
-    Resume,
-    Stop,
+    Drawing { active: bool, pen: bool },
+    /// The pointer moves on the toolbar, so what it does until this is false
+    /// again is not the app's. The keyboard still is.
+    PointerTaken(bool),
+    /// A button on the toolbar, or a card that went by itself. It is for the
+    /// recording with this [`State::run`], whatever goes on by the time it is
+    /// read.
+    Command { run: u64, command: Command },
 }
 
 /// The overlay from outside. Clones are the same overlay; any thread may use
 /// them.
 #[derive(Clone)]
 pub struct CaptureOverlay {
-    handle: OverlayHandle<Stage>,
+    /// The ink's surface. Everything that happens goes through its queue.
+    handle: OverlayHandle<Shared>,
+    toolbar: OverlayHandle<Shared>,
     /// The latest recording's strokes.
     ledger: Arc<Mutex<Ledger>>,
     installed: Instant,
 }
 
-/// The stage's surface and listener.
+/// The stage's surfaces and listener.
 struct Link {
-    handle: OverlayHandle<Stage>,
+    ink: OverlayHandle<Shared>,
+    toolbar: OverlayHandle<Shared>,
     output: UnboundedSender<Output>,
 }
 
@@ -158,7 +169,7 @@ impl CaptureOverlay {
     /// not be, within about four seconds. Any end of the recording before that
     /// frame is such an error. After one, nothing of the recording is shown but
     /// how it ends: [`Input::State`] with `Processing`, `Done` or `Error` still
-    /// brings up the capsule's message, and `opened` hears nothing of it. If
+    /// brings up the toolbar, and `opened` hears nothing of it. If
     /// the app ends first it is called with an error, on whatever thread that
     /// happens.
     pub fn show(&self, setup: Setup, opened: impl FnOnce(Result<(), String>) + Send + 'static) {
@@ -168,26 +179,26 @@ impl CaptureOverlay {
         let ledger = Ledger::default();
         *self.ledger.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&ledger);
         let overlay = self.clone();
-        self.handle.update(move |stage, tx| {
-            let show = stage.open(&setup, opened, ledger);
-            let output = setup.target.output;
-            match display_named(&output) {
-                Ok(display) => {
-                    overlay.handle.set_display(display);
-                    stage.surface.push(Surface::Show);
-                    carry_out(stage);
-                    overlay.await_first_frame(show, OPEN_TRIES);
-                    if let Err(error) = overlay.limit(show, output) {
-                        let why = format!("The capture overlay could not be timed: {error}");
-                        give_up(stage, show, why);
+        self.handle.update(move |shared, tx| {
+            shared.act(|stage, now_ns| {
+                let show = stage.open(&setup, opened, ledger);
+                let output = setup.target.output;
+                match display_named(&output) {
+                    Ok(display) => {
+                        overlay.handle.set_display(display);
+                        stage.surface.push(Surface::Show);
+                        carry_out(stage);
+                        overlay.await_first_frame(show, OPEN_TRIES);
+                        if let Err(error) = overlay.limit(show, output) {
+                            let why = format!("The capture overlay could not be timed: {error}");
+                            give_up(stage, show, why, now_ns);
+                        }
+                    }
+                    Err(why) => {
+                        give_up(stage, show, why, now_ns);
                     }
                 }
-                Err(why) => {
-                    give_up(stage, show, why);
-                    // There is no output to show its ending on either.
-                    stage.forget();
-                }
-            }
+            });
             tx.request_poll();
         });
     }
@@ -200,36 +211,49 @@ impl CaptureOverlay {
     pub fn clear(&self, gone: impl FnOnce() + Send + 'static) {
         let gone = Gone::new(gone);
         let overlay = self.clone();
-        self.handle.update(move |stage, tx| {
-            stage.clear(monotonic_ns());
-            carry_out(stage);
-            overlay.handle.after_hidden(move |_, _| drop(gone));
+        self.handle.update(move |shared, tx| {
+            shared.act(|stage, now_ns| {
+                stage.clear(now_ns);
+                carry_out(stage);
+            });
+            let toolbar = overlay.toolbar.clone();
+            overlay
+                .handle
+                .after_hidden(move |_, _| toolbar.after_hidden(move |_, _| drop(gone)));
             tx.request_poll();
         });
     }
 
     fn await_first_frame(&self, show: u64, tries: u8) {
         let overlay = self.clone();
-        self.handle.after_presented(move |stage, outcome, _| {
-            if outcome.is_presented() {
-                stage.presented(show);
-            } else if stage.waits_for(show) {
-                // Rune records why a surface failed after it says this.
-                let again = overlay.clone();
-                overlay.handle.update_if(move |stage, _| {
-                    if !again.failed(stage, show) && stage.waits_for(show) && tries > 0 {
-                        again.await_first_frame(show, tries - 1);
-                    }
-                    false
-                });
-            }
+        self.handle.after_presented(move |shared, outcome, _| {
+            shared.act(|stage, _| {
+                if outcome.is_presented() {
+                    stage.presented(show);
+                    carry_out(stage);
+                } else if stage.waits_for(show) {
+                    // Rune records why a surface failed after it says this.
+                    let again = overlay.clone();
+                    overlay.handle.update_if(move |shared, _| {
+                        let waits = shared.act(|stage, now_ns| {
+                            !again.failed(stage, show, now_ns) && stage.waits_for(show)
+                        });
+                        if waits && tries > 0 {
+                            again.await_first_frame(show, tries - 1);
+                        }
+                        false
+                    });
+                }
+            });
         });
         // A surface that cannot be made at all has no frame to drop.
         let overlay = self.clone();
         self.handle.after_committed(move |_, outcome, _| {
             if outcome.is_not_committed() {
                 let handle = overlay.handle.clone();
-                handle.update_if(move |stage, _| overlay.failed(stage, show));
+                handle.update_if(move |shared, _| {
+                    shared.act(|stage, now_ns| overlay.failed(stage, show, now_ns))
+                });
             }
         });
     }
@@ -242,32 +266,32 @@ impl CaptureOverlay {
         let timer = std::thread::Builder::new().name("capture-overlay-open".into());
         timer.spawn(move || {
             std::thread::sleep(wait);
-            overlay.handle.update_if(move |stage, _| {
+            overlay.handle.update_if(move |shared, _| {
                 let why = format!("{output} showed nothing of the overlay. Is it asleep?");
-                give_up(stage, show, why)
+                shared.act(|stage, now_ns| give_up(stage, show, why, now_ns))
             });
         })?;
         Ok(())
     }
 
     /// Gives up on `show` if the surface failed. Says whether it did.
-    fn failed(&self, stage: &mut Stage, show: u64) -> bool {
+    fn failed(&self, stage: &mut Stage, show: u64, now_ns: u64) -> bool {
         if self.handle.availability() != Availability::Unavailable {
             return false;
         }
         let why = self.handle.failure();
         let why = why.unwrap_or_else(|| "the compositor closed it".to_owned());
-        give_up(
-            stage,
-            show,
-            format!("The capture overlay could not be shown: {why}"),
-        )
+        let why = format!("The capture overlay could not be shown: {why}");
+        give_up(stage, show, why, now_ns)
     }
 
     pub fn send(&self, input: Input) {
-        self.handle.update_if(move |stage, tx| {
-            let changed = stage.input(input, monotonic_ns());
-            carry_out(stage);
+        self.handle.update_if(move |shared, tx| {
+            let changed = shared.act(|stage, now_ns| {
+                let changed = stage.input(input, now_ns);
+                carry_out(stage);
+                changed
+            });
             if changed {
                 tx.request_poll();
             }
@@ -276,16 +300,18 @@ impl CaptureOverlay {
     }
 
     /// Ends drawing and returns every stroke that was not taken back, oldest
-    /// first. The capsule stays and shows the states that follow. Waits up to a
+    /// first. The toolbar stays and shows the states that follow. Waits up to a
     /// second and a half for a stroke whose end is still on its way; if the UI
     /// does not get to it, the strokes that were done by then. `None` when the
     /// overlay is gone.
     pub fn finish(&self) -> Option<Vec<Stroke>> {
         let ledger = Arc::clone(&self.ledger.lock().unwrap_or_else(PoisonError::into_inner));
         let (reply, strokes) = mpsc::channel();
-        self.handle.update(move |stage, tx| {
-            stage.finish_settled(reply, monotonic_ns());
-            carry_out(stage);
+        self.handle.update(move |shared, tx| {
+            shared.act(|stage, now_ns| {
+                stage.finish_settled(reply, now_ns);
+                carry_out(stage);
+            });
             tx.request_poll();
         });
         match strokes.recv_timeout(FINISH_WAIT) {
@@ -302,38 +328,112 @@ impl CaptureOverlay {
 }
 
 impl CaptureOverlay {
-    /// How many frames the overlay has shown, for the harness to see that it
-    /// rests.
-    fn presents(&self) -> u64 {
-        self.handle.surface_stats().totals.presents
+    /// How many frames the ink's surface and the toolbar's have shown, for the
+    /// harness to see that they rest.
+    fn presents(&self) -> [u64; 2] {
+        [&self.handle, &self.toolbar].map(|surface| surface.surface_stats().totals.presents)
     }
 }
 
-fn give_up(stage: &mut Stage, show: u64, why: String) -> bool {
-    let waited = stage.unopened(show, why, monotonic_ns());
+fn give_up(stage: &mut Stage, show: u64, why: String, now_ns: u64) -> bool {
+    let waited = stage.unopened(show, why, now_ns);
     carry_out(stage);
     waited
 }
 
-/// Does what the stage asked of its surface and tells what the user did, in
+/// Does what the stage asked of its surfaces and tells what the user did, in
 /// the order it came to. After every update, so nothing a recording asked for
 /// is left to be done to the next.
 fn carry_out(stage: &mut Stage) {
+    let behind = stage.toolbar_is_behind();
     let Some(link) = &stage.link else {
         return;
     };
+    if behind {
+        link.toolbar.update(|_, tx| tx.request_poll());
+    }
+    if std::mem::take(&mut stage.stir_ink) {
+        link.ink.update(|_, tx| tx.request_poll());
+    }
     for request in stage.surface.drain(..) {
         match request {
-            Surface::TakeKeys => link.handle.request_keys(),
-            Surface::ReleaseKeys => link.handle.release_keys(),
-            Surface::Show => link.handle.show(),
-            Surface::Hide => link.handle.hide(),
+            Surface::TakeKeys => link.ink.request_keys(),
+            Surface::ReleaseKeys => link.ink.release_keys(),
+            Surface::Show => link.ink.show(),
+            Surface::Hide => link.ink.hide(),
+            Surface::ShowToolbar => {
+                let display = toolbar_display(&mut stage.shown_on);
+                link.toolbar.set_display(display);
+                link.toolbar.show();
+                follow_toolbar(&link.toolbar, stage.raised.asks());
+            }
+            Surface::HideToolbar => link.toolbar.hide(),
         }
     }
     for event in stage.out.drain(..) {
         // Nobody listens any more once the service is shutting down.
         let _ = link.output.send(event);
     }
+}
+
+/// Where the toolbar goes: the output with this name, or another when that one
+/// is gone, whose name then takes its place. The compositor chooses when nobody
+/// said where.
+fn toolbar_display(name: &mut String) -> DisplayTarget {
+    if name.is_empty() {
+        return DisplayTarget::default();
+    }
+    display_named(name).unwrap_or_else(|_| {
+        let other = rune::displays()
+            .into_iter()
+            .find_map(|display| Some((display.name?, display.id?)));
+        other.map_or_else(DisplayTarget::default, |(other, id)| {
+            *name = other;
+            DisplayTarget::Id(id)
+        })
+    })
+}
+
+/// Hears whether the toolbar came up, as asked for the `ask`th time.
+fn follow_toolbar(toolbar: &OverlayHandle<Shared>, ask: u64) {
+    toolbar.after_presented(move |shared, outcome, tx| {
+        if outcome.is_presented() {
+            shared.act(|stage, now_ns| stage.toolbar_seen(ask, now_ns));
+            tx.request_poll();
+        }
+    });
+    let handle = toolbar.clone();
+    toolbar.after_committed(move |_, outcome, _| {
+        if outcome.is_not_committed() {
+            // Rune records why a surface failed after it says this.
+            let toolbar = handle.clone();
+            handle.update_if(move |shared, tx| {
+                let gone = shared.act(|stage, _| !is_connected(&stage.shown_on));
+                if gone || toolbar.availability() == Availability::Unavailable {
+                    lose_toolbar(shared, Some(ask), tx);
+                }
+                false
+            });
+        }
+    });
+}
+
+/// `ask` is `None` for the surface as it is now.
+fn lose_toolbar(shared: &Shared, ask: Option<u64>, tx: &mut Tx) {
+    let given_up = shared.act(|stage, now_ns| {
+        let given_up = stage.toolbar_lost(ask.unwrap_or(stage.raised.asks()), now_ns);
+        carry_out(stage);
+        given_up
+    });
+    if given_up {
+        tracing::warn!("the capture toolbar cannot be shown; stop with `dictator-capture stop`");
+    }
+    tx.request_poll();
+}
+
+/// A name nobody gave could be any output's, so only its absence is certain.
+fn is_connected(name: &str) -> bool {
+    !name.is_empty() && display_named(name).is_ok()
 }
 
 /// The display with this connector name. Anywhere else the overlay would frame
@@ -356,8 +456,11 @@ pub fn install<S: 'static>(
 ) -> CaptureOverlay {
     let stage = Stage::new(dark);
     let ledger = Arc::new(Mutex::new(Arc::clone(&stage.ledger)));
+    let shared = Shared::new(stage);
+    // Hiding leaves nothing warm for the first show. The picker's hidden
+    // surfaces do that for all, and keep the GPU device they share.
     let handle = app.overlay(
-        OverlaySpec::new("dictator-capture", (1280.0, 720.0), stage::view)
+        OverlaySpec::new("dictator-capture", (1280.0, 720.0), stage::ink_view)
             .options(OverlayOptions {
                 placement: Some(OverlayPlacement::FullScreen),
                 level: OverlayLevel::AboveStatus,
@@ -369,23 +472,52 @@ pub fn install<S: 'static>(
                 ..OverlayOptions::default()
             })
             .on_key(stage::on_key)
-            .on_focus(|stage, focused, tx| {
-                stage.focus(focused, monotonic_ns());
+            .on_focus(|shared, focused, tx| {
+                shared.act(|stage, now_ns| stage.focus(focused, now_ns));
                 tx.request_poll();
             })
-            // This leaves nothing warm for the first show. The picker's hidden
-            // surfaces do that for both, and keep the GPU device they share.
             .release_gpu_when_hidden()
-            .poll(poll),
-        stage,
+            .poll(|shared, _, tx| poll(shared, Stage::step, tx)),
+        shared.clone(),
+    );
+    let toolbar = app.overlay(
+        OverlaySpec::new(toolbar::NAMESPACE, toolbar::SURFACE, stage::toolbar_view)
+            .edge(ScreenEdge::Bottom)
+            .align(Align::Center)
+            .options(OverlayOptions {
+                level: OverlayLevel::AboveStatus,
+                input: OverlayInput::Regions,
+                prewarm: true,
+                ..OverlayOptions::default()
+            })
+            .on_availability(|shared, availability, tx| {
+                if availability == Availability::Unavailable {
+                    lose_toolbar(shared, None, tx);
+                }
+            })
+            // An unplugged output takes the surface with it, and nothing else
+            // says so.
+            .on_displays(|shared, event, _, tx| {
+                let removed = matches!(event, DisplayEvent::Removed(_));
+                shared.act(|stage, now_ns| {
+                    let gone = removed && !is_connected(&stage.shown_on);
+                    stage.displays_changed(gone, now_ns);
+                });
+                tx.request_poll();
+            })
+            .release_gpu_when_hidden()
+            .poll(|shared, _, tx| poll(shared, Stage::step_toolbar, tx)),
+        shared,
     );
     let link = Link {
-        handle: handle.clone(),
+        ink: handle.clone(),
+        toolbar: toolbar.clone(),
         output,
     };
-    handle.update(move |stage, _| stage.link = Some(link));
+    handle.update(move |shared, _| shared.act(|stage, _| stage.link = Some(link)));
     CaptureOverlay {
         handle,
+        toolbar,
         ledger,
         installed: Instant::now(),
     }
@@ -396,10 +528,14 @@ fn open_wait(up: Duration) -> Duration {
     OPEN_WAIT.max(START_UP.saturating_sub(up))
 }
 
-fn poll(stage: &mut Stage, _clock: f64, tx: &mut Tx) -> bool {
+/// Steps one of the two surfaces.
+fn poll(shared: &Shared, step: fn(&mut Stage, u64) -> Step, tx: &mut Tx) -> bool {
     tx.instant();
-    let step = stage.step(monotonic_ns());
-    carry_out(stage);
+    let step = shared.act(|stage, now_ns| {
+        let step = step(stage, now_ns);
+        carry_out(stage);
+        step
+    });
     if let Some(after) = step.wake {
         tx.wake_after(after);
     }

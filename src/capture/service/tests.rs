@@ -12,8 +12,10 @@ use super::engine::REVIEW;
 use super::fakes::{Act, Fakes, Script, quick_dir, stroke};
 use super::*;
 use crate::capture::clock::monotonic_ns;
+use crate::capture::input::{Keyboard, typed_on};
+use crate::capture::model::Event;
 use crate::capture::protocol::{
-    Action, ExportFormat, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest, State,
+    Action, JobPhase, KeyDisplay, Message, Phase, Preset, StartRequest, State,
 };
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -168,11 +170,14 @@ fn an_annotation_goes_from_start_to_a_copied_bundle() {
     assert!(warning.contains("There is no transcript"), "{warning}");
 
     let script = fakes.script();
-    assert_eq!(script.clipboard, "summary");
+    assert_eq!(script.clipboard.text, "summary");
+    let files = [result.bundle.unwrap().join("summary.md")];
+    assert_eq!(script.clipboard.files, files);
     assert!(!script.had_provider);
     let session = script.session.as_ref().unwrap();
     assert_eq!(session.strokes, [stroke()]);
     assert_eq!((session.events.len(), session.duration_ms), (1, 3000));
+    assert!(session.output.is_some(), "where the key labels went");
     assert!(script.phases.contains(&Phase::Processing));
     drop(script);
     assert_eq!(rig.journals(), 0, "a safe result needs no journal");
@@ -375,8 +380,8 @@ fn a_meeting_reads_no_keys_and_runs_its_command() {
 }
 
 #[test]
-fn a_finished_recording_can_be_renamed_exported_and_opened() {
-    let fakes = scripted(|script| script.export = Act::Fail);
+fn a_finished_recording_can_be_renamed_published_and_opened() {
+    let fakes = Fakes::default();
     let (rig, _service, mut client) = recording(Preset::Record, &fakes);
     client.send(STOP).unwrap();
     wait_phase(&mut client, Phase::Done);
@@ -396,34 +401,31 @@ fn a_finished_recording_can_be_renamed_exported_and_opened() {
     client.send(Command::OpenFolder).unwrap();
     assert!(fakes.called(&format!("open {}", rig.path("rec").display())));
 
+    let offers = |state: &State| state.actions.contains(&Action::Publish);
+    assert!(!offers(&rig.client().state().unwrap()));
+    let publish_with = |script: &str| {
+        let command = json!(["/bin/sh", "-c", script]);
+        let settings = json!({"version": 1, "capture": {"publish_command": command}});
+        std::fs::write(rig.path("runtime.json"), settings.to_string()).unwrap();
+    };
+    publish_with("exit 1");
+    wait_for(&mut client, "the new command is noticed", offers);
     let job = |client: &mut Client, phase: JobPhase| {
         wait_for(
             client,
-            "the export ends",
+            "the job ends",
             |state| matches!(&state.job, Some(job) if job.phase == phase),
         )
     };
-    let format = ExportFormat::Gif;
-    client.send(Command::Export { format }).unwrap();
+    client.send(Command::Publish).unwrap();
     let state = job(&mut client, JobPhase::Error);
-    assert!(
-        state.actions.contains(&Action::Export),
-        "it can be tried again"
-    );
-    fakes.script().export = Act::Succeed;
-    client.send(Command::Export { format }).unwrap();
-    job(&mut client, JobPhase::Done);
-    assert!(rig.path("rec/a b.gif").is_file());
+    assert!(offers(&state), "it can be tried again");
+    publish_with("echo https://x.test/a");
+    client.send(Command::Publish).unwrap();
+    let state = job(&mut client, JobPhase::Done);
+    let url = state.result.unwrap().url;
+    assert_eq!(url.as_deref(), Some("https://x.test/a"));
 
-    assert!(!state.actions.contains(&Action::Publish));
-    std::fs::write(
-        rig.path("runtime.json"),
-        json!({"version": 1, "capture": {"publish_command": ["true"]}}).to_string(),
-    )
-    .unwrap();
-    wait_for(&mut client, "the new command is noticed", |state| {
-        state.actions.contains(&Action::Publish)
-    });
     std::fs::remove_file(&renamed).unwrap();
     wait_for(&mut client, "the missing file is noticed", |state| {
         !state.actions.contains(&Action::Open)
@@ -478,6 +480,390 @@ fn what_the_overlay_reports_never_comes_back_to_it() {
         before,
         "it belongs to the old recording"
     );
+}
+
+#[test]
+fn shown_keys_are_offered_while_they_can_be_read_and_a_change_reaches_the_input() {
+    let fakes = Fakes::default();
+    let (rig, _service, mut client) = recording(Preset::Record, &fakes);
+    let show = |keys| Command::ShowKeys { keys };
+    let error = client.send(show(KeyDisplay::Off)).unwrap_err();
+    assert!(error.to_string().contains("cannot be read"), "{error}");
+    let offers = |state: &State| state.actions.contains(&Action::ShowKeys);
+    fakes.script().readable.set(true);
+    wait_for(&mut client, "the keyboard is noticed", offers);
+
+    client.send(show(KeyDisplay::Off)).unwrap();
+    assert_eq!(rig.client().state().unwrap().keys, KeyDisplay::Off);
+    client.send(Command::Pause).unwrap();
+    client.send(show(KeyDisplay::Shortcuts)).unwrap();
+    assert_eq!(rig.client().state().unwrap().keys, KeyDisplay::Shortcuts);
+    eventually("the input hears of both", || {
+        let calls = fakes.script().calls.clone();
+        let shown = calls.iter().filter(|call| call.starts_with("input shows"));
+        shown.eq(["input shows Off", "input shows Shortcuts"])
+    });
+    fakes.script().readable.set(false);
+    wait_for(&mut client, "the keyboard is gone", |state| !offers(state));
+}
+
+#[test]
+fn a_pointer_taken_by_the_overlay_reaches_the_input_of_its_own_recording() {
+    let fakes = Fakes::default();
+    let (_rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    let first = fakes.script().overlay_handle.clone().unwrap();
+    first.set_pointer_taken(true);
+    first.set_pointer_taken(false);
+    let told = |fakes: &Fakes| -> Vec<String> {
+        let calls = fakes.script().calls.clone();
+        let about = |call: &String| call.starts_with("input pointer");
+        calls.into_iter().filter(about).collect()
+    };
+    let both = ["input pointer taken true", "input pointer taken false"];
+    eventually("the input hears of both", || told(&fakes) == both);
+    assert!(!fakes.called("input drawing true"));
+
+    client.send(Command::Cancel).unwrap();
+    wait_phase(&mut client, Phase::Idle);
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    first.set_pointer_taken(true);
+    client.send(Command::Pause).unwrap();
+    assert_eq!(told(&fakes), both, "it belongs to the old recording");
+}
+
+/// A recording whose input worker is busy saving for longer than any of this
+/// takes.
+fn with_a_busy_input_worker(fakes: &Fakes) -> (Rig, Service, Client) {
+    fakes.script().readable.set(true);
+    let (rig, service, mut client) = recording(Preset::Annotate, fakes);
+    wait_for(&mut client, "the keyboard is read", |state| {
+        state.actions.contains(&Action::ShowKeys)
+    });
+    fakes.script().checkpoint_takes = Duration::from_secs(3);
+    fakes.script().calls.clear();
+    eventually("a checkpoint begins", || fakes.called("checkpoint"));
+    (rig, service, client)
+}
+
+#[test]
+fn keys_are_off_for_the_input_before_anyone_is_told_so() {
+    let fakes = Fakes::default();
+    let (rig, _service, mut client) = with_a_busy_input_worker(&fakes);
+    let show = |keys| Command::ShowKeys { keys };
+    let asked_ns = monotonic_ns();
+    client.send(show(KeyDisplay::Off)).unwrap();
+    assert!(fakes.called("input shows Off"), "the worker was waited for");
+    assert!(fakes.script().keys_shown_at[0] >= asked_ns);
+    assert_eq!(rig.client().state().unwrap().keys, KeyDisplay::Off);
+
+    fakes.script().show_keys = Act::Fail;
+    let error = client.send(show(KeyDisplay::Shortcuts)).unwrap_err();
+    assert!(error.to_string().contains("keyboard reader"), "{error}");
+    assert_eq!(rig.client().state().unwrap().keys, KeyDisplay::Off);
+}
+
+#[test]
+fn a_change_of_the_shown_keys_counts_from_when_it_was_asked_for() {
+    let fakes = Fakes::default();
+    let (rig, _service, mut client) = with_a_busy_input_worker(&fakes);
+    let takes = Duration::from_millis(400);
+    fakes.script().show_keys_takes = takes;
+    let first = std::thread::spawn(move || {
+        let keys = KeyDisplay::Off;
+        client.send(Command::ShowKeys { keys }).unwrap();
+    });
+    let shown = |fakes: &Fakes| fakes.script().keys_shown_at.clone();
+    eventually("the engine is busy", || shown(&fakes).len() == 1);
+    // This one waits for the engine as well.
+    let keys = KeyDisplay::Shortcuts;
+    rig.client().send(Command::ShowKeys { keys }).unwrap();
+    first.join().unwrap();
+    let [first, second] = shown(&fakes)[..] else {
+        panic!("two changes");
+    };
+    assert!(second - first < takes.as_nanos() as u64, "{first} {second}");
+}
+
+/// A recording that a real key reader listens to.
+struct Typing {
+    fakes: Fakes,
+    rig: Rig,
+    _service: Service,
+    client: Client,
+    keyboard: Keyboard,
+    overlay: ServiceHandle,
+}
+
+impl Typing {
+    fn new(keys: KeyDisplay) -> Self {
+        let (collector, keyboard) = typed_on(keys);
+        let fakes = scripted(|script| script.collector = Some(Box::new(collector)));
+        let rig = Rig::new();
+        let service = rig.serve(&fakes);
+        let mut client = rig.client();
+        let start = StartRequest {
+            title: Some("demo".into()),
+            keys: Some(keys),
+            ..StartRequest::default()
+        };
+        client.send(Command::Start(start)).unwrap();
+        wait_for(&mut client, "the keyboard is read", |state| {
+            state.actions.contains(&Action::ShowKeys)
+        });
+        eventually("the overlay is up", || fakes.called("show"));
+        let overlay = fakes.script().overlay_handle.clone().unwrap();
+        let mut typing = Self {
+            fakes,
+            rig,
+            _service: service,
+            client,
+            keyboard,
+            overlay,
+        };
+        // Input opens on a lane of its own.
+        eventually("a key is heard", || {
+            typing.keyboard.tap(Keyboard::DRAW);
+            typing.keyboard.look();
+            !typing.keyboard.heard().is_empty()
+        });
+        typing
+    }
+
+    /// The engine deals with nothing while `during` runs: it waits for its
+    /// settings, which come from a pipe that nobody writes to.
+    fn with_the_engine_still<T>(&mut self, during: impl FnOnce(&mut Self) -> T) -> T {
+        let config = self.rig.path("config.json");
+        let settings = std::fs::read(&config).unwrap();
+        std::fs::remove_file(&config).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&config).status();
+        assert!(made.unwrap().success());
+        // Refused, but it reads the settings first.
+        self.overlay.send(start(Preset::Record));
+        let open = |config: &Path| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).custom_flags(libc::O_NONBLOCK);
+            options.open(config)
+        };
+        // Opening for writing works only once someone reads.
+        let mut pipe = None;
+        eventually("the engine reads its settings", || {
+            pipe = open(&config).ok();
+            pipe.is_some()
+        });
+        let result = during(self);
+        std::fs::remove_file(&config).unwrap();
+        std::fs::write(&config, &settings).unwrap();
+        pipe.unwrap().write_all(&settings).unwrap();
+        result
+    }
+
+    fn show(&self, keys: KeyDisplay) {
+        self.overlay.send(Command::ShowKeys { keys });
+    }
+
+    fn chord(&mut self, code: u16) -> Vec<String> {
+        self.keyboard.press(Keyboard::CTRL);
+        self.keyboard.tap(code);
+        self.keyboard.look();
+        self.keyboard.release(Keyboard::CTRL);
+        self.keyboard.heard()
+    }
+
+    fn shows(&self) -> KeyDisplay {
+        self.rig.client().state().unwrap().keys
+    }
+
+    fn wait_until_shown(&self, keys: KeyDisplay) {
+        eventually("the state follows", || self.shows() == keys);
+    }
+
+    /// What the bundle has of the keys.
+    fn kept(mut self) -> Vec<String> {
+        self.client.send(STOP).unwrap();
+        wait_phase(&mut self.client, Phase::Done);
+        let script = self.fakes.script();
+        let events = &script.session.as_ref().unwrap().events;
+        let texts = events.iter().filter_map(|event| match event {
+            Event::Keys { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        texts.collect()
+    }
+}
+
+const NOTHING: [&str; 0] = [];
+
+#[test]
+fn from_the_moment_keys_are_turned_off_none_is_in_the_feed_or_the_bundle() {
+    let mut typing = Typing::new(KeyDisplay::Shortcuts);
+    assert_eq!(typing.chord(Keyboard::C), ["Ctrl+C"]);
+    typing.with_the_engine_still(|typing| {
+        // Pressed before, and not decided yet.
+        typing.keyboard.press(Keyboard::CTRL);
+        typing.keyboard.press(Keyboard::A);
+        typing.show(KeyDisplay::Off);
+        typing.keyboard.look();
+        assert_eq!(typing.keyboard.heard(), NOTHING);
+        typing.keyboard.release(Keyboard::CTRL);
+        assert_eq!(typing.chord(Keyboard::E), NOTHING);
+    });
+    typing.wait_until_shown(KeyDisplay::Off);
+    assert_eq!(typing.chord(Keyboard::E), NOTHING);
+    assert_eq!(typing.kept(), ["Ctrl+C"]);
+}
+
+#[test]
+fn a_word_that_is_being_typed_ends_where_keys_are_turned_off() {
+    for next in [KeyDisplay::Off, KeyDisplay::Shortcuts] {
+        let mut typing = Typing::new(KeyDisplay::All);
+        typing.keyboard.tap(Keyboard::C);
+        typing.keyboard.tap(Keyboard::A);
+        typing.keyboard.look();
+        assert_eq!(typing.keyboard.heard().last().unwrap(), "ca");
+        typing.with_the_engine_still(|typing| {
+            typing.show(next);
+            typing.keyboard.tap(Keyboard::E);
+            typing.keyboard.look();
+            assert_eq!(typing.keyboard.heard(), NOTHING);
+        });
+        typing.wait_until_shown(next);
+        assert_eq!(typing.kept(), ["ca"], "{next:?}");
+    }
+}
+
+#[test]
+fn a_change_that_is_refused_shows_nothing_meanwhile_and_keys_again_after() {
+    let mut typing = Typing::new(KeyDisplay::Shortcuts);
+    typing.with_the_engine_still(|typing| {
+        typing.show(KeyDisplay::All);
+        assert_eq!(typing.chord(Keyboard::A), NOTHING);
+    });
+    eventually("keys show again", || !typing.chord(Keyboard::C).is_empty());
+    assert_eq!(typing.shows(), KeyDisplay::Shortcuts);
+
+    // The core cannot be had, so nobody can change it.
+    let mut other = typing.rig.client();
+    let error = typing.keyboard.hang(|| {
+        let keys = KeyDisplay::Off;
+        other.send(Command::ShowKeys { keys }).unwrap_err()
+    });
+    assert!(error.to_string().contains("does not answer"), "{error}");
+    assert_eq!(typing.shows(), KeyDisplay::Shortcuts);
+    eventually("keys show again", || !typing.chord(Keyboard::C).is_empty());
+    let kept = typing.kept();
+    assert!(!kept.concat().contains('A'), "{}", kept.len());
+}
+
+/// Its keys were not shut when the request came, so one may have shown since.
+#[test]
+fn a_change_from_before_the_keyboard_was_read_is_refused() {
+    let mut typing = Typing::new(KeyDisplay::Shortcuts);
+    let door = typing.overlay.door.clone();
+    typing.with_the_engine_still(|typing| {
+        door.before_the_collector_is_there(|| typing.show(KeyDisplay::Off));
+        assert_eq!(typing.chord(Keyboard::C), ["Ctrl+C"]);
+    });
+    // The engine is through with the first by the time it answers this one.
+    let keys = KeyDisplay::All;
+    assert!(typing.client.send(Command::ShowKeys { keys }).is_err());
+    assert_eq!(typing.shows(), KeyDisplay::Shortcuts);
+    let keys = KeyDisplay::Off;
+    typing.client.send(Command::ShowKeys { keys }).unwrap();
+    assert_eq!(typing.shows(), KeyDisplay::Off);
+}
+
+#[test]
+fn a_change_shuts_only_the_recording_it_is_for() {
+    let mut typing = Typing::new(KeyDisplay::Shortcuts);
+    let first = typing.overlay.clone();
+    typing.client.send(Command::Cancel).unwrap();
+    wait_phase(&mut typing.client, Phase::Idle);
+    // For the one that has just ended, whoever it comes from.
+    first.send(Command::ShowKeys {
+        keys: KeyDisplay::Off,
+    });
+    let keys = KeyDisplay::Off;
+    assert!(typing.client.send(Command::ShowKeys { keys }).is_err());
+
+    let mut next = Typing::new(KeyDisplay::Shortcuts);
+    let stale = ServiceHandle::for_run(next.overlay.door.clone(), 0);
+    next.with_the_engine_still(|next| {
+        stale.send(Command::ShowKeys { keys });
+        assert_eq!(next.chord(Keyboard::C), ["Ctrl+C"]);
+        next.show(keys);
+        assert_eq!(next.chord(Keyboard::A), NOTHING);
+    });
+    next.wait_until_shown(keys);
+}
+
+#[test]
+fn changes_that_overtake_the_engine_show_nothing_until_the_last_is_made() {
+    use KeyDisplay::{Off, Shortcuts};
+    for (asked, ends) in [
+        (vec![Off, Shortcuts, Off], Off),
+        (vec![Off, Shortcuts], Shortcuts),
+    ] {
+        let mut typing = Typing::new(Shortcuts);
+        typing.with_the_engine_still(|typing| {
+            typing.keyboard.press(Keyboard::CTRL);
+            for keys in asked {
+                typing.show(keys);
+                typing.keyboard.tap(Keyboard::A);
+                typing.keyboard.look();
+                assert_eq!(typing.keyboard.heard(), NOTHING);
+            }
+        });
+        // Refused or made, the engine is through with all of them by then.
+        typing
+            .client
+            .send(Command::Draw { on: Some(false) })
+            .unwrap();
+        assert_eq!(typing.shows(), ends);
+        typing.keyboard.tap(Keyboard::A);
+        typing.keyboard.look();
+        assert_eq!(typing.keyboard.heard(), NOTHING, "Ctrl was down before");
+        typing.keyboard.release(Keyboard::CTRL);
+        let shown = typing.chord(Keyboard::C);
+        assert_eq!(shown.is_empty(), ends == Off);
+        assert_eq!(typing.kept().is_empty(), ends == Off);
+    }
+}
+
+#[test]
+fn pausing_drawing_and_the_draw_key_work_through_a_change() {
+    let mut typing = Typing::new(KeyDisplay::Shortcuts);
+    typing.keyboard.press(Keyboard::DRAW);
+    typing.with_the_engine_still(|typing| {
+        typing.show(KeyDisplay::Off);
+        assert_eq!(typing.chord(Keyboard::A)[1..], NOTHING);
+        typing.keyboard.release(Keyboard::DRAW);
+        typing.keyboard.look();
+        assert_eq!(typing.keyboard.heard(), ["draw key false"]);
+        typing.overlay.set_drawing(true, true);
+        typing.overlay.set_drawing(false, false);
+        typing.overlay.send(Command::Pause);
+        typing.overlay.send(Command::ShowKeys {
+            keys: KeyDisplay::Shortcuts,
+        });
+        typing.overlay.send(Command::Resume);
+        assert_eq!(typing.chord(Keyboard::A), NOTHING);
+    });
+    typing.wait_until_shown(KeyDisplay::Shortcuts);
+    eventually("keys show again", || !typing.chord(Keyboard::C).is_empty());
+    let kept = typing.kept();
+    assert!(!kept.is_empty() && !kept.concat().contains('A'));
+}
+
+#[test]
+fn what_the_overlay_takes_is_not_the_apps_from_the_moment_it_says_so() {
+    let fakes = Fakes::default();
+    let (_rig, _service, _client) = with_a_busy_input_worker(&fakes);
+    let overlay = fakes.script().overlay_handle.clone().unwrap();
+    overlay.set_pointer_taken(true);
+    assert!(fakes.called("input pointer taken true"));
+    overlay.set_drawing(true, true);
+    assert!(fakes.called("input drawing true"));
 }
 
 #[test]
@@ -650,7 +1036,11 @@ fn sigterm_finishes_the_movie_and_the_next_start_builds_the_bundle() {
     assert!(result.bundle.is_some());
     assert!(result.warning.unwrap().starts_with("Finished after"));
     assert_eq!(fakes.script().session.as_ref().unwrap().strokes, [stroke()]);
-    assert_eq!(fakes.script().clipboard, "", "nobody asked for it just now");
+    assert_eq!(
+        fakes.script().clipboard.text,
+        "",
+        "nobody asked for it just now"
+    );
     assert_eq!(rig.journals(), 0);
 }
 
@@ -1197,7 +1587,7 @@ fn a_crash_during_a_hand_off_leaves_it_unknown() {
     let _service = rig.serve(&Fakes::default());
     let state = wait_phase(&mut rig.client(), Phase::Done);
     assert!(!state.actions.contains(&Action::Meeting));
-    assert!(state.actions.contains(&Action::Export));
+    assert!(state.actions.contains(&Action::Rename));
     let warning = state.result.unwrap().warning.unwrap();
     assert!(
         warning.contains("may already have been handed"),
@@ -1506,9 +1896,7 @@ fn a_bundle_that_was_finished_before_the_crash_is_not_built_twice() {
     assert!(state.result.unwrap().bundle.is_some());
     assert!(!fakes.called("pipeline") && !fakes.called("allocate"));
     client.send(Command::Copy).unwrap();
-    eventually("the text is copied", || {
-        fakes.script().clipboard == "finished before"
-    });
+    assert_eq!(fakes.script().clipboard.text, "summary");
 }
 
 #[test]
@@ -1629,6 +2017,40 @@ fn a_stop_does_not_wait_behind_a_slow_resume() {
     assert!((before..=after).contains(&stopped));
 }
 
+/// A start that failed has a card and never had an overlay, so its buttons only
+/// know the recording from the state.
+#[test]
+fn a_late_press_on_a_card_never_reaches_the_next_recording() {
+    let fakes = scripted(|script| script.pick = Act::Fail);
+    let rig = Rig::new();
+    let service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Error);
+    eventually("the overlay heard of it", || {
+        fakes.script().phases.last() == Some(&Phase::Error)
+    });
+    let failed = fakes.script().run;
+
+    fakes.script().pick = Act::Succeed;
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    for command in [STOP, Command::Cancel, Command::Dismiss] {
+        service.handle().for_recording(failed).send(command);
+    }
+    // Answered after those, which went the same way.
+    client.send(Command::Draw { on: Some(true) }).unwrap();
+    assert_eq!(client.state().unwrap().phase, Phase::Recording);
+
+    let running = fakes.script().run;
+    assert_ne!(running, failed);
+    service
+        .handle()
+        .for_recording(running)
+        .send(Command::Cancel);
+    wait_phase(&mut client, Phase::Idle);
+}
+
 #[test]
 fn an_overlay_cannot_command_the_recording_after_its_own() {
     let fakes = Fakes::default();
@@ -1648,6 +2070,35 @@ fn an_overlay_cannot_command_the_recording_after_its_own() {
     let state = client.state().unwrap();
     assert_eq!(state.phase, Phase::Recording);
     assert!(!fakes.called("pause"), "the recorder was paused");
+}
+
+#[test]
+fn an_overlay_cannot_cut_off_the_input_of_the_recording_after_its_own() {
+    let fakes = Fakes::default();
+    let (_rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    let old = fakes.script().overlay_handle.take().unwrap();
+    client.send(Command::Cancel).unwrap();
+    wait_phase(&mut client, Phase::Idle);
+    eventually("the first recorder is gone", || fakes.called("discard"));
+    fakes.script().calls.clear();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    eventually("input is read", || fakes.called("input resume"));
+    fakes.script().calls.clear();
+    for command in [STOP, Command::Pause, Command::TogglePause, Command::Cancel] {
+        old.send(command);
+    }
+    client.send(Command::Draw { on: Some(true) }).unwrap();
+    assert_eq!(client.state().unwrap().phase, Phase::Recording);
+    let calls = fakes.script().calls.clone();
+    let cut = |call: &String| call.contains("pause") || call.contains("resume");
+    assert!(!calls.iter().any(cut), "{calls:?}");
+
+    // Its own overlay still does.
+    let own = fakes.script().overlay_handle.take().unwrap();
+    own.send(Command::Pause);
+    wait_phase(&mut client, Phase::Paused);
+    assert!(fakes.called("input pause"));
 }
 
 #[test]
@@ -1872,6 +2323,24 @@ fn copying_says_whether_it_worked_to_whoever_is_waiting() {
     });
     assert_eq!(fakes.script().ending_copied, Some(false));
     assert!(done.elapsed() > Duration::from_secs(1));
+}
+
+#[test]
+fn a_copy_that_took_too_long_is_an_error_in_time_and_never_reaches_the_clipboard() {
+    let fakes = Fakes::default();
+    let (_rig, _service, mut client) = recording(Preset::Annotate, &fakes);
+    client.send(STOP).unwrap();
+    wait_for(&mut client, "a copied bundle", |state| {
+        state.result.as_ref().is_some_and(|result| result.copied)
+    });
+    fakes.script().clipboard = Default::default();
+    fakes.script().clip_takes = Duration::from_secs(9);
+    let asked = Instant::now();
+    let error = client.send(Command::Copy).unwrap_err();
+    assert!(error.to_string().contains("in time"), "{error}");
+    assert!(asked.elapsed() < Duration::from_secs(8));
+    std::thread::sleep(Duration::from_secs(10).saturating_sub(asked.elapsed()));
+    assert_eq!(fakes.script().clipboard.text, "");
 }
 
 #[test]

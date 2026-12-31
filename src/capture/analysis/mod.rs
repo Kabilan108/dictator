@@ -6,6 +6,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use crate::capture::labels::Place;
 use crate::capture::model::{Autocrop, Event, Keyframe, Mark, Session, Stroke, Target, Transcript};
 
 pub mod autocrop;
@@ -64,14 +65,7 @@ pub fn analyse(
     options: &Options,
 ) -> Analysis {
     let size = area_size(&session.target);
-    let overlay = ink::Overlay::new(
-        &session.strokes,
-        &session.pauses,
-        &session.events,
-        &session.cursor,
-        &options.overlay,
-        size,
-    );
+    let overlay = overlay_of(session, &options.overlay, size);
     let actions = without_drawing(&session.events, &session.strokes);
     let mut marks = marks_of(&session.strokes, size);
     let recording = keyframes::Recording {
@@ -119,6 +113,21 @@ pub fn analyse(
         crops,
         autocrop,
     }
+}
+
+fn overlay_of<'a>(session: &'a Session, look: &'a OverlayLook, size: [f32; 2]) -> ink::Overlay<'a> {
+    let mut overlay = ink::Overlay::new(
+        &session.strokes,
+        &session.pauses,
+        &session.events,
+        &session.cursor,
+        look,
+        size,
+    );
+    if let Some(output) = session.output {
+        overlay.labels = Place::new(&session.target, output);
+    }
+    overlay
 }
 
 /// The captured area in logical units, never zero.

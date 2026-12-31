@@ -17,7 +17,7 @@ fn raw(kind: u16, code: u16, value: i32) -> RawInput {
 
 fn scope(keys: KeyDisplay) -> Scope {
     Scope {
-        keys,
+        keys: KeyGate::new(keys),
         draw_key: DrawKey::default(),
         ..Scope::default()
     }
@@ -126,6 +126,30 @@ fn with_keys_off_only_the_draw_key_gets_past_the_decoder() {
         "Left true",
     ];
     assert_eq!(run(off, &events), expected);
+}
+
+#[test]
+fn a_decoder_follows_a_change_of_what_is_shown_from_the_next_event_on() {
+    let mode = KeyGate::new(KeyDisplay::Shortcuts);
+    let mut decoder = shortcuts();
+    decoder.scope.keys = mode.clone();
+    let mut batch = Batch::default();
+    let mut hear = |code, value| {
+        decoder.decode(raw(EV_KEY, code, value), &mut batch);
+        told(&mut batch)
+    };
+    let draw = DrawKey::default().0;
+    assert_eq!(hear(draw, 1), ["down 97"]);
+    assert_eq!(hear(CTRL, 1), ["down 29"]);
+    mode.change(KeyDisplay::Off, 0);
+    assert_eq!(hear(A, 1), ["another key true"]);
+    assert!(hear(A, 0).is_empty() && hear(CTRL, 0).is_empty());
+    assert_eq!(hear(draw, 0), ["up 97"], "the draw key is always heard");
+    mode.change(KeyDisplay::Shortcuts, 0);
+    assert_eq!(hear(A, 1), ["down 30"]);
+    // Asked for and not made yet.
+    mode.close();
+    assert_eq!(hear(A, 1), ["another key true"]);
 }
 
 #[test]
@@ -319,6 +343,30 @@ fn a_wait_ends_with_a_time_nothing_is_missing_before() {
     assert!(looked.is_some());
     stop.send();
     assert_eq!(devices.wait(stop.raw(), -1, None, &mut batch), None);
+}
+
+#[test]
+fn a_keyboard_that_only_types_for_programs_neither_counts_nor_warns() {
+    let virtual_keyboard = Identity {
+        is_virtual: true,
+        ..physical()
+    };
+    let ydotool = Identity {
+        injects: true,
+        ..virtual_keyboard.clone()
+    };
+    for (beside, warns) in [(ydotool, false), (virtual_keyboard, true)] {
+        let mut devices = Devices::new("seat0".into(), scope(KeyDisplay::Shortcuts), false);
+        let mut writers = Vec::new();
+        for identity in [physical(), beside] {
+            let (device, writer) = piped(identity);
+            devices.open.push(device);
+            writers.push(writer);
+        }
+        devices.judge(&mut Batch::default());
+        assert_eq!(standings(&devices), [Standing::Counts, Standing::OnlyEnds]);
+        assert_eq!(devices.warning().is_some(), warns);
+    }
 }
 
 #[test]

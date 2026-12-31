@@ -1,8 +1,13 @@
 //! The real input collector behind the service's [`Input`].
 
-use super::ports::{Collected, Collecting, Input, InputSetup};
+use std::sync::Arc;
+
+use super::ports::{Collected, Collecting, Input, InputSetup, Switches};
 use crate::capture::clock::CaptureClock;
-use crate::capture::input::{Collector, Cutoff, DrawKey, LiveFeed, Options};
+use crate::capture::input::{
+    self, Collector, Cutoff, DrawKey, KeyGate, LiveFeed, Options, Readable,
+};
+use crate::capture::protocol::KeyDisplay;
 
 /// Reads the session's pointer, keyboards and windows.
 #[derive(Clone, Copy, Debug, Default)]
@@ -31,6 +36,24 @@ fn kept(collected: crate::capture::input::Collected) -> Collected {
     }
 }
 
+impl Switches for input::Switches {
+    fn set_drawing(&self, on: bool, at_ns: u64) {
+        input::Switches::set_drawing(self, on, at_ns);
+    }
+
+    fn set_pointer_taken(&self, taken: bool, at_ns: u64) {
+        input::Switches::set_pointer_taken(self, taken, at_ns);
+    }
+
+    fn key_gate(&self) -> KeyGate {
+        input::Switches::key_gate(self)
+    }
+
+    fn show_keys(&self, keys: KeyDisplay, at_ns: u64) -> Result<(), String> {
+        input::Switches::show_keys(self, keys, at_ns)
+    }
+}
+
 impl Collecting for Collector {
     fn feed(&self) -> LiveFeed {
         Collector::feed(self)
@@ -52,8 +75,12 @@ impl Collecting for Collector {
         Collector::resume(self)
     }
 
-    fn set_drawing(&self, on: bool) {
-        Collector::set_drawing(self, on);
+    fn switches(&self) -> Arc<dyn Switches> {
+        Arc::new(Collector::switches(self))
+    }
+
+    fn readable(&self) -> Readable {
+        Collector::readable(self)
     }
 
     fn so_far(&self, clock: &CaptureClock) -> Collected {

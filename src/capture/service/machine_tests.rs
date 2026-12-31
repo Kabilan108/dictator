@@ -47,7 +47,6 @@ fn movie() -> Result<(Movie, PathBuf, u64), String> {
 fn bundle() -> Result<PipelineOutput, String> {
     Ok(PipelineOutput {
         bundle: "/captures/1.capture".into(),
-        clipboard: "summary".into(),
         warnings: Vec::new(),
     })
 }
@@ -88,6 +87,11 @@ fn recording(preset: Preset) -> Machine {
     machine
 }
 
+fn readable(mut machine: Machine) -> Machine {
+    machine.set_keys_readable(true);
+    machine
+}
+
 fn paused(preset: Preset) -> Machine {
     let mut machine = recording(preset);
     machine.command(Command::Pause, at(3000)).unwrap();
@@ -123,19 +127,22 @@ fn failed() -> Machine {
     machine
 }
 
-fn exporting() -> Machine {
-    let mut machine = done(Preset::Record);
-    let format = ExportFormat::Gif;
+fn dismissed(preset: Preset) -> Machine {
+    let mut machine = done(preset);
+    machine.command(Command::Dismiss, at(8000)).unwrap();
     machine
-        .command(Command::Export { format }, at(9000))
-        .unwrap();
+}
+
+fn publishing() -> Machine {
+    let mut machine = done(Preset::Record);
+    machine.command(Command::Publish, at(9000)).unwrap();
     machine
 }
 
 /// Every situation the service can be in, with what it must offer there.
 fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
     let finished = [
-        Start, Dismiss, Rename, Export, Publish, Meeting, Copy, Open, OpenFolder,
+        Start, Dismiss, Rename, Publish, Meeting, Copy, Open, OpenFolder,
     ];
     let without = |left_out: &[Action]| -> Vec<Action> {
         finished
@@ -151,8 +158,8 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
         .unwrap();
     let mut meeting_job = stopping(Preset::Meeting);
     meeting_job.stopped(1, movie());
-    let mut failed_job = exporting();
-    failed_job.job_finished(1, Err("no codec".into()), true);
+    let mut failed_job = publishing();
+    failed_job.job_finished(1, Err("no network".into()), true);
     let hand_off = |failure: Failure| {
         let mut machine = stopping(Preset::Meeting);
         machine.stopped(1, movie());
@@ -169,6 +176,12 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
         machine.set_locked(true, 4000 * MS);
         machine
     };
+    let mut dismissed_without_movie = dismissed(Preset::Record);
+    dismissed_without_movie.check_movie(|_| false);
+    let mut selecting_again = dismissed(Preset::Record);
+    selecting_again
+        .command(start(Preset::Record), at(9000))
+        .unwrap();
     let mut unpublishable = done(Preset::Record);
     unpublishable.configure(CaptureSettings::default());
     vec![
@@ -202,6 +215,30 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             recording(Preset::Meeting),
             Phase::Recording,
             vec![Pause, Stop, Cancel],
+        ),
+        (
+            "recording with keys",
+            readable(recording(Preset::Annotate)),
+            Phase::Recording,
+            vec![Pause, Stop, Cancel, Draw, ShowKeys],
+        ),
+        (
+            "recording a meeting with keys",
+            readable(recording(Preset::Meeting)),
+            Phase::Recording,
+            vec![Pause, Stop, Cancel],
+        ),
+        (
+            "paused with keys",
+            readable(paused(Preset::Record)),
+            Phase::Paused,
+            vec![Resume, Stop, Cancel, ShowKeys],
+        ),
+        (
+            "stopping with keys",
+            readable(stopping(Preset::Record)),
+            Phase::Processing,
+            vec![],
         ),
         (
             "paused",
@@ -262,13 +299,13 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             "handing off",
             meeting_job,
             Phase::Done,
-            without(&[Rename, Export, Publish, Meeting]),
+            without(&[Rename, Publish, Meeting]),
         ),
         (
-            "exporting",
-            exporting(),
+            "publishing",
+            publishing(),
             Phase::Done,
-            without(&[Rename, Export, Publish, Meeting]),
+            without(&[Rename, Publish, Meeting]),
         ),
         (
             "after a failed job",
@@ -297,6 +334,24 @@ fn situations() -> Vec<(&'static str, Machine, Phase, Vec<Action>)> {
             without(&[Meeting]),
         ),
         ("failed", failed(), Phase::Error, vec![Start, Dismiss]),
+        (
+            "dismissed",
+            dismissed(Preset::Annotate),
+            Phase::Idle,
+            vec![Start, Copy, Open, OpenFolder],
+        ),
+        (
+            "dismissed, movie gone",
+            dismissed_without_movie,
+            Phase::Idle,
+            vec![Start],
+        ),
+        (
+            "selecting after a dismissal",
+            selecting_again,
+            Phase::Selecting,
+            vec![Cancel],
+        ),
         ("idle, locked", locked(machine()), Phase::Idle, vec![]),
         (
             "recording, locked",
@@ -327,10 +382,16 @@ fn commands() -> Vec<(Command, Vec<Action>)> {
         (Command::Draw { on: Some(true) }, vec![Draw]),
         (Command::Rename { title: "x".into() }, vec![Rename]),
         (
-            Command::Export {
-                format: ExportFormat::Webm,
+            Command::ShowKeys {
+                keys: KeyDisplay::Off,
             },
-            vec![Export],
+            vec![ShowKeys],
+        ),
+        (
+            Command::ShowKeys {
+                keys: KeyDisplay::All,
+            },
+            vec![],
         ),
         (Command::Publish, vec![Publish]),
         (Command::Meeting, vec![Meeting]),
@@ -380,6 +441,7 @@ fn no_order_of_events_makes_actions_lie() {
             let run = machine.run().saturating_sub(random(5) / 4);
             let ok = random(4) > 0;
             let fail = || Err("broken".to_string());
+            machine.set_keys_readable(random(3) > 0);
             match random(12) {
                 0..=4 => {
                     let mut commands = commands();
@@ -413,6 +475,7 @@ fn no_order_of_events_makes_actions_lie() {
             assert_eq!(state.actions, machine.actions());
             assert_eq!(state.result.is_some(), state.phase == Phase::Done);
             assert_eq!(state.error.is_some(), state.phase == Phase::Error);
+            assert!(state.last.is_none() || state.phase == Phase::Idle);
             assert!(!machine.clock().is_some_and(CaptureClock::is_paused) || !state.drawing);
             assert_eq!(state.progress.is_some(), state.phase == Phase::Processing);
             assert!(!state.drawing || state.phase == Phase::Recording);
@@ -653,50 +716,114 @@ fn a_recording_without_sound_is_not_handed_over() {
 }
 
 #[test]
+fn the_toolbars_discard_and_skip_do_only_what_they_said() {
+    let mut machine = recording(Preset::Annotate);
+    assert!(machine.command(Command::SkipBundle, at(4000)).is_err());
+    assert_eq!(machine.phase(), Phase::Recording);
+    machine.command(STOP, at(5000)).unwrap();
+    assert!(machine.command(Command::Discard, at(5100)).is_err());
+    let state = machine.state(0);
+    assert_eq!(state.phase, Phase::Processing);
+    assert!(
+        state.actions.contains(&Action::Cancel),
+        "nothing was given up"
+    );
+    let effects = machine.command(Command::SkipBundle, at(5200)).unwrap();
+    assert_eq!(effects, [Effect::SkipBundle]);
+
+    let mut machine = recording(Preset::Annotate);
+    let effects = machine.command(Command::Discard, at(5000)).unwrap();
+    assert_eq!(effects, [Effect::Discard]);
+}
+
+#[test]
+fn a_card_whose_time_is_up_leaves_an_open_job_alone() {
+    let mut machine = publishing();
+    assert!(machine.command(Command::Expire, at(9100)).is_err());
+    machine.job_finished(1, Err("no network".to_string().into()), true);
+    assert!(machine.command(Command::Expire, at(9200)).is_err());
+    assert_eq!(
+        machine.phase(),
+        Phase::Done,
+        "its failure is still to be seen"
+    );
+
+    let mut machine = publishing();
+    machine.job_finished(1, Ok(JobOutput::default()), true);
+    machine.command(Command::Expire, at(9100)).unwrap();
+    assert_eq!(machine.phase(), Phase::Idle);
+    // Whoever closes the card means it.
+    let mut machine = publishing();
+    machine.command(Command::Dismiss, at(9100)).unwrap();
+    assert_eq!(machine.phase(), Phase::Idle);
+    let mut machine = failed();
+    machine.command(Command::Expire, at(9100)).unwrap();
+    assert_eq!(machine.phase(), Phase::Idle);
+}
+
+#[test]
 fn a_published_link_is_copied_even_after_a_dismissal() {
     let link = || JobOutput {
         output: Some("https://x.test/1".into()),
         url: Some("https://x.test/1".into()),
         recording: None,
     };
-    let copy = |current| {
+    let copy = |of| {
         [Effect::Copy {
-            text: "https://x.test/1".into(),
-            current,
+            what: Copied::Link("https://x.test/1".into()),
+            of,
         }]
     };
     let mut machine = done(Preset::Record);
     machine.command(Command::Publish, at(9000)).unwrap();
-    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(true));
-    machine.copied(Ok(()));
+    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(1));
+    machine.copied(1, Ok(()));
     let result = machine.state(0).result.unwrap();
     assert!(result.copied && result.url.is_some());
-    assert_eq!(
-        machine.command(Command::Copy, at(9000)).unwrap(),
-        copy(true)
-    );
+    assert_eq!(machine.command(Command::Copy, at(9000)).unwrap(), copy(1));
 
     let mut machine = done(Preset::Record);
     machine.command(Command::Publish, at(9000)).unwrap();
     machine.command(Command::Dismiss, at(9100)).unwrap();
-    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(false));
+    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(1));
     assert_eq!(machine.phase(), Phase::Idle);
+    assert!(!machine.is_on_show(1));
+    // The answer finds it while the next recording is on its way too.
+    machine.command(start(Preset::Record), at(9200)).unwrap();
+    machine.copied(1, Ok(()));
+    machine.command(Command::Cancel, at(9300)).unwrap();
+    let last = machine.state(0).last.unwrap();
+    assert!(last.copied && last.url.is_some());
+
+    // One that another recording has replaced is copied for nobody.
+    let mut machine = done(Preset::Record);
+    machine.command(Command::Publish, at(9000)).unwrap();
+    machine.command(start(Preset::Record), at(9100)).unwrap();
+    machine.picked(2, Ok(Some(target())));
+    machine.started(2, Ok(9200 * MS));
+    machine.command(STOP, at(9500)).unwrap();
+    machine.stopped(2, movie());
+    assert_eq!(machine.job_finished(1, Ok(link()), true), copy(0));
+    machine.copied(0, Ok(()));
+    assert!(!machine.state(0).result.unwrap().copied);
 }
 
 #[test]
-fn copying_prefers_the_link_then_the_text_then_the_path() {
+fn copying_prefers_the_link_then_the_bundle_then_the_movie() {
     let copied = |mut machine: Machine| match &machine.command(Command::Copy, at(0)).unwrap()[..] {
-        [Effect::Copy { text, .. }] => text.clone(),
+        [Effect::Copy { what, .. }] => what.clone(),
         other => panic!("{other:?}"),
     };
-    assert_eq!(copied(done(Preset::Record)), "/rec/demo.mp4");
-    assert_eq!(copied(done(Preset::Annotate)), "summary");
+    let movie = Copied::Movie("/rec/demo.mp4".into());
+    assert_eq!(copied(done(Preset::Record)), movie);
+    let bundle = Copied::Bundle("/captures/1.capture".into());
+    assert_eq!(copied(done(Preset::Annotate)), bundle);
 
     let mut machine = done(Preset::Annotate);
-    machine.copied(Err("no display".into()));
+    machine.copied(1, Err("no display".into()));
     let result = machine.state(0).result.unwrap();
     assert!(!result.copied && result.warning.unwrap().contains("no display"));
-    machine.copied(Ok(()));
+    machine.copied(1, Ok(()));
     let result = machine.state(0).result.unwrap();
     assert_eq!((result.copied, result.warning), (true, None));
 }
@@ -713,7 +840,6 @@ fn a_recovered_recording_shows_only_when_nothing_else_does() {
             warning: Some("Recovered".into()),
             ..CaptureResult::default()
         },
-        clipboard: None,
         meeting,
         maybe_handed_off: false,
     };
@@ -730,6 +856,158 @@ fn a_recovered_recording_shows_only_when_nothing_else_does() {
         [Effect::Job { kind: JobKind::Meeting, context, .. }] if context.title == "old"
     ));
     assert_eq!(busy.phase(), Phase::Recording);
+}
+
+#[test]
+fn the_last_recording_stays_at_hand_until_another_is_finished() {
+    let mut machine = done(Preset::Annotate);
+    machine.copied(1, Ok(()));
+    let result = machine.state(0).result;
+    machine.command(Command::Dismiss, at(8000)).unwrap();
+    let state = machine.state(0);
+    assert_eq!((state.result, &state.last), (None, &result));
+    assert_eq!((&*state.title, state.job), ("", None));
+
+    // One that was given up on leaves nothing to put in its place.
+    let run = |machine: &mut Machine| {
+        machine.command(start(Preset::Record), at(9000)).unwrap();
+        assert_eq!(machine.state(0).last, None);
+        let run = machine.run();
+        machine.picked(run, Ok(Some(target())));
+        machine.started(run, Ok(9100 * MS));
+        run
+    };
+    run(&mut machine);
+    machine.command(Command::Cancel, at(9500)).unwrap();
+    assert_eq!(machine.state(0).last, result);
+
+    let next = run(&mut machine);
+    machine.command(STOP, at(9500)).unwrap();
+    machine.stopped(next, movie());
+    machine.command(Command::Dismiss, at(9600)).unwrap();
+    let last = machine.state(0).last.unwrap();
+    assert_eq!((last.bundle, last.copied), (None, false));
+
+    // Starting puts a recording out of sight as a dismissal does.
+    let mut machine = done(Preset::Record);
+    let result = machine.state(0).result;
+    machine.command(start(Preset::Record), at(9000)).unwrap();
+    machine.command(Command::Cancel, at(9001)).unwrap();
+    assert_eq!(machine.state(0).last, result);
+}
+
+#[test]
+fn copying_and_opening_the_last_recording_say_what_became_of_it() {
+    let mut machine = dismissed(Preset::Annotate);
+    let effects = machine.command(Command::Copy, at(9000)).unwrap();
+    assert!(matches!(
+        &effects[..],
+        [Effect::Copy {
+            what: Copied::Bundle(_),
+            of: 1
+        }]
+    ));
+    machine.copied(1, Err("no display".into()));
+    let last = machine.state(0).last.unwrap();
+    assert!(!last.copied && last.warning.unwrap().contains("no display"));
+    machine.copied(1, Ok(()));
+    let last = machine.state(0).last.unwrap();
+    assert_eq!((last.copied, last.warning), (true, None));
+
+    // Its hand-off was still under way, and moved the movie.
+    let mut machine = stopping(Preset::Meeting);
+    machine.stopped(1, movie());
+    machine.command(Command::Dismiss, at(8000)).unwrap();
+    let moved = JobOutput {
+        recording: Some("/inbox/demo.mp4".into()),
+        ..JobOutput::default()
+    };
+    machine.job_finished(1, Ok(moved), true);
+    assert_eq!(
+        machine.command(Command::Open, at(9000)).unwrap(),
+        [Effect::Open("/inbox/demo.mp4".into())]
+    );
+    assert_eq!(
+        machine.command(Command::OpenFolder, at(9000)).unwrap(),
+        [Effect::Open("/inbox".into())]
+    );
+}
+
+#[test]
+fn only_a_meeting_keeps_the_bottom_of_the_screen_free() {
+    for preset in [Preset::Annotate, Preset::Record] {
+        for (machine, expected) in [
+            (machine(), false),
+            (selecting(preset), false),
+            (starting(preset), false),
+            (recording(preset), true),
+            (paused(preset), true),
+            (stopping(preset), true),
+            (done(preset), true),
+            (dismissed(preset), false),
+        ] {
+            assert_eq!(machine.state(0).toolbar, expected, "{preset:?} {machine:?}");
+        }
+    }
+    assert!(analysing().state(0).toolbar);
+
+    for machine in [
+        selecting(Preset::Meeting),
+        recording(Preset::Meeting),
+        paused(Preset::Meeting),
+        stopping(Preset::Meeting),
+        done(Preset::Meeting),
+    ] {
+        assert!(!machine.state(0).toolbar, "{machine:?}");
+    }
+}
+
+#[test]
+fn a_meeting_shows_what_went_wrong() {
+    let mut failed = stopping(Preset::Meeting);
+    failed.stopped(1, Err("the disk is full".into()));
+    assert_eq!(failed.phase(), Phase::Error);
+    assert!(failed.state(0).toolbar);
+
+    let mut machine = stopping(Preset::Meeting);
+    machine.stopped(1, movie());
+    assert!(!machine.state(0).toolbar, "it is being handed over");
+    machine.job_finished(1, Err("inbox is full".into()), true);
+    assert!(machine.state(0).toolbar);
+    machine.command(Command::Meeting, at(9000)).unwrap();
+    machine.job_finished(2, Ok(JobOutput::default()), true);
+    assert!(!machine.state(0).toolbar, "the second try worked");
+
+    let mut machine = recording(Preset::Meeting);
+    machine.warn("The microphone went away".into());
+    machine.command(STOP, at(5000)).unwrap();
+    machine.stopped(1, movie());
+    assert!(machine.state(0).toolbar);
+    machine.command(Command::Dismiss, at(9000)).unwrap();
+    assert!(!machine.state(0).toolbar);
+}
+
+#[test]
+fn shown_keys_change_for_this_recording_only() {
+    let show = |keys| Command::ShowKeys { keys };
+    let mut machine = readable(recording(Preset::Annotate));
+    assert_eq!(machine.state(0).keys, KeyDisplay::Shortcuts);
+    let off = machine.command(show(KeyDisplay::Off), at(2000)).unwrap();
+    let (keys, at_ns) = (KeyDisplay::Off, 2000 * MS);
+    assert_eq!(off, [Effect::ShowKeys { keys, at_ns }]);
+    assert_eq!(machine.state(0).keys, KeyDisplay::Shortcuts, "not yet");
+    machine.keys_shown(keys);
+    assert_eq!(machine.state(0).keys, KeyDisplay::Off);
+    let again = machine.command(show(KeyDisplay::Off), at(2001)).unwrap();
+    assert_eq!(again, []);
+    let refusal = machine.command(show(KeyDisplay::All), at(2002));
+    assert!(refusal.unwrap_err().contains("when a recording starts"));
+    assert_eq!(machine.state(0).keys, KeyDisplay::Off);
+    assert_eq!(machine.state(0).defaults.keys, KeyDisplay::Shortcuts);
+
+    machine.command(Command::Cancel, at(3000)).unwrap();
+    machine.command(start(Preset::Annotate), at(4000)).unwrap();
+    assert_eq!(machine.state(0).keys, KeyDisplay::Shortcuts);
 }
 
 #[test]
@@ -828,10 +1106,7 @@ fn an_unknown_hand_off_stays_unknown_after_other_jobs() {
         "It was killed. It may have taken the recording already"
     );
 
-    let format = ExportFormat::Gif;
-    machine
-        .command(Command::Export { format }, at(9100))
-        .unwrap();
+    machine.command(Command::Publish, at(9100)).unwrap();
     machine.job_finished(2, Ok(JobOutput::default()), true);
     assert!(!machine.actions().contains(&Meeting));
     let refusal = machine.command(Command::Meeting, at(9200)).unwrap_err();

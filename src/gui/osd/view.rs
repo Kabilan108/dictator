@@ -18,19 +18,18 @@ use super::super::controls::Paint;
 use super::Island;
 use super::model::{Mode, Model, PreviewText};
 use super::motion::{Content, Fit, Layer};
-use super::placement::Placement;
+use super::placement::{FILLET, Placement};
 use super::scope::{COLUMNS, Dot, ROWS};
 use super::slate::{self, Column, INK_FLOOR, Line, Slate};
 
 /// The overlay surface: room for the tallest island with the slate beside
-/// it, a floating island's gap, and their shadows.
-pub(super) const SURFACE: (f32, f32) = (560.0, 208.0);
+/// it, a floating island's gap, a screen recording's toolbar under it, and
+/// their shadows.
+pub(super) const SURFACE: (f32, f32) = (560.0, 284.0);
 const PILL_H: f32 = 40.0;
 const PAD: f32 = 16.0;
 const GAP: f32 = 12.0;
 const RADIUS_MAX: f32 = 22.0;
-/// The concave fillets where the island leaves the edge.
-const FILLET: f32 = 10.0;
 const DOT: f32 = 8.0;
 const DOT_BOX: f32 = 18.0;
 const BADGE: f32 = 22.0;
@@ -94,10 +93,6 @@ fn label_style(p: Paint) -> TextStyle {
     p.k.ty.ui
 }
 
-fn provider_style(p: Paint) -> TextStyle {
-    p.k.ty.small
-}
-
 fn line_style(p: Paint) -> TextStyle {
     p.k.ty.ui.lh(LINE_H)
 }
@@ -125,12 +120,9 @@ pub(super) fn clock(milliseconds: i64) -> String {
 /// `elapsed_ms` is the recording's clock.
 pub(super) fn fit(content: &Content, p: Paint, elapsed_ms: i64) -> Fit {
     match content {
-        Content::Recording { provider } => {
+        Content::Recording => {
             let time = measure(&clock(elapsed_ms), time_style(p), None).0;
-            let lead = provider.as_ref().map_or(0.0, |name| {
-                measure(name, provider_style(p), None).0 + GAP + p.hair + GAP
-            });
-            let scope = PAD + lead + DOT_BOX + GAP;
+            let scope = PAD + DOT_BOX + GAP;
             Fit {
                 size: ((scope + SCOPE_W + GAP + time + PAD).ceil(), PILL_H),
                 scope: Some(scope),
@@ -181,7 +173,7 @@ pub(super) fn view(island: &Island, cx: &mut Cx<Island>) -> El {
     let placement = island.placement;
     let motion = &island.motion;
     let height = motion.height.x;
-    let width = if placement.attached() {
+    let width = if motion.stance.attached() {
         motion.width.x.max(0.0)
     } else {
         motion.width.x.max(height)
@@ -199,8 +191,9 @@ pub(super) fn view(island: &Island, cx: &mut Cx<Island>) -> El {
         return root;
     }
     let left = ((SURFACE.0 - width) / 2.0).round();
-    let top = placement.top(height, SURFACE.1) + placement.away() * motion.rise.x;
-    let corners = placement.corners((height / 2.0).min(RADIUS_MAX));
+    let raised = motion.raised();
+    let top = placement.top(height, SURFACE.1, raised);
+    let corners = placement.corners((height / 2.0).min(RADIUS_MAX), raised);
     let fill = surface(p, motion.tint.x);
     let elapsed = island.model.elapsed_ms(island.now);
     let mut body = el()
@@ -245,8 +238,9 @@ pub(super) fn view(island: &Island, cx: &mut Cx<Island>) -> El {
     let root = root
         .children(docked_slate(island, p, top, (width, height)))
         .child(body);
-    if placement.attached() {
-        root.child(fillets(placement, left, width, height, fill))
+    let fillet = placement.fillet(height, raised);
+    if fillet > 0.0 {
+        root.child(fillets(placement, (left, width), fillet, raised, fill))
     } else {
         root
     }
@@ -262,14 +256,19 @@ fn status(model: &Model) -> &'static str {
     }
 }
 
-/// The concave corners either side of where the island meets its edge.
-fn fillets(placement: Placement, left: f32, width: f32, height: f32, fill: Color) -> El {
-    let size = FILLET.min(height * 0.5);
+/// The concave corners, `size` across, either side of the island's foot.
+fn fillets(
+    placement: Placement,
+    (left, width): (f32, f32),
+    size: f32,
+    raised: f32,
+    fill: Color,
+) -> El {
     let k = 0.552_285 * size;
     let right = left + width;
     let (top, y): (f32, fn(f32) -> f32) = match placement {
-        Placement::Top => (0.0, |y| y),
-        Placement::Bottom | Placement::Floating => (SURFACE.1 - FILLET, |y| FILLET - y),
+        Placement::Top => (raised, |y| y),
+        Placement::Bottom | Placement::Floating => (SURFACE.1 - FILLET - raised, |y| FILLET - y),
     };
     let ear = |side: f32, x: f32| {
         Path::new()
@@ -297,9 +296,7 @@ fn fillets(placement: Placement, left: f32, width: f32, height: f32, fill: Color
 /// glyphs here instead of stalling the first time each state arrives.
 fn warm_up(island: &Island, p: Paint) -> El {
     let contents = [
-        Content::Recording {
-            provider: Some("openai".into()),
-        },
+        Content::Recording,
         Content::Transcribing { duration_ms: 0 },
         Content::Pasted {
             transcript: Some("The quick brown fox jumps over the lazy dog, 0123456789.".into()),
@@ -691,29 +688,18 @@ fn content_of(island: &Island, p: Paint, layer: &Layer) -> El {
     let now = island.now;
     let since = (now - layer.born).max(0.0);
     match &layer.content {
-        Content::Recording { provider } => {
-            let provider = provider.as_ref().map(|name| {
-                row()
-                    .key("provider")
-                    .gap(GAP)
-                    .center_y()
-                    .child(text(name).font(provider_style(p)).color(p.faint()))
-                    .child(el().w(p.hair).h(14.0).fill(p.k.c.border_base))
-            });
-            row()
-                .key("recording")
-                .px(PAD)
-                .gap(GAP)
-                .center_y()
-                .children(provider)
-                .child(record_dot(p, now))
-                .child(scope_slot())
-                .child(
-                    text(clock(island.model.elapsed_ms(now)))
-                        .font(time_style(p))
-                        .color(p.strong()),
-                )
-        }
+        Content::Recording => row()
+            .key("recording")
+            .px(PAD)
+            .gap(GAP)
+            .center_y()
+            .child(record_dot(p, now))
+            .child(scope_slot())
+            .child(
+                text(clock(island.model.elapsed_ms(now)))
+                    .font(time_style(p))
+                    .color(p.strong()),
+            ),
         Content::Transcribing { duration_ms } => row()
             .key("transcribing")
             .px(PAD)
@@ -887,6 +873,10 @@ fn alert_badge(p: Paint) -> El {
     badge("alert", ink.alpha(0.2), mark)
 }
 
+/// How far past its lifted place the island may spring.
+#[cfg(test)]
+pub(super) const OVERSHOOT_ROOM: f32 = 12.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,12 +928,12 @@ mod tests {
     fn the_island_and_the_slate_fit_the_surface_with_room_for_their_shadows() {
         let slate = slate_size(ROWS_MAX);
         assert!(slate.0 + SHADOW_ROOM * 2.0 <= SURFACE.0);
-        assert!(SURFACE.0 <= 720.0 && SURFACE.1 <= 260.0);
+        assert!(SURFACE.0 <= 720.0 && SURFACE.1 <= 300.0);
         for placement in [Placement::Floating, Placement::Bottom, Placement::Top] {
             // The slate is still docking as a paste grows the island.
-            let stack = placement.gap() + TALLEST_PILL + SLATE_GAP + slate.1;
+            let stack = placement.gap() + placement.lift() + TALLEST_PILL + SLATE_GAP + slate.1;
             assert!(
-                stack + SHADOW_ROOM <= SURFACE.1,
+                stack + OVERSHOOT_ROOM + SHADOW_ROOM <= SURFACE.1,
                 "{placement:?}: {stack} leaves no room"
             );
         }
@@ -973,7 +963,7 @@ mod tests {
     #[test]
     fn a_preview_never_changes_how_the_island_lays_out() {
         let p = Paint::new(true, 1.0);
-        let recording = fit(&Content::Recording { provider: None }, p, 4_000);
+        let recording = fit(&Content::Recording, p, 4_000);
         assert_eq!(recording.size.1, PILL_H);
         assert!(
             recording.size.0 < SLATE_W / 2.0 + 40.0,

@@ -130,6 +130,7 @@ pub fn session() -> Session {
             scale: 1.0,
             ..Target::default()
         },
+        output: None,
         strokes: vec![
             stroke(Tool::Pen, InkColor::Red, 2_700, 3_100, &circle),
             stroke(
@@ -562,10 +563,6 @@ static TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
 
 pub fn annotation() -> Annotation {
     TEMPLATE.built.annotation.clone()
-}
-
-pub fn clipboard() -> &'static str {
-    &TEMPLATE.built.clipboard
 }
 
 fn write_files(files: &[(PathBuf, Vec<u8>)], dir: &Path) {

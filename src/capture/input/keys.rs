@@ -92,35 +92,62 @@ impl Default for DrawKey {
     }
 }
 
+/// The keys that can draw besides the function keys: code, name, and what
+/// people call it.
+const DRAW_KEYS: [(u16, &str, &str); 14] = [
+    (29, "leftctrl", "Left Ctrl"),
+    (97, "rightctrl", "Right Ctrl"),
+    (42, "leftshift", "Left Shift"),
+    (54, "rightshift", "Right Shift"),
+    (56, "leftalt", "Left Alt"),
+    (100, "rightalt", "Right Alt"),
+    (125, "leftmeta", "Left Super"),
+    (126, "rightmeta", "Right Super"),
+    (127, "compose", "Menu"),
+    (58, "capslock", "Caps Lock"),
+    (70, "scrolllock", "Scroll Lock"),
+    (119, "pause", "Pause"),
+    (110, "insert", "Insert"),
+    (99, "sysrq", "Print Screen"),
+];
+
 impl DrawKey {
     /// `None` for names that are not a modifier, function or other key that
     /// types nothing.
     pub fn parse(name: &str) -> Option<Self> {
         let name = name.trim().to_ascii_lowercase();
-        let name = name.strip_prefix("key_").unwrap_or(&name);
-        let code = match name {
-            "leftctrl" => 29,
-            "rightctrl" => 97,
-            "leftshift" => 42,
-            "rightshift" => 54,
-            "leftalt" => 56,
-            "rightalt" => 100,
-            "leftmeta" | "leftsuper" => 125,
-            "rightmeta" | "rightsuper" => 126,
-            "compose" | "menu" => 127,
-            "capslock" => 58,
-            "scrolllock" => 70,
-            "pause" => 119,
-            "insert" => 110,
-            "sysrq" | "print" => 99,
-            _ => match name.strip_prefix('f')?.parse::<u16>().ok()? {
-                n @ 1..=10 => 58 + n,
-                n @ 11..=12 => 76 + n,
-                n @ 13..=24 => 170 + n,
-                _ => return None,
-            },
+        let name = match name.strip_prefix("key_").unwrap_or(&name) {
+            "leftsuper" => "leftmeta",
+            "rightsuper" => "rightmeta",
+            "menu" => "compose",
+            "print" => "sysrq",
+            name => name,
         };
-        Some(Self(code))
+        if let Some((code, ..)) = DRAW_KEYS.iter().find(|(_, known, _)| *known == name) {
+            return Some(Self(*code));
+        }
+        Some(Self(match name.strip_prefix('f')?.parse::<u16>().ok()? {
+            n @ 1..=10 => 58 + n,
+            n @ 11..=12 => 76 + n,
+            n @ 13..=24 => 170 + n,
+            _ => return None,
+        }))
+    }
+
+    /// Ready to show, such as "Left Alt".
+    pub fn label(self) -> String {
+        let known = DRAW_KEYS.iter().find(|(code, ..)| *code == self.0);
+        known.map_or_else(
+            || {
+                let number = match self.0 {
+                    code @ 59..=68 => code - 58,
+                    code @ 87..=88 => code - 76,
+                    code => code.saturating_sub(170),
+                };
+                format!("F{number}")
+            },
+            |(.., label)| (*label).to_owned(),
+        )
     }
 }
 

@@ -11,7 +11,6 @@ mod cuda;
 mod decode;
 mod disk;
 mod engine;
-mod export;
 mod ffi;
 mod gpu;
 mod movie;
@@ -45,7 +44,6 @@ use super::clock::{CaptureClock, monotonic_ns};
 use super::model::Target;
 
 pub use decode::{AudioInfo, MovieInfo, frames_at, frames_every, is_broken, probe};
-pub use export::export;
 pub use recover::recover;
 pub use video::Encoder;
 

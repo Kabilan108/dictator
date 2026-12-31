@@ -49,13 +49,6 @@ pub enum KeyDisplay {
     All,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExportFormat {
-    Gif,
-    Webm,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartRequest {
     #[serde(default)]
@@ -87,16 +80,29 @@ pub enum Command {
         meeting: bool,
     },
     Cancel,
+    /// `Cancel`, but only of a recording that is still being made. The toolbar
+    /// asked about that, and it may have been stopped since.
+    #[serde(skip)]
+    Discard,
+    /// `Cancel`, but only of the bundle of a recording that has been stopped.
+    #[serde(skip)]
+    SkipBundle,
     Dismiss,
+    /// The finished card's time is up. Dismisses as well, but not while a job
+    /// runs or its failure waits to be seen, which the card may not have heard
+    /// of yet. Only the overlay asks this.
+    #[serde(skip)]
+    Expire,
     Draw {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
     },
+    /// Which keys to show for the rest of this recording. `All` is refused.
+    ShowKeys {
+        keys: KeyDisplay,
+    },
     Rename {
         title: String,
-    },
-    Export {
-        format: ExportFormat,
     },
     Publish,
     /// Hand the finished recording to the meeting command.
@@ -125,8 +131,8 @@ pub enum Action {
     Cancel,
     Dismiss,
     Draw,
+    ShowKeys,
     Rename,
-    Export,
     Publish,
     Meeting,
     Copy,
@@ -162,7 +168,6 @@ pub struct CaptureResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
-    Export,
     Publish,
     Meeting,
 }
@@ -179,8 +184,6 @@ pub enum JobPhase {
 pub struct Job {
     pub kind: JobKind,
     pub phase: JobPhase,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub format: Option<ExportFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +228,13 @@ pub struct State {
     pub keys: KeyDisplay,
     #[serde(default)]
     pub drawing: bool,
+    /// Whether something of capture is at the bottom of the screen.
+    #[serde(default)]
+    pub toolbar: bool,
+    /// Which recording this is about, counted from the start of the service.
+    /// Only for the overlay, whose buttons belong to one.
+    #[serde(skip)]
+    pub run: u64,
     pub actions: Vec<Action>,
     #[serde(default)]
     pub defaults: Defaults,
@@ -232,6 +242,9 @@ pub struct State {
     pub progress: Option<Progress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<CaptureResult>,
+    /// While idle, the recording that was finished last and then dismissed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<CaptureResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<Job>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,7 +278,7 @@ mod tests {
 
     #[test]
     fn requests_round_trip_with_their_fields_beside_the_command() {
-        let line = json!({"id": "7", "cmd": "export", "format": "gif"});
+        let line = json!({"id": "7", "cmd": "rename", "title": "demo"});
         let request: Request = serde_json::from_value(line.clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), line);
     }

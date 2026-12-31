@@ -14,8 +14,8 @@ use super::ports::{Movie, PickRequest, Picked, PipelineOutput};
 use crate::capture::clock::CaptureClock;
 use crate::capture::config::CaptureSettings;
 use crate::capture::protocol::{
-    Action, AudioDefaults, CaptureResult, Command, Defaults, ExportFormat, Job, JobKind, JobPhase,
-    KeyDisplay, Phase, Preset, Progress, StartRequest, State,
+    Action, AudioDefaults, CaptureResult, Command, Defaults, Job, JobKind, JobPhase, KeyDisplay,
+    Phase, Preset, Progress, StartRequest, State,
 };
 
 pub const ALL_ACTIONS: [Action; 14] = [
@@ -26,8 +26,8 @@ pub const ALL_ACTIONS: [Action; 14] = [
     Action::Cancel,
     Action::Dismiss,
     Action::Draw,
+    Action::ShowKeys,
     Action::Rename,
-    Action::Export,
     Action::Publish,
     Action::Meeting,
     Action::Copy,
@@ -38,6 +38,9 @@ pub const ALL_ACTIONS: [Action; 14] = [
 /// Counts starts, so an answer meant for an abandoned one is recognised.
 pub type Run = u64;
 pub type JobId = u64;
+/// Counts finished recordings, so what comes back about one finds it after it
+/// was dismissed. 0 is none.
+pub type OutcomeId = u64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Now {
@@ -78,6 +81,16 @@ impl After {
     }
 }
 
+/// What to copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Copied {
+    Link(String),
+    /// The bundle's files, or its summary where only text can go.
+    Bundle(PathBuf),
+    /// The file, or its path.
+    Movie(PathBuf),
+}
+
 /// Everything a job may need, taken when it starts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JobContext {
@@ -106,6 +119,11 @@ pub enum Effect {
         at_ns: u64,
     },
     Draw(bool),
+    /// Answered with [`Machine::keys_shown`] if it worked.
+    ShowKeys {
+        keys: KeyDisplay,
+        at_ns: u64,
+    },
     /// Close the overlay and finish the movie; answered with
     /// [`Machine::stopped`]. Nothing after `at_ns` belongs in it.
     Finish {
@@ -124,13 +142,12 @@ pub enum Effect {
     Job {
         id: JobId,
         kind: JobKind,
-        format: Option<ExportFormat>,
         context: JobContext,
     },
-    /// `current` is false for a job whose recording was already dismissed.
+    /// Answered with [`Machine::copied`].
     Copy {
-        text: String,
-        current: bool,
+        what: Copied,
+        of: OutcomeId,
     },
     Rename {
         from: PathBuf,
@@ -154,7 +171,6 @@ pub struct JobOutput {
 pub struct Recovered {
     pub info: Info,
     pub result: CaptureResult,
-    pub clipboard: Option<String>,
     /// Hand it to the meeting command, which had not been run.
     pub meeting: bool,
     /// The meeting command had been started and nobody knows how it ended.
@@ -162,7 +178,7 @@ pub struct Recovered {
 }
 
 /// Whether the meeting command has the recording. Kept apart from the last
-/// job, which a later export would replace.
+/// job, which a later one replaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum HandOff {
     /// Never tried, or it said that it failed.
@@ -175,10 +191,12 @@ enum HandOff {
     Unknown,
 }
 
+/// A finished recording, and what has become of it since.
 #[derive(Debug, Default)]
 struct Outcome {
+    id: OutcomeId,
     result: CaptureResult,
-    clipboard: Option<String>,
+    warnings: Vec<String>,
     movie_present: bool,
     hand_off: HandOff,
     job: Option<(JobId, Job)>,
@@ -187,6 +205,42 @@ struct Outcome {
 impl Outcome {
     fn job_running(&self) -> bool {
         matches!(&self.job, Some((_, job)) if job.phase == JobPhase::Running)
+    }
+
+    /// One that runs, or failed and may be tried again.
+    fn has_open_job(&self) -> bool {
+        matches!(&self.job, Some((_, job)) if job.phase != JobPhase::Done)
+    }
+
+    fn hand_off_failed(&self) -> bool {
+        let failed = |job: &Job| job.kind == JobKind::Meeting && job.phase == JobPhase::Error;
+        matches!(&self.job, Some((_, job)) if failed(job))
+    }
+
+    fn runs(&self, id: JobId) -> bool {
+        matches!(&self.job, Some((job, _)) if *job == id)
+    }
+
+    /// The result as clients see it.
+    fn shown(&self) -> CaptureResult {
+        CaptureResult {
+            warning: (!self.warnings.is_empty()).then(|| sentences(&self.warnings)),
+            ..self.result.clone()
+        }
+    }
+
+    fn copied(&self) -> Copied {
+        let CaptureResult {
+            url,
+            bundle,
+            recording,
+            ..
+        } = &self.result;
+        match (url, bundle) {
+            (Some(url), _) => Copied::Link(url.clone()),
+            (None, Some(bundle)) => Copied::Bundle(bundle.clone()),
+            (None, None) => Copied::Movie(recording.clone()),
+        }
     }
 }
 
@@ -221,13 +275,19 @@ pub struct Machine {
     stage: Stage,
     run: Run,
     last_job: JobId,
+    last_outcome: OutcomeId,
     info: Info,
     warnings: Vec<String>,
     settings: CaptureSettings,
+    /// Input is being read, and it is known what the keys mean.
+    keys_readable: bool,
     locked: bool,
     asleep: bool,
     /// Why the last recording left nothing, while idle.
     notice: Option<String>,
+    /// The finished recording that was dismissed last, until another one is
+    /// finished.
+    last: Option<Box<Outcome>>,
     /// The session was locked while a recording was starting.
     hold_at_start: bool,
 }
@@ -281,14 +341,26 @@ impl Machine {
         self.info.created_at_ms = created_at_ms;
     }
 
+    pub fn set_keys_readable(&mut self, readable: bool) {
+        self.keys_readable = readable;
+    }
+
+    pub fn keys_shown(&mut self, keys: KeyDisplay) {
+        self.info.keys = keys;
+    }
+
     pub fn can_draw(&self) -> bool {
         self.info.preset != Preset::Meeting
     }
 
     /// Notes something that was left out of the recording under way.
     pub fn warn(&mut self, warning: String) {
-        if !self.warnings.contains(&warning) {
-            self.warnings.push(warning);
+        let warnings = match &mut self.stage {
+            Stage::Done(outcome) => &mut outcome.warnings,
+            _ => &mut self.warnings,
+        };
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
         }
     }
 
@@ -306,10 +378,7 @@ impl Machine {
 
     /// Why `action` is not accepted now, or `None` when it is.
     fn refusal(&self, action: Action) -> Option<&'static str> {
-        let outcome = match &self.stage {
-            Stage::Done(outcome) => Some(outcome),
-            _ => None,
-        };
+        let outcome = self.outcome();
         // Never while someone may be typing a password.
         if self.away() && matches!(action, Action::Start | Action::Resume) {
             return Some("The session is locked");
@@ -352,7 +421,19 @@ impl Machine {
                     "Meeting recordings have no drawing"
                 },
             ),
-            Action::Rename | Action::Export | Action::Publish | Action::Meeting => match outcome {
+            Action::ShowKeys => (
+                matches!(self.stage, Stage::Recording { .. })
+                    && self.can_draw()
+                    && self.keys_readable,
+                match self.stage {
+                    Stage::Recording { .. } if self.can_draw() => {
+                        "The keyboard cannot be read, so no keys can be shown"
+                    }
+                    Stage::Recording { .. } => "Meeting recordings show no keys",
+                    _ => "Nothing is being recorded",
+                },
+            ),
+            Action::Rename | Action::Publish | Action::Meeting => match outcome {
                 None => (false, "There is no finished recording"),
                 Some(outcome) if !outcome.movie_present => {
                     (false, "The recording is no longer where it was saved")
@@ -384,12 +465,12 @@ impl Machine {
                 ),
                 Some(_) => (true, ""),
             },
-            Action::Copy | Action::Open | Action::OpenFolder => match outcome {
+            Action::Copy | Action::Open | Action::OpenFolder => match self.at_hand() {
                 None => (false, "There is no finished recording"),
                 Some(outcome) => (
                     outcome.movie_present
                         || (action == Action::Copy
-                            && (outcome.clipboard.is_some() || outcome.result.url.is_some())),
+                            && !matches!(outcome.copied(), Copied::Movie(_))),
                     "The recording is no longer where it was saved",
                 ),
             },
@@ -405,11 +486,11 @@ impl Machine {
             Command::TogglePause if self.phase() == Phase::Paused => Action::Resume,
             Command::TogglePause => Action::Pause,
             Command::Stop { .. } => Action::Stop,
-            Command::Cancel => Action::Cancel,
-            Command::Dismiss => Action::Dismiss,
+            Command::Cancel | Command::Discard | Command::SkipBundle => Action::Cancel,
+            Command::Dismiss | Command::Expire => Action::Dismiss,
             Command::Draw { .. } => Action::Draw,
             Command::Rename { .. } => Action::Rename,
-            Command::Export { .. } => Action::Export,
+            Command::ShowKeys { .. } => Action::ShowKeys,
             Command::Publish => Action::Publish,
             Command::Meeting => Action::Meeting,
             Command::Copy => Action::Copy,
@@ -435,8 +516,17 @@ impl Machine {
                 };
                 self.finish(after, None, at_ns)
             }
-            Command::Cancel => self.cancel(),
-            Command::Dismiss => {
+            Command::Discard if !matches!(self.stage, Stage::Recording { .. }) => {
+                return Err("The recording was stopped before that, so it is kept".to_string());
+            }
+            Command::SkipBundle if self.phase() != Phase::Processing => {
+                return Err("There is no annotation to skip".to_string());
+            }
+            Command::Cancel | Command::Discard | Command::SkipBundle => self.cancel(),
+            Command::Expire if self.outcome().is_some_and(Outcome::has_open_job) => {
+                return Err("A job of the recording is not over".to_string());
+            }
+            Command::Dismiss | Command::Expire => {
                 self.reset();
                 vec![Effect::Settle]
             }
@@ -444,6 +534,11 @@ impl Machine {
                 let on = on.unwrap_or(!self.drawing());
                 self.draw(on)
             }
+            Command::ShowKeys {
+                keys: KeyDisplay::All,
+            } => return Err("Typed text can only be chosen when a recording starts".to_string()),
+            Command::ShowKeys { keys } if keys == self.info.keys => Vec::new(),
+            Command::ShowKeys { keys } => vec![Effect::ShowKeys { keys, at_ns }],
             Command::Rename { title } => {
                 let title = naming::safe_title(&title, &self.info.title);
                 self.outcome().map_or_else(Vec::new, |outcome| {
@@ -453,33 +548,28 @@ impl Machine {
                     }]
                 })
             }
-            Command::Export { format } => self.start_job(JobKind::Export, Some(format)),
-            Command::Publish => self.start_job(JobKind::Publish, None),
-            Command::Meeting => self.start_job(JobKind::Meeting, None),
-            Command::Copy => self.outcome().map_or_else(Vec::new, |outcome| {
-                let text = outcome
-                    .result
-                    .url
-                    .clone()
-                    .or_else(|| outcome.clipboard.clone())
-                    .unwrap_or_else(|| outcome.result.recording.display().to_string());
+            Command::Publish => self.start_job(JobKind::Publish),
+            Command::Meeting => self.start_job(JobKind::Meeting),
+            Command::Copy => self.at_hand().map_or_else(Vec::new, |outcome| {
                 vec![Effect::Copy {
-                    text,
-                    current: true,
+                    what: outcome.copied(),
+                    of: outcome.id,
                 }]
             }),
-            Command::Open => self.outcome().map_or_else(Vec::new, |outcome| {
+            Command::Open => self.at_hand().map_or_else(Vec::new, |outcome| {
                 vec![Effect::Open(outcome.result.recording.clone())]
             }),
             Command::OpenFolder => self
-                .outcome()
+                .at_hand()
                 .and_then(|outcome| outcome.result.recording.parent())
                 .map_or_else(Vec::new, |folder| vec![Effect::Open(folder.to_path_buf())]),
         })
     }
 
     fn reset(&mut self) {
-        self.stage = Stage::Idle;
+        if let Stage::Done(outcome) = std::mem::take(&mut self.stage) {
+            self.last = Some(outcome);
+        }
         self.info = Info::default();
         self.warnings.clear();
         self.notice = None;
@@ -581,6 +671,22 @@ impl Machine {
         }
     }
 
+    /// Whether the toolbar, the progress or the finished card is on screen. A
+    /// meeting only shows what someone has to know.
+    fn toolbar(&self) -> bool {
+        let is_meeting = self.info.preset == Preset::Meeting;
+        match &self.stage {
+            Stage::Idle | Stage::Selecting | Stage::Starting => false,
+            Stage::Recording { .. } | Stage::Stopping { .. } | Stage::Analysing { .. } => {
+                !is_meeting
+            }
+            Stage::Done(outcome) => {
+                !is_meeting || outcome.hand_off_failed() || !outcome.warnings.is_empty()
+            }
+            Stage::Failed(_) => true,
+        }
+    }
+
     fn drawing(&self) -> bool {
         matches!(self.stage, Stage::Recording { drawing: true, .. })
     }
@@ -604,6 +710,23 @@ impl Machine {
     fn outcome(&self) -> Option<&Outcome> {
         match &self.stage {
             Stage::Done(outcome) => Some(outcome),
+            _ => None,
+        }
+    }
+
+    /// The finished recording on show, or while idle the last one.
+    fn at_hand(&self) -> Option<&Outcome> {
+        match &self.stage {
+            Stage::Done(outcome) => Some(outcome),
+            Stage::Idle => self.last.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn at_hand_mut(&mut self) -> Option<&mut Outcome> {
+        match &mut self.stage {
+            Stage::Done(outcome) => Some(outcome),
+            Stage::Idle => self.last.as_deref_mut(),
             _ => None,
         }
     }
@@ -743,7 +866,7 @@ impl Machine {
 
     /// Whether the finished recording is still where the result says.
     pub fn check_movie(&mut self, exists: impl FnOnce(&std::path::Path) -> bool) {
-        if let Stage::Done(outcome) = &mut self.stage
+        if let Some(outcome) = self.at_hand_mut()
             && !outcome.job_running()
         {
             outcome.movie_present = exists(&outcome.result.recording);
@@ -802,17 +925,17 @@ impl Machine {
                 vec![Effect::Analyse]
             }
             After::Keep => {
-                self.done(result, None);
+                self.done(result);
                 vec![Effect::Settle]
             }
             After::Meeting if self.info.tracks.is_empty() => {
                 self.warn(NO_SOUND.to_string());
-                self.done(result, None);
+                self.done(result);
                 vec![Effect::Settle]
             }
             After::Meeting => {
-                self.done(result, None);
-                self.start_job(JobKind::Meeting, None)
+                self.done(result);
+                self.start_job(JobKind::Meeting)
             }
         }
     }
@@ -846,16 +969,16 @@ impl Machine {
         // cost nothing more and is already on disk.
         match analysed {
             Ok(output) => {
-                result.bundle = Some(output.bundle);
+                result.bundle = Some(output.bundle.clone());
                 for warning in output.warnings {
                     self.warn(warning);
                 }
-                self.done(result, Some(output.clipboard.clone()));
+                self.done(result);
                 vec![
                     Effect::Settle,
                     Effect::Copy {
-                        text: output.clipboard,
-                        current: true,
+                        what: Copied::Bundle(output.bundle),
+                        of: self.last_outcome,
                     },
                 ]
             }
@@ -865,23 +988,26 @@ impl Machine {
                 } else {
                     format!("The bundle could not be built: {error}")
                 });
-                self.done(result, None);
+                self.done(result);
                 vec![Effect::Settle]
             }
         }
     }
 
-    fn done(&mut self, result: CaptureResult, clipboard: Option<String>) {
+    fn done(&mut self, result: CaptureResult) {
+        self.last = None;
+        self.last_outcome += 1;
         self.stage = Stage::Done(Box::new(Outcome {
+            id: self.last_outcome,
             result,
-            clipboard,
+            warnings: std::mem::take(&mut self.warnings),
             movie_present: true,
             hand_off: HandOff::Open,
             job: None,
         }));
     }
 
-    fn start_job(&mut self, kind: JobKind, format: Option<ExportFormat>) -> Vec<Effect> {
+    fn start_job(&mut self, kind: JobKind) -> Vec<Effect> {
         let info = self.info.clone();
         let Stage::Done(outcome) = &mut self.stage else {
             return Vec::new();
@@ -893,7 +1019,6 @@ impl Machine {
             Job {
                 kind,
                 phase: JobPhase::Running,
-                format,
                 output: None,
                 error: None,
             },
@@ -901,7 +1026,6 @@ impl Machine {
         vec![Effect::Job {
             id,
             kind,
-            format,
             context: job_context(&info, &outcome.result),
         }]
     }
@@ -914,15 +1038,11 @@ impl Machine {
         finished: Result<JobOutput, Failure>,
         movie_present: bool,
     ) -> Vec<Effect> {
-        let current = match &mut self.stage {
-            Stage::Done(outcome) if matches!(&outcome.job, Some((job, _)) if *job == id) => {
-                Some(outcome)
-            }
-            _ => None,
-        };
-        let is_current = current.is_some();
+        // A dismissed one is still told where its recording went.
+        let outcome = self.find(|outcome| outcome.runs(id));
+        let of = outcome.as_ref().map_or(0, |outcome| outcome.id);
         let url = finished.as_ref().ok().and_then(|output| output.url.clone());
-        if let Some(outcome) = current {
+        if let Some(outcome) = outcome {
             outcome.movie_present = movie_present;
             if let Some((_, job)) = &mut outcome.job {
                 match finished {
@@ -952,22 +1072,41 @@ impl Machine {
                 }
             }
         }
-        url.map_or_else(Vec::new, |text| {
+        url.map_or_else(Vec::new, |url| {
             vec![Effect::Copy {
-                text,
-                current: is_current,
+                what: Copied::Link(url),
+                of,
             }]
         })
     }
 
-    pub fn copied(&mut self, copied: Result<(), String>) {
-        if let Stage::Done(outcome) = &mut self.stage {
-            outcome.result.copied = copied.is_ok();
-        }
-        self.warnings
+    /// A finished recording, on show or dismissed last.
+    fn find(&mut self, wanted: impl Fn(&Outcome) -> bool) -> Option<&mut Outcome> {
+        let on_show = match &mut self.stage {
+            Stage::Done(outcome) => Some(outcome),
+            _ => None,
+        };
+        let known = on_show.into_iter().chain(&mut self.last);
+        known
+            .map(|outcome| &mut **outcome)
+            .find(|outcome| wanted(outcome))
+    }
+
+    pub fn is_on_show(&self, id: OutcomeId) -> bool {
+        self.outcome().is_some_and(|outcome| outcome.id == id)
+    }
+
+    pub fn copied(&mut self, of: OutcomeId, copied: Result<(), String>) {
+        let Some(outcome) = self.find(|outcome| outcome.id == of) else {
+            return;
+        };
+        outcome.result.copied = copied.is_ok();
+        outcome
+            .warnings
             .retain(|warning| !warning.starts_with(CLIPBOARD_FAILED));
         if let Err(error) = copied {
-            self.warn(format!("{CLIPBOARD_FAILED}: {error}"));
+            let warning = format!("{CLIPBOARD_FAILED}: {error}");
+            outcome.warnings.push(warning);
         }
     }
 
@@ -981,6 +1120,7 @@ impl Machine {
     /// A recording that could not be recovered; shown if nothing else is.
     pub fn recovery_failed(&mut self, error: String) {
         if matches!(self.stage, Stage::Idle) {
+            self.run += 1;
             self.stage = Stage::Failed(error);
         }
     }
@@ -990,16 +1130,17 @@ impl Machine {
     pub fn recovered(&mut self, recovered: Recovered) -> Vec<Effect> {
         if matches!(self.stage, Stage::Idle) {
             self.reset();
+            self.run += 1;
             self.info = recovered.info;
             self.warnings.extend(recovered.result.warning.clone());
-            self.done(recovered.result, recovered.clipboard);
+            self.done(recovered.result);
             if let Stage::Done(outcome) = &mut self.stage
                 && recovered.maybe_handed_off
             {
                 outcome.hand_off = HandOff::Unknown;
             }
             if recovered.meeting {
-                return self.start_job(JobKind::Meeting, None);
+                return self.start_job(JobKind::Meeting);
             }
             return Vec::new();
         }
@@ -1010,7 +1151,6 @@ impl Machine {
         vec![Effect::Job {
             id: self.last_job,
             kind: JobKind::Meeting,
-            format: None,
             context: job_context(&recovered.info, &recovered.result),
         }]
     }
@@ -1042,12 +1182,17 @@ impl Machine {
             desktop_audio: self.info.desktop_audio,
             keys: self.info.keys,
             drawing: self.drawing(),
+            toolbar: self.toolbar(),
+            run: self.run,
             actions: self.actions(),
             defaults: self.defaults(),
             ..State::default()
         };
         match &self.stage {
-            Stage::Idle => state.error = self.notice.clone(),
+            Stage::Idle => {
+                state.error = self.notice.clone();
+                state.last = self.last.as_deref().map(Outcome::shown);
+            }
             Stage::Selecting | Stage::Starting => {}
             Stage::Recording { clock, .. } => state.elapsed_ms = clock.elapsed_ms(now_ns),
             Stage::Stopping { elapsed_ms, .. } => {
@@ -1065,10 +1210,7 @@ impl Machine {
             }
             Stage::Done(outcome) => {
                 state.elapsed_ms = outcome.result.duration_ms;
-                state.result = Some(CaptureResult {
-                    warning: (!self.warnings.is_empty()).then(|| sentences(&self.warnings)),
-                    ..outcome.result.clone()
-                });
+                state.result = Some(outcome.shown());
                 state.job = outcome.job.as_ref().map(|(_, job)| job.clone());
             }
             Stage::Failed(error) => state.error = Some(error.clone()),

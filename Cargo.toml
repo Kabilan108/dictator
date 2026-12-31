@@ -1,6 +1,6 @@
 [package]
 name = "dictator"
-version = "3.4.0"
+version = "3.5.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -47,7 +47,7 @@ futures-util = { version = "0.3", default-features = false }
 unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
-ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "avfilter", "avformat", "swscale"], optional = true }
+ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "avformat", "swscale"], optional = true }
 memmap2 = { version = "0.9", optional = true }
 input = { version = "0.10", default-features = false, features = ["udev", "libinput_1_21"], optional = true }
 # KDL 1, the version niri's config is written in.
@@ -56,9 +56,13 @@ udev = { version = "0.9", optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"], optional = true }
 xkbcommon = { version = "0.9", optional = true }
+zip = { version = "9.10", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+# A compositor for the clipboard's tests.
+wayland-protocols = { version = "0.32", features = ["server", "staging"] }
+wayland-server = "0.31"
 
 [profile.release]
 strip = true
@@ -84,6 +88,7 @@ capture = [
     "dep:wayland-client",
     "dep:wayland-protocols",
     "dep:xkbcommon",
+    "dep:zip",
 ]
 
 [[bin]]

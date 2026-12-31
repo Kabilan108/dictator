@@ -19,9 +19,11 @@ mod socket;
 mod space;
 
 #[cfg(test)]
-pub(crate) use collector::tests::simulated;
-pub use collector::{Collected, Collector, Options};
+pub(crate) use collector::tests::{Keyboard, simulated, typed_on};
+pub use collector::{Collected, Collector, Options, Switches};
+pub(super) use cursor::display_path;
 pub use display::{KeyItem, KeyItemKind};
 pub use keys::DrawKey;
-pub use live::{Cutoff, Live, LiveFeed, PointerPosition, Waker};
+pub use live::{Cutoff, KeyGate, Live, LiveFeed, PointerPosition, Readable, Shut, Waker};
 pub use niri::{Desktop, DesktopWindow, Output};
+pub(super) use socket::{Deadline, connect};

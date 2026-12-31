@@ -11,8 +11,7 @@ use crate::capture::model::{Target, TargetMode};
 use crate::capture::protocol::Preset;
 
 const MAX_TITLE_CHARS: usize = 120;
-/// Leaves room under the 255-byte limit for " 999", an extension and the
-/// name a partial export has while it is written.
+/// Leaves room under the 255-byte limit for " 999" and an extension.
 const MAX_TITLE_BYTES: usize = 200;
 
 pub fn default_title(now: DateTime<Local>) -> String {
@@ -92,7 +91,7 @@ pub fn rename_unique(from: &Path, title: &str) -> io::Result<PathBuf> {
 
 /// A hard link refuses an existing name, which `rename` would replace.
 /// Filesystems without links fall back to `rename`.
-pub(super) fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::hard_link(from, to) {
         Ok(()) => std::fs::remove_file(from),
         Err(error)
