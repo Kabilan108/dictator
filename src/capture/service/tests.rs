@@ -203,6 +203,26 @@ fn a_provider_is_passed_on_when_there_is_one() {
 }
 
 #[test]
+fn ink_is_looked_for_as_long_as_it_was_shown() {
+    let rig = Rig::new();
+    let configure = |hold: u64| {
+        let config = json!({"capture": {"directory": rig.path("rec"), "ink_hold_ms": hold}});
+        std::fs::write(rig.path("config.json"), config.to_string()).unwrap();
+    };
+    configure(2_000);
+    let fakes = Fakes::default();
+    let _service = rig.serve(&fakes);
+    let mut client = rig.client();
+    client.send(start(Preset::Annotate)).unwrap();
+    wait_phase(&mut client, Phase::Recording);
+    eventually("the overlay is up", || fakes.called("show"));
+    configure(5_000);
+    client.send(STOP).unwrap();
+    wait_phase(&mut client, Phase::Done);
+    assert_eq!(fakes.script().ink_holds, [2_000, 2_000]);
+}
+
+#[test]
 fn elapsed_arrives_about_once_a_second() {
     let fakes = Fakes::default();
     let (_rig, _service, mut client) = recording(Preset::Record, &fakes);

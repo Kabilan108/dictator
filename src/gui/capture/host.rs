@@ -217,6 +217,7 @@ impl Bridge {
                         clock: setup.clock,
                         keys: setup.keys,
                         can_draw: setup.can_draw,
+                        ink_hold_ms: setup.ink_hold_ms,
                         drawing_keys: setup.drawing_keys,
                         draw_key: DrawKey::parse(&setup.draw_key)
                             .map_or(setup.draw_key, DrawKey::label),

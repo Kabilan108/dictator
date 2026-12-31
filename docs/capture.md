@@ -26,8 +26,10 @@ Ported files keep an attribution line and `LICENSE` keeps the notice.
   stroke records its tool and colour. Shape guessing applies to pen strokes only.
 - The draw key is Left Alt unless `capture.draw_key` names another: one hand on
   the mouse, the other on the left of the keyboard.
-- Ink holds 650 ms after the pointer lifts, then fades over 650 ms. There is no
-  option to keep it. A pin's number keeps counting up through the recording.
+- Ink holds 650 ms after the pointer lifts, then fades over 650 ms.
+  `capture.ink_hold_ms` changes the hold, up to 30 seconds. A recording keeps the
+  hold it began with, which the analysis needs too. There is no option to keep
+  ink for good. A pin's number keeps counting up through the recording.
 - Drawing: hold the draw key past 250 ms and move, or toggle the pen. The
   overlay takes the pointer only while drawing.
 - Key display has three modes: `off`, `shortcuts` (chords and named keys, the
@@ -81,8 +83,8 @@ output, where the dictation island goes. It never moves for the recorded area.
   pressed or happens. A width that depends on words has room for the longest.
 - It is 40 points tall and sits 28 points above the edge. Only a card with a
   second line is taller, up to 64 points. While `toolbar`
-  is true in the state, the dictation island moves up, so it is always clear of
-  it. The island may be in the movie.
+  is true in the state, the dictation island moves up, 20 points clear of the bar
+  and 12 clear of the tallest card. The island may be in the movie.
 - `toolbar` in every state says whether something is there. It is true from
   `recording` until the recording is dismissed, except for a meeting, which has
   no toolbar, progress or finished card: it is paused and stopped from Stillsuit
@@ -242,7 +244,7 @@ sheet inline as an image, and the bundle path. Dictator must match that:
 changes under `capture` in `runtime.json`, as cleanup does.
 
 ```json
-{"capture":{"directory":"~/media/recordings","draw_key":"leftalt","drawing_keys":{"pen":"q","pin":"w"},"keys":"shortcuts","fps":60,
+{"capture":{"directory":"~/media/recordings","draw_key":"leftalt","drawing_keys":{"pen":"q","pin":"w"},"ink_hold_ms":650,"keys":"shortcuts","fps":60,
 "meeting_command":["meeting-minutes","enqueue","--recording","{recording}","--started-at","{started_at}","--duration-seconds","{duration_seconds}","--audio-tracks","{audio_tracks}"],
 "publish_command":["publish-helper","{recording}"]}}
 ```

@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::analysis::INK_HOLD_MS;
 use super::drawing_keys::{Changes, DrawingKeys};
 use super::input::DrawKey;
 use super::protocol::KeyDisplay;
@@ -25,6 +26,8 @@ const RUNTIME_KEY: &str = "capture";
 /// Names another `config.json`, for machines whose dictation config is not
 /// the one capture should read.
 pub const CONFIG_ENV: &str = "DICTATOR_CAPTURE_CONFIG";
+/// Ink always fades in the end.
+pub const INK_HOLD_RANGE: std::ops::RangeInclusive<u64> = 0..=30_000;
 pub const FPS_RANGE: std::ops::RangeInclusive<u32> = 1..=240;
 const DEFAULT_FPS: u32 = 60;
 const DEFAULT_DRAW_KEY: &str = "leftalt";
@@ -36,6 +39,8 @@ pub struct CaptureSettings {
     pub directory: String,
     pub draw_key: String,
     pub drawing_keys: DrawingKeys,
+    /// How long a drawing stays once the pen lifts, before it fades.
+    pub ink_hold_ms: u64,
     pub keys: KeyDisplay,
     pub fps: u32,
     /// An argument array; empty when no command is set.
@@ -49,6 +54,7 @@ impl Default for CaptureSettings {
             directory: default_directory(),
             draw_key: DEFAULT_DRAW_KEY.to_string(),
             drawing_keys: DrawingKeys::default(),
+            ink_hold_ms: INK_HOLD_MS,
             keys: KeyDisplay::Shortcuts,
             fps: DEFAULT_FPS,
             meeting_command: Vec::new(),
@@ -80,6 +86,12 @@ impl CaptureSettings {
         if let Err(problem) = self.drawing_keys.validate() {
             bail!(problem);
         }
+        if !INK_HOLD_RANGE.contains(&self.ink_hold_ms) {
+            bail!(
+                "A drawing can stay for at most {} seconds",
+                INK_HOLD_RANGE.end() / 1_000
+            );
+        }
         if self.keys == KeyDisplay::All {
             bail!("Showing typed text can only be chosen for one recording at a time");
         }
@@ -101,6 +113,8 @@ struct Overrides {
     draw_key: Option<String>,
     #[serde(default, skip_serializing_if = "Changes::is_empty")]
     drawing_keys: Changes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ink_hold_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keys: Option<KeyDisplay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +154,7 @@ impl Overrides {
                     })
                 })
                 .unwrap_or_default(),
+            ink_hold_ms: field(map, "ink_hold_ms", source, problems),
             keys: field(map, "keys", source, problems),
             fps: field(map, "fps", source, problems),
             meeting_command: field(map, "meeting_command", source, problems),
@@ -150,6 +165,13 @@ impl Overrides {
                 "`capture.keys` in {source} is `all`, which can only be chosen per recording"
             ));
             read.keys = None;
+        }
+        if read
+            .ink_hold_ms
+            .is_some_and(|hold| !INK_HOLD_RANGE.contains(&hold))
+        {
+            problems.push(format!("`capture.ink_hold_ms` in {source} is out of range"));
+            read.ink_hold_ms = None;
         }
         if read.fps.is_some_and(|fps| !FPS_RANGE.contains(&fps)) {
             problems.push(format!("`capture.fps` in {source} is out of range"));
@@ -184,6 +206,7 @@ impl Overrides {
             directory: self.directory.unwrap_or(under.directory),
             draw_key: self.draw_key.unwrap_or(under.draw_key),
             drawing_keys: under.drawing_keys,
+            ink_hold_ms: self.ink_hold_ms.unwrap_or(under.ink_hold_ms),
             keys: self.keys.unwrap_or(under.keys),
             fps: self.fps.unwrap_or(under.fps),
             meeting_command: self.meeting_command.unwrap_or(under.meeting_command),
@@ -199,6 +222,7 @@ impl Overrides {
             directory: changed(&wanted.directory, &under.directory),
             draw_key: changed(&wanted.draw_key, &under.draw_key),
             drawing_keys: wanted.drawing_keys.changes_from(&under.drawing_keys),
+            ink_hold_ms: changed(&wanted.ink_hold_ms, &under.ink_hold_ms),
             keys: changed(&wanted.keys, &under.keys),
             fps: changed(&wanted.fps, &under.fps),
             meeting_command: changed(&wanted.meeting_command, &under.meeting_command),
@@ -479,7 +503,7 @@ mod tests {
     fn one_bad_field_leaves_the_others_in_effect() {
         let files = files(
             Some(json!({"capture": {
-                "fps": "fast", "draw_key": "capslock", "keys": "all",
+                "fps": "fast", "ink_hold_ms": 3_600_000, "draw_key": "capslock", "keys": "all",
                 "directory": "relative/path",
                 "publish_command": ["publish", "{recording}"]
             }})),
@@ -494,7 +518,7 @@ mod tests {
                 ..CaptureSettings::default()
             }
         );
-        assert_eq!(loaded.problems.len(), 3, "{:?}", loaded.problems);
+        assert_eq!(loaded.problems.len(), 4, "{:?}", loaded.problems);
     }
 
     #[test]
@@ -552,6 +576,7 @@ mod tests {
             Some(json!({"version": 1, "active_provider": "siren", "cleanup": {"enabled": false}})),
         );
         let mut wanted = files.sources.load().settings;
+        wanted.ink_hold_ms = 3_000;
         wanted.meeting_command = words(&["new-tool", "--file={recording}"]);
         let saved = files.sources.save(&wanted).unwrap();
         assert_eq!(saved.settings, wanted);
@@ -560,7 +585,10 @@ mod tests {
             stored,
             json!({
                 "version": 1, "active_provider": "siren", "cleanup": {"enabled": false},
-                "capture": {"meeting_command": ["new-tool", "--file={recording}"]}
+                "capture": {
+                    "ink_hold_ms": 3_000,
+                    "meeting_command": ["new-tool", "--file={recording}"]
+                }
             })
         );
 

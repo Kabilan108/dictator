@@ -911,6 +911,7 @@ impl Engine {
             desktop_audio: info.desktop_audio,
             tracks: info.tracks.clone(),
             keys: info.keys,
+            ink_hold_ms: self.machine.settings().ink_hold_ms,
             fps,
         };
         let after = After::preset(info.preset);
@@ -1071,6 +1072,7 @@ impl Engine {
             output: spec.output,
             keys: spec.keys,
             can_draw: self.machine.can_draw(),
+            ink_hold_ms: spec.ink_hold_ms,
             drawing_keys: self.machine.settings().drawing_keys.clone(),
             draw_key: self.machine.settings().draw_key.clone(),
             feed: listening.feed,
@@ -1825,6 +1827,7 @@ fn pipeline_input(
             windows: collected.windows,
             pauses: journal.pauses.clone(),
         },
+        ink_hold_ms: spec.ink_hold_ms,
         movie: spec.movie.clone(),
         narration: spec
             .narration

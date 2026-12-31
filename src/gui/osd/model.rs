@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 
 use crate::visual::{PreviewEvent, StateEvent, StateValue};
 
+use super::placement::Toolbar;
+
 /// Meter samples kept: a little over two seconds, more than the scope shows.
 const HISTORY: usize = 72;
 /// How long a paste stays on screen once it starts.
@@ -32,11 +34,9 @@ pub(super) enum Input {
     },
     Preview(PreviewEvent),
     Disconnected,
-    /// A screen recording's toolbar came up at the bottom of the screen, or
-    /// went.
-    Toolbar {
-        up: bool,
-    },
+    /// A screen recording's toolbar came up at the bottom of the screen,
+    /// became its card, or went.
+    Toolbar(Toolbar),
 }
 
 /// The newest live preview of a recording: the words two previews agreed
@@ -87,7 +87,7 @@ pub(super) struct Model {
     daemon: StateValue,
     loudest: f32,
     recording_id: u64,
-    pub(super) toolbar: bool,
+    pub(super) toolbar: Toolbar,
     pub(super) levels: Levels,
 }
 
@@ -98,7 +98,7 @@ impl Default for Model {
             daemon: StateValue::Idle,
             loudest: 0.0,
             recording_id: 0,
-            toolbar: false,
+            toolbar: Toolbar::Gone,
             levels: Levels::default(),
         }
     }
@@ -162,7 +162,7 @@ impl Model {
                     self.mode = Mode::Leaving;
                 }
             }
-            Input::Toolbar { up } => self.toolbar = up,
+            Input::Toolbar(toolbar) => self.toolbar = toolbar,
             Input::State(event) => self.state(event, at),
             Input::Preview(event) => self.update_preview(event),
         }
@@ -681,13 +681,13 @@ mod tests {
     #[test]
     fn the_toolbar_outlasts_dictations_and_the_daemon() {
         let mut model = Model::default();
-        model.apply(Input::Toolbar { up: true }, 0.0);
+        model.apply(Input::Toolbar(Toolbar::Bar), 0.0);
         assert_eq!(model.mode, Mode::Hidden, "nothing to show for it");
         model.apply(state(StateValue::Recording, Some(0)), 1.0);
         model.apply(Input::Disconnected, 2.0);
-        assert!(model.toolbar);
-        model.apply(Input::Toolbar { up: false }, 3.0);
-        assert!(!model.toolbar);
+        assert_eq!(model.toolbar, Toolbar::Bar);
+        model.apply(Input::Toolbar(Toolbar::Gone), 3.0);
+        assert_eq!(model.toolbar, Toolbar::Gone);
     }
 
     #[test]

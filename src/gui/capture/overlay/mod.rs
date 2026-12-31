@@ -76,6 +76,8 @@ pub struct Setup {
     pub keys: KeyDisplay,
     /// Whether the pen and the draw key do anything.
     pub can_draw: bool,
+    /// How long finished ink stays before it fades.
+    pub ink_hold_ms: u64,
     pub drawing_keys: DrawingKeys,
     /// The draw key as it is called on a keyboard, such as "Left Alt".
     pub draw_key: String,

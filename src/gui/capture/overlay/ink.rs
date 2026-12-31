@@ -4,11 +4,10 @@
 //! with the time passed in; `marks` draws them. Points are local points and
 //! times are seconds.
 //!
-//! Unlike Scrawl, strokes hold and fade for 650 ms each, and the live tip
+//! Unlike Scrawl, strokes hold for as long as the settings say, and the live tip
 //! runs on to the pointer itself, because a resting mouse sends no more
 //! events to bring the filtered line up to it.
 
-pub(super) const HOLD: f64 = 0.65;
 pub(super) const FADE: f64 = 0.65;
 
 fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -347,11 +346,12 @@ fn catmull_rom(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], u: f32) -
     mix(b1, b2, t1, t2, t)
 }
 
-/// When strokes fade. A stroke stays until [`HOLD`] after the pen last
+/// When strokes fade. A stroke stays until `hold` seconds after the pen last
 /// lifted, then fades over [`FADE`]. Strokes drawn in quick succession are one
 /// group: putting the pen down again before it starts to fade holds them all.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Fading {
+    hold: f64,
     held: Vec<u64>,
     /// When `held` starts to fade; `None` while the pen is down.
     fade_at: Option<f64>,
@@ -360,6 +360,18 @@ pub(super) struct Fading {
 }
 
 impl Fading {
+    pub(super) fn new(hold: f64) -> Self {
+        Self {
+            hold,
+            ..Self::default()
+        }
+    }
+
+    /// Forgets every stroke.
+    pub(super) fn clear(&mut self) {
+        *self = Self::new(self.hold);
+    }
+
     pub(super) fn pen_down(&mut self, stroke: u64, now: f64) {
         self.advance(now);
         self.held.push(stroke);
@@ -369,7 +381,7 @@ impl Fading {
 
     pub(super) fn pen_up(&mut self, now: f64) {
         self.pen_is_down = false;
-        self.fade_at = (!self.held.is_empty()).then_some(now + HOLD);
+        self.fade_at = (!self.held.is_empty()).then_some(now + self.hold);
     }
 
     /// Moves a group whose time has come on to fading, and forgets the ones
@@ -425,6 +437,8 @@ impl Fading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HOLD: f64 = 0.65;
 
     /// A pen drawn through `points`, `dt` seconds apart.
     fn drawn(points: impl IntoIterator<Item = [f32; 2]>, dt: f64) -> Pen {
@@ -551,7 +565,7 @@ mod tests {
 
     #[test]
     fn ink_holds_then_fades_without_a_step() {
-        let mut fading = Fading::default();
+        let mut fading = Fading::new(HOLD);
         fading.pen_down(1, 0.0);
         fading.advance(9.0);
         assert_eq!(
@@ -578,7 +592,7 @@ mod tests {
 
     #[test]
     fn strokes_in_quick_succession_fade_together() {
-        let mut fading = Fading::default();
+        let mut fading = Fading::new(HOLD);
         fading.pen_down(1, 0.0);
         fading.pen_up(1.0);
         fading.pen_down(2, 1.6);
@@ -598,7 +612,7 @@ mod tests {
 
     #[test]
     fn a_removed_stroke_leaves_the_rest_of_its_group() {
-        let mut fading = Fading::default();
+        let mut fading = Fading::new(HOLD);
         fading.pen_down(1, 0.0);
         fading.pen_down(2, 0.1);
         fading.pen_up(0.2);

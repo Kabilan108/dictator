@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rune::AppSpec;
 use tokio::sync::mpsc::unbounded_channel;
 
+use crate::capture::analysis::INK_HOLD_MS;
 use crate::capture::clock::{CaptureClock, monotonic_ns};
 use crate::capture::drawing_keys::DrawingKeys;
 use crate::capture::model::{Button, InkColor, Rect, Target, Tool};
@@ -111,6 +112,7 @@ fn obey(overlay: &CaptureOverlay, picker: Option<&Picker>, line: &str) -> Result
                 clock: CaptureClock::new(at_ns),
                 keys: KeyDisplay::Shortcuts,
                 can_draw: true,
+                ink_hold_ms: INK_HOLD_MS,
                 drawing_keys: DrawingKeys::default(),
                 draw_key: "Left Alt".to_owned(),
             };
@@ -238,6 +240,7 @@ impl<'a> Play<'a> {
             clock: CaptureClock::new(START_NS),
             keys,
             can_draw: true,
+            ink_hold_ms: INK_HOLD_MS,
             drawing_keys: DrawingKeys::default(),
             draw_key: "Left Alt".to_owned(),
         };

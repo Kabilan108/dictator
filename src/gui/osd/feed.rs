@@ -15,6 +15,7 @@ use serde::Deserialize;
 use crate::visual::Event;
 
 use super::model::Input;
+use super::placement::Toolbar;
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 /// The capture service is often not installed at all, and then it is looked
@@ -102,11 +103,11 @@ fn push(shared: &Weak<Mutex<Shared>>, input: Input) -> bool {
     };
     let waker = {
         let mut shared = shared.lock().unwrap();
-        if matches!(input, Input::Toolbar { .. }) {
+        if matches!(input, Input::Toolbar(_)) {
             // Only the newest counts, so it never costs a dictation's state.
             shared
                 .queue
-                .retain(|(_, queued)| !matches!(queued, Input::Toolbar { .. }));
+                .retain(|(_, queued)| !matches!(queued, Input::Toolbar(_)));
         }
         if shared.queue.len() >= QUEUE_CAPACITY {
             // A newer meter sample or preview stands in for a dropped one;
@@ -148,23 +149,29 @@ struct CaptureState {
     /// Missing from a service that had its toolbar elsewhere.
     #[serde(default)]
     toolbar: bool,
+    #[serde(default)]
+    phase: String,
 }
 
-/// Whether the capture service's toolbar is up, or `None` for a line that
-/// doesn't say.
-fn toolbar(line: &str) -> Option<bool> {
+/// What the capture service has at the bottom of the screen, or `None` for a
+/// line that doesn't say.
+fn toolbar(line: &str) -> Option<Toolbar> {
     let state: CaptureState = serde_json::from_str(line).ok()?;
-    (state.kind == "state").then_some(state.toolbar)
+    (state.kind == "state").then_some(match state.phase.as_str() {
+        _ if !state.toolbar => Toolbar::Gone,
+        "recording" | "paused" | "processing" => Toolbar::Bar,
+        _ => Toolbar::Card,
+    })
 }
 
 /// Turns the capture service's lines into an input only when the toolbar
-/// comes or goes: a state arrives every second of a recording. A lost
+/// comes, goes or becomes the card: a state arrives every second of a recording. A lost
 /// connection takes the toolbar with it.
 fn toolbar_changes() -> impl FnMut(Option<&str>) -> Option<Input> {
-    let mut up = false;
+    let mut before = Toolbar::Gone;
     move |line| {
-        let now = line.map_or(Some(false), toolbar)?;
-        (std::mem::replace(&mut up, now) != now).then_some(Input::Toolbar { up: now })
+        let now = line.map_or(Some(Toolbar::Gone), toolbar)?;
+        (std::mem::replace(&mut before, now) != now).then_some(Input::Toolbar(now))
     }
 }
 
@@ -276,14 +283,18 @@ mod tests {
 
     #[test]
     fn the_capture_service_says_whether_its_toolbar_is_up() {
-        assert_eq!(toolbar(&capture("recording", true)), Some(true));
+        assert_eq!(toolbar(&capture("recording", true)), Some(Toolbar::Bar));
         assert_eq!(
             toolbar(&capture("recording", false)),
-            Some(false),
+            Some(Toolbar::Gone),
             "a meeting"
         );
         for (line, says) in [
-            (r#"{"type":"state","phase":"recording"}"#, Some(false)),
+            (
+                r#"{"type":"state","phase":"recording"}"#,
+                Some(Toolbar::Gone),
+            ),
+            (r#"{"type":"state","toolbar":true}"#, Some(Toolbar::Card)),
             (r#"{"type":"reply","toolbar":true}"#, None),
             (r#"{"toolbar":true}"#, None),
             ("recording", None),
@@ -294,19 +305,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_toolbar_that_comes_or_goes_wakes_the_island() {
+    fn only_a_toolbar_that_comes_goes_or_changes_wakes_the_island() {
         let mut changes = toolbar_changes();
-        let up = Some(Input::Toolbar { up: true });
-        let down = Some(Input::Toolbar { up: false });
+        let bar = Some(Input::Toolbar(Toolbar::Bar));
+        let card = Some(Input::Toolbar(Toolbar::Card));
+        let gone = Some(Input::Toolbar(Toolbar::Gone));
         for (line, input) in [
             (Some(capture("idle", false)), None),
-            (Some(capture("recording", true)), up.clone()),
+            (Some(capture("recording", true)), bar.clone()),
             (Some(capture("recording", true)), None),
             (Some("not a state".to_owned()), None),
             (Some(capture("paused", true)), None),
-            (Some(capture("idle", false)), down.clone()),
-            (Some(capture("done", true)), up),
-            (None, down),
+            (Some(capture("processing", true)), None),
+            (Some(capture("done", true)), card.clone()),
+            (Some(capture("idle", false)), gone.clone()),
+            (Some(capture("error", true)), card),
+            (None, gone),
             (None, None),
         ] {
             assert_eq!(changes(line.as_deref()), input, "{line:?}");
@@ -318,15 +332,15 @@ mod tests {
         let feed = Feed::default();
         let shared = Arc::downgrade(&feed.shared);
         push(&shared, Input::Disconnected);
-        for up in [true, false]
+        for toolbar in [Toolbar::Bar, Toolbar::Gone]
             .into_iter()
             .cycle()
             .take(QUEUE_CAPACITY * 2 + 1)
         {
-            push(&shared, Input::Toolbar { up });
+            push(&shared, Input::Toolbar(toolbar));
         }
         let queued: Vec<_> = feed.drain().into_iter().map(|(_, input)| input).collect();
-        assert_eq!(queued, [Input::Disconnected, Input::Toolbar { up: true }]);
+        assert_eq!(queued, [Input::Disconnected, Input::Toolbar(Toolbar::Bar)]);
     }
 
     /// The capture service may start after the island, crash in the middle of
@@ -354,14 +368,14 @@ mod tests {
             let listener = UnixListener::bind(&path).unwrap();
             let (mut stream, _) = listener.accept().unwrap();
             writeln!(stream, "{}", capture("recording", true)).unwrap();
-            assert_eq!(next(&feed), Some(Input::Toolbar { up: true }));
+            assert_eq!(next(&feed), Some(Input::Toolbar(Toolbar::Bar)));
             stream
                 .set_read_timeout(Some(Duration::from_millis(50)))
                 .unwrap();
             assert!(stream.read(&mut [0; 16]).is_err(), "sent something");
             drop((stream, listener));
             std::fs::remove_file(&path).unwrap();
-            assert_eq!(next(&feed), Some(Input::Toolbar { up: false }));
+            assert_eq!(next(&feed), Some(Input::Toolbar(Toolbar::Gone)));
         }
     }
 

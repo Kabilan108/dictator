@@ -115,6 +115,14 @@ pub(super) struct Board {
 }
 
 impl Board {
+    /// Finished ink stays for `hold` seconds before it fades.
+    pub(super) fn new(hold: f64) -> Self {
+        Self {
+            fading: Fading::new(hold),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn live(&self) -> Option<&Drawn> {
         self.live.as_ref()
     }
@@ -273,7 +281,7 @@ impl Board {
     pub(super) fn wipe(&mut self) {
         self.live = None;
         self.done.clear();
-        self.fading = Fading::default();
+        self.fading.clear();
     }
 }
 
@@ -316,7 +324,7 @@ mod tests {
             ..Target::default()
         };
         (
-            Board::default(),
+            Board::new(0.65),
             Area::new(&target, output),
             CaptureClock::new(nanoseconds(START)),
         )

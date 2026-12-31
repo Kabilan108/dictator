@@ -29,6 +29,7 @@ use feed::Feed;
 use model::{Input, Mode, Model};
 use motion::Motion;
 pub use placement::Placement;
+use placement::Toolbar;
 use scope::Scope;
 
 const APP_ID: &str = "org.dictator.Osd";
@@ -130,7 +131,7 @@ pub fn run(options: OsdOptions) -> Result<()> {
         .init(move || demo(dark, placement))
         .windowless();
     let feed = Feed::start(options.socket);
-    if placement.lift() > 0.0 {
+    if placement.lift(Toolbar::Bar) > 0.0 {
         feed.follow_capture(options.capture_socket);
     }
     let island = Island::new(dark, placement, feed);
@@ -312,7 +313,7 @@ const SCENES: &[Scene] = &[
     }),
     ("recording-lifted", |island| {
         prepare(island);
-        toolbar(island, true, 0.0);
+        toolbar(island, Toolbar::Bar, 0.0);
         record(island, 24.6);
         preview(island, 1, LONG_WORDS, "review them", true, 24.6);
         settle(island, 24.6);
@@ -321,7 +322,7 @@ const SCENES: &[Scene] = &[
         prepare(island);
         record(island, 4.2);
         settle(island, 4.2);
-        toolbar(island, true, 4.2);
+        toolbar(island, Toolbar::Bar, 4.2);
         play(island, 4.2, 4.25);
     }),
     ("transcribing-preview", |island| {
@@ -408,8 +409,8 @@ fn state(island: &mut Island, event: StateEvent, at: f64) {
     island.model.apply(Input::State(event), at);
 }
 
-fn toolbar(island: &mut Island, up: bool, at: f64) {
-    island.model.apply(Input::Toolbar { up }, at);
+fn toolbar(island: &mut Island, toolbar: Toolbar, at: f64) {
+    island.model.apply(Input::Toolbar(toolbar), at);
 }
 
 fn paste(island: &mut Island, text: &str) {

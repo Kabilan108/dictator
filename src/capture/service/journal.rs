@@ -392,8 +392,15 @@ mod tests {
             desktop_audio: false,
             tracks: Vec::new(),
             keys: Default::default(),
+            ink_hold_ms: 650,
             fps: 60,
         };
+        let mut older = serde_json::to_value(&spec).unwrap();
+        older.as_object_mut().unwrap().remove("ink_hold_ms");
+        assert_eq!(
+            serde_json::from_value::<RecordingSpec>(older).unwrap(),
+            spec
+        );
         let journals = Journals::new(root.path().join("journals"));
         let mut journal = journals.create(spec, After::Keep).unwrap().journal;
         assert_eq!(journal.content(), Content::None);

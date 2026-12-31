@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::naming::AudioTrack;
 use super::{ServiceHandle, Watchdog};
+use crate::capture::analysis::INK_HOLD_MS;
 use crate::capture::clock::CaptureClock;
 use crate::capture::drawing_keys::DrawingKeys;
 use crate::capture::input::{Cutoff, KeyGate, LiveFeed, Readable};
@@ -78,7 +79,15 @@ pub struct RecordingSpec {
     pub desktop_audio: bool,
     pub tracks: Vec<AudioTrack>,
     pub keys: KeyDisplay,
+    /// How long finished ink stays before it fades.
+    #[serde(default = "usual_ink_hold_ms")]
+    pub ink_hold_ms: u64,
     pub fps: u32,
+}
+
+/// For a recording that an earlier version began.
+fn usual_ink_hold_ms() -> u64 {
+    INK_HOLD_MS
 }
 
 /// A finished recording.
@@ -215,6 +224,7 @@ pub struct OverlaySetup {
     pub keys: KeyDisplay,
     /// Whether the pen is offered.
     pub can_draw: bool,
+    pub ink_hold_ms: u64,
     pub drawing_keys: DrawingKeys,
     /// The draw key's name in the settings.
     pub draw_key: String,
@@ -254,6 +264,7 @@ pub trait Overlay: Send + Sync {
 
 pub struct PipelineInput {
     pub session: Session,
+    pub ink_hold_ms: u64,
     /// The folder from [`Pipeline::allocate`]. It may be gone, or hold what an
     /// interrupted attempt left.
     pub bundle: PathBuf,
